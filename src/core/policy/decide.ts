@@ -9,7 +9,7 @@ import {
   BUILD_COMMANDS, CURL_COMMANDS, CURL_DUMP_HEADER_FLAG, CURL_SILENT_FLAGS, CURL_VERBOSE_FLAGS,
   DENY_EXEC_TOOL, DENY_INTENT_DEFAULT, DENY_PREFIX, DENY_RUN_HERE_LINE, DENY_TOOL_LABEL, DENY_WEBFETCH_JOIN,
   DENY_WEBFETCH_TOOLS, DENY_WHAT, DENY_WHAT_SUFFIX, DUMP_COUNT_COMMANDS, DUMP_COUNT_FLAGS, FETCH_CALL, FETCH_QUOTES,
-  HTTP_SCHEME, INLINE_HTTP_CALLS, JQ_COMMAND, JQ_WHITELIST, NEVER_DENY_HOSTS,
+  HTTP_SCHEME, INLINE_HTTP_CALLS, isReadTool, JQ_COMMAND, JQ_WHITELIST, NEVER_DENY_HOSTS,
   OUTPUT_CAP, PARSE_ERROR_DENY_LINE, prefixToolNames, POLICY_UNREADABLE_LINE, POLICY_UNREADABLE_WARNING,
   READ_PATH_KEYS, READ_PATH_LIST_KEY, REQUIRE_SECURITY_ENV, SED_COMMAND, SED_QUIET_FLAGS, SHELL_DUMP_COMMANDS, SHELL_FAMILY,
   USER_DENY_REASON_PREFIX,
@@ -74,7 +74,7 @@ export function decide(ev: CanonicalHookEvent, row: AdapterRow, userDeny: string
 
   if (canonical === WEBFETCH) return webFetch(input, row); // step 4
   if (canonical === BASH) return bash(ev, row, input, rules, root); // steps 5, 6a
-  if (canonical === READ) return read(ev, row, input, root); // step 6
+  if (isReadTool(canonical)) return read(ev, row, input, root); // step 6; D-WHOLEDOC-1
   // Steps 5d, 7, 8 (Bash/PowerShell/Read/Grep/other-MCP hints) are retired: D-M7-RR-2, DECISIONS-r10 (2).
   return ALLOW; // step 9
 }

@@ -12,9 +12,11 @@ import {
 } from "../contracts/constants.ts";
 import { CtxError } from "../contracts/errors.ts";
 import type { ExecuteInput, JournalFacts, ToolContext, ToolReply } from "../contracts/types.ts";
+import { getAdapter } from "../../adapters/table.ts";
 import { moreLine, selectChunks } from "../index/select.ts";
 import { canonicalKey } from "../journal/append.ts";
 import { isInside } from "../project/contain.ts";
+import { OUTSIDE_ROOT_MESSAGE, hostReadTool } from "../policy/read-deny.ts";
 import { capBytes } from "../sandbox/cap.ts";
 import { buildChildEnv } from "../sandbox/env.ts";
 import { rewriteWindowsBuildTools } from "../sandbox/win-build.ts";
@@ -88,11 +90,12 @@ function schemaLine(issue: z.core.$ZodIssue): string {
 // Step 3 (D-M2-T10-5): `resolve` has already removed every "..", and a component that does not exist
 // cannot be a symlink, so the nearest existing ancestor decides containment. A file that does not exist
 // yet inside the project still runs (GP4/deleted-cwd-no-ansi); the code sees CTX_FILE and decides.
-function fileError(given: string, abs: string, root: string): string | null {
+function fileError(given: string, abs: string, ctx: ToolContext): string | null {
   let dir = abs;
   while (!existsSync(dir) && dirname(dir) !== dir) dir = dirname(dir);
-  if (isInside(root, dir)) return null;
-  return new CtxError("OUTSIDE_ROOT", { p: given, root }).toLine();
+  if (isInside(ctx.project.containmentRoot, dir)) return null;
+  const row = getAdapter(ctx.agent ?? ctx.project.agent);
+  return OUTSIDE_ROOT_MESSAGE(given, ctx.project.containmentRoot, hostReadTool(row), row.toolNamePrefix); // D-OUTSIDE-ROUTE-1
 }
 
 function takesDashC(language: string, runtime: string): boolean {
@@ -177,7 +180,7 @@ async function handler(raw: ExecuteInput, ctx: ToolContext): Promise<ToolReply> 
   const extra: Record<string, string> = { ...PLAIN_OUTPUT_ENV };
   if (input.file !== undefined) {
     const abs = resolve(cwd, input.file);
-    const bad = fileError(input.file, abs, ctx.project.containmentRoot);
+    const bad = fileError(input.file, abs, ctx);
     if (bad !== null) return fail(bad);
     extra.CTX_FILE = abs;
   }

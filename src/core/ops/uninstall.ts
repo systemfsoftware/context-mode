@@ -9,7 +9,7 @@ import {
   PI_PACKAGE_SOURCE_KEY, PI_PACKAGES_KEY, PROJECTS_DIR_NAME, SERVER_KEY, SETTINGS_FILE, UPGRADE_AREA_KEY_SEP,
   UPGRADE_CACHE_AREA, UPGRADE_CACHE_BY_HAND, UPGRADE_CONFIG_AREA, UPGRADE_DATA_AREA, UPGRADE_DATA_DELETED,
   UPGRADE_DATA_KEPT, UPGRADE_NOT_FOUND, UPGRADE_OWN_ENTRY, UPGRADE_REMOVED, UPGRADE_SERVER_AREA,
-  UPGRADE_SERVER_RUNNING, UPGRADE_SERVER_STOPPED, V1_KEY_PATH_SEP,
+  UPGRADE_SERVER_RUNNING, UPGRADE_SERVER_STOPPED, V1_KEY_PATH_SEP, DEFAULT_READ_TOOL, OUTPUT_CAP,
 } from "../contracts/constants.ts";
 import { CtxError } from "../contracts/errors.ts";
 import type { AdapterRow, AgentId, ProjectContext, UpgradeChangeRow } from "../contracts/types.ts";
@@ -188,7 +188,7 @@ function removeProjectData(configDir: string, projectKey: string): UpgradeChange
   const projects = join(configDir, PROJECTS_DIR_NAME);
   const dir = join(projects, projectKey);
   if (!existsSync(dir)) return row(UPGRADE_DATA_AREA, "", UPGRADE_NOT_FOUND);
-  if (dir === projects || !isInside(projects, dir)) throw new CtxError("OUTSIDE_ROOT", { p: dir, root: projects });
+  if (dir === projects || !isInside(projects, dir)) throw new CtxError("OUTSIDE_ROOT", { p: dir, root: projects, read: DEFAULT_READ_TOOL, cap: String(OUTPUT_CAP) }); // D-OUTSIDE-ROUTE-1
   for (const name of readdirSync(dir)) {
     if (name !== OWNERS_DIR_NAME) rmSync(join(dir, name), { recursive: true, force: true });
   }

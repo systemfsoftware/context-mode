@@ -8,8 +8,10 @@ import { z } from "zod/v4";
 import { DECISION_SOURCE, DECISION_USER_LABEL, ECHO_MAX_BYTES, EXEC_TIMEOUT_MS, OUTPUT_CAP } from "../contracts/constants.ts";
 import { CtxError } from "../contracts/errors.ts";
 import type { CtxIndexInput, DbHandle, ProjectContext, SourceKind, ToolContext, ToolReply } from "../contracts/types.ts";
+import { getAdapter } from "../../adapters/table.ts";
 import { walkDir } from "../index/walk.ts";
 import { isInside } from "../project/contain.ts";
+import { hostReadTool } from "../policy/read-deny.ts";
 import { capBytes } from "../sandbox/cap.ts";
 import { safeFetch } from "../sandbox/fetch.ts";
 import { unknownField } from "./search.ts";
@@ -69,20 +71,22 @@ function readUtf8(absPath: string): string | undefined {
 // isInside is false for a path that does not exist (D-M1-T3-4). A missing path whose nearest existing
 // parent is inside the project is a bad argument, not an escape; anything else is OUTSIDE_ROOT, so the
 // reply never tells whether a path outside the project exists.
-function missingOrOutside(given: string, abs: string, root: string): CtxError {
+function missingOrOutside(given: string, abs: string, root: string, read: string): CtxError {
   let dir = abs;
   while (!existsSync(dir) && dirname(dir) !== dir) dir = dirname(dir);
   if (dir !== abs && isInside(root, dir)) return new CtxError("INVALID_ARGS", { field: "path", action: "pass an existing file or folder" });
-  return new CtxError("OUTSIDE_ROOT", { p: given, root });
+  return new CtxError("OUTSIDE_ROOT", { p: given, root, read, cap: String(OUTPUT_CAP) }); // D-OUTSIDE-ROUTE-1
 }
 
 // Step 2, path branch. One containment rule for files and folders: the shared isInside (#954, #1294).
-function pathItems(input: CtxIndexInput & { path: string }, project: ProjectContext): Item[] {
-  const abs = resolve(project.worktree, input.path);
-  if (!isInside(project.containmentRoot, abs)) throw missingOrOutside(input.path, abs, project.containmentRoot);
-  const base = relative(project.worktree, abs);
+function pathItems(input: CtxIndexInput & { path: string }, ctx: ToolContext): Item[] {
+  const abs = resolve(ctx.project.worktree, input.path);
+  if (!isInside(ctx.project.containmentRoot, abs)) {
+    throw missingOrOutside(input.path, abs, ctx.project.containmentRoot, hostReadTool(getAdapter(ctx.agent ?? ctx.project.agent)));
+  }
+  const base = relative(ctx.project.worktree, abs);
   if (statSync(abs).isDirectory()) {
-    return walkDir(abs, project.containmentRoot).map((f) => ({
+    return walkDir(abs, ctx.project.containmentRoot).map((f) => ({
       sourceKind: "path",
       label: pathLabel(join(base, f.relPath)),
       kind: kindOfPath(f.relPath),
@@ -101,7 +105,7 @@ async function itemsOf(input: CtxIndexInput, ctx: ToolContext): Promise<{ items:
     return { items: [{ sourceKind: "content", label, kind, read: () => text }], from: label };
   }
   if (input.path !== undefined) {
-    const items = pathItems({ ...input, path: input.path }, ctx.project);
+    const items = pathItems({ ...input, path: input.path }, ctx);
     return { items, from: items.length === 1 ? items[0].label : pathLabel(input.path) };
   }
   // url: safeFetch owns proxy env and the per-hop SSRF check; its CtxError is the reply (P1, one path).

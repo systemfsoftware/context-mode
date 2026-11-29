@@ -217,7 +217,8 @@ describe("PRD-v2 section 9: ctx_execute", { concurrency: CONC }, () => {
     try {
       const out = await ctxExecute.handler({ language: "shell", code: "cat $CTX_FILE", file: "../../etc/passwd" }, ctxFor(root));
       assert.equal(out.isError, true);
-      assert.ok(/outside the project/.test(out.text));
+      assert.ok(/Refused \[OUTSIDE_ROOT\]: /.test(out.text), out.text);
+      assert.ok(/outside this session's project directory/.test(out.text), out.text);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -346,7 +347,7 @@ describe("PRD-v2 section 9: ctx_execute", { concurrency: CONC }, () => {
         const out = await call;
         assert.ok(Date.now() - t0 <= 2000, "reply within 2 s");
         assert.equal(out.isError, true);
-        assert.ok(how === "cancel" ? out.text === C.CANCELLED_LINE : out.text.startsWith("Timed out after 500 ms"));
+        assert.ok(how === "cancel" ? out.text === C.CANCELLED_LINE : out.text.startsWith("Invalid call [TIMEOUT]: Timed out after 500 ms"));
         assert.ok(await waitFor(() => !alive(pid), 2000 - (Date.now() - t0)), "grandchild dead within 2 s");
       } finally {
         rmSync(root, { recursive: true, force: true });
@@ -1132,7 +1133,7 @@ describe("PRD-v2 section 9: runtime lookup", () => {
       try {
         const out = await ctxExecute.handler({ language: "python", code: "print(1)" }, ctxIn(l.root));
         assert.equal(out.isError, true);
-        assert.equal(out.text, formatError("NO_RUNTIME", { lang: "python" }));
+        assert.equal(out.text, "context-mode fault [NO_RUNTIME]: " + formatError("NO_RUNTIME", { lang: "python" }));
       } finally { process.env.PATH = before; restore(); rmSync(l.root, { recursive: true, force: true }); }
     });
 
@@ -1458,7 +1459,7 @@ describe("PRD-v2 section 9: Windows Git Bash lookup (D-VT-WINBASH-1)", () => {
       const ctx = { project: { projectKey: "1".repeat(16), projectDir: join(root, "p"), dbPath: join(root, "p", "context.db"), worktree: root, containmentRoot: root, agent: "claude-code", source: "env:CLAUDE_PROJECT_DIR" }, sessionId: "s1", turn: 1, signal: new AbortController().signal };
       const out = await asWindows({ PATH: [l.apps, l.sys32].join(sep), PATHEXT }, () => ctxExecute.handler({ language: "shell", code: "echo hi" }, ctx));
       assert.equal(out.isError, true);
-      assert.equal(out.text, "Git Bash not found. Fix: install Git for Windows.");
+      assert.equal(out.text, "context-mode fault [NO_GIT_BASH]: Git Bash not found. Fix: install Git for Windows.");
     } finally { rmSync(l.top, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); }
   });
 

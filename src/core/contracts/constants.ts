@@ -33,19 +33,43 @@ export const SYNC_INDEX_MAX_BYTES = 65536; // DECISIONS-r9 F1
 export const REPLACE_TRIGGER_BYTES_DEFAULT = 4096;
 export const REPLACE_TRIGGER_ENV = "CTX_REPLACE_TRIGGER_BYTES";
 export function readReplaceTrigger(raw: string | undefined): number {
-  if (raw === undefined || raw.trim() === "") return REPLACE_TRIGGER_BYTES_DEFAULT;
-  const n = Number(raw);
-  return Number.isSafeInteger(n) && n > 0 ? n : REPLACE_TRIGGER_BYTES_DEFAULT;
+  return readPositiveSafeInt(raw, REPLACE_TRIGGER_BYTES_DEFAULT);
 }
 export const REPLACE_TRIGGER_BYTES = readReplaceTrigger(process.env[REPLACE_TRIGGER_ENV]);
 // D-R41-READ-OFFSET-1 (#1314): a read-like tool (canonical name) called with a range key is the user's own window:
 // PostToolUse lets it through whole. Claude Code, Pi, Gemini: offset/limit; VS Code read_file and Copilot view map to them.
 export const RANGE_READ_TOOLS = Object.freeze(["Read", "view"]);
 export const READ_RANGE_KEYS = Object.freeze(["offset", "limit", "view_range"]);
-// D-1404-SKILL-LOAD-1 (#1404): a skill-load tool (canonical name) returns a skill's instructions, which the model must
-// read whole: PostToolUse lets it through. Claude Code calls it Skill (its PostToolUse matcher leaves it out); OpenCode's
-// native `skill` maps to it. Every other tool output over the trigger keeps the replace.
-export const SKILL_LOAD_TOOLS = Object.freeze(["Skill"]);
+// D-WHOLEDOC-1: subsumes D-1404-SKILL-LOAD-1 (#1404); the env settings mirror CTX_REPLACE_TRIGGER_BYTES.
+export const WHOLE_DOCUMENT_TOOLS_DEFAULT: readonly string[] = Object.freeze(["Read", "view", "Skill"]);
+export const WHOLE_DOCUMENT_TOOLS_ENV = "CTX_WHOLE_DOCUMENT_TOOLS";
+export const WHOLE_DOCUMENT_MAX_BYTES_DEFAULT = 65536;
+export const WHOLE_DOCUMENT_MAX_BYTES_ENV = "CTX_WHOLE_DOCUMENT_MAX_BYTES";
+// One parse rule for the positive-safe-integer env settings.
+function readPositiveSafeInt(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) && n > 0 ? n : fallback;
+}
+export function readWholeDocumentTools(raw: string | undefined): readonly string[] {
+  if (raw === undefined || raw.trim() === "") return WHOLE_DOCUMENT_TOOLS_DEFAULT;
+  const names = raw.split(",").map((n) => n.trim()).filter((n) => n !== "");
+  return names.length === 0 ? WHOLE_DOCUMENT_TOOLS_DEFAULT : names;
+}
+export function readWholeDocumentCap(raw: string | undefined): number {
+  return readPositiveSafeInt(raw, WHOLE_DOCUMENT_MAX_BYTES_DEFAULT);
+}
+export const WHOLE_DOCUMENT_TOOLS = readWholeDocumentTools(process.env[WHOLE_DOCUMENT_TOOLS_ENV]);
+export const WHOLE_DOCUMENT_MAX_BYTES = readWholeDocumentCap(process.env[WHOLE_DOCUMENT_MAX_BYTES_ENV]);
+/** D-WHOLEDOC-1 */
+export function isReadTool(name: string): boolean {
+  return RANGE_READ_TOOLS.includes(name);
+}
+export const DEFAULT_READ_TOOL = "Read"; // D-OUTSIDE-ROUTE-1
+// D-CUTLABEL-1
+export function CUT_LABEL(kept: number, total: number): string {
+  return "context-mode: cut, kept " + String(kept) + " of " + String(total) + " bytes; ranked excerpts, not a contiguous range.";
+}
 export const REPLACE_RETURN_BYTES = 96; // D-M7-SV-3: was 512 (D-M7-SV-2), 1024 before; sweeps in DEVIATIONS
 // D-M2-JSON-1: a parser-found shape digest (schema, counts, whole rows) has its own budget, independent of the handle line.
 export const SHAPE_RETURN_BYTES = 256;

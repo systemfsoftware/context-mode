@@ -18,7 +18,7 @@ export const ERROR_TEXT: Readonly<Record<ErrorCode, string>> = Object.freeze({
   NO_RUNTIME: "No <lang> runtime on PATH. Fix: install it or pick another language.",
   FETCH_FAILED: "Fetch failed: <code>. Fix: check the URL or proxy.",
   SSRF: "Blocked private address <host>. Fix: use a public URL.",
-  OUTSIDE_ROOT: "Path <p> is outside the project. Fix: use a path inside <root>.",
+  OUTSIDE_ROOT: "Path <p> is outside this session's project directory <root>. Fix: <read> <p> in parts with offset and limit when it is over <cap> bytes, or start a session in <root> to run code against it.",
   INVALID_ARGS: "Invalid argument <field>. Fix: <action>.",
   ONE_OF_INPUT: "Pass exactly one of <names>. Fix: drop the extra field.",
   SPAWN_FAILED: "Failed to start the process: <detail>. Fix: check the command and PATH.",
@@ -30,6 +30,27 @@ export const ERROR_TEXT: Readonly<Record<ErrorCode, string>> = Object.freeze({
   BUNDLE_HASH_MISMATCH: "Fetched bundle hash does not match SHA256SUMS. Fix: run ctx_upgrade again.", // impl/07 §6 Errors
   CONFIG_PARSE_FAILED: "<agent> config at <path> did not parse as <format>. Fix: fix the syntax error and re-run ctx_upgrade.", // impl/07 §2 Errors
 });
+
+// D-ERRCLASS-1: a new ErrorCode without an entry here does not compile.
+export type ErrorClass = "refused" | "invalid" | "fault";
+export const ERROR_CLASS: Readonly<Record<ErrorCode, ErrorClass>> = Object.freeze({
+  OUTSIDE_ROOT: "refused", SSRF: "refused",
+  UNKNOWN_FIELD: "invalid", INVALID_ARGS: "invalid", ONE_OF_INPUT: "invalid", TIMEOUT: "invalid",
+  NODE_TOO_OLD: "fault", NO_SQLITE: "fault", DB_GONE: "fault", NO_PROJECT: "fault", NO_RUNTIME: "fault",
+  FETCH_FAILED: "fault", SPAWN_FAILED: "fault", DB_CORRUPT: "fault", SCHEMA_STALE: "fault",
+  NO_GIT_DIR: "fault", NO_HOME: "fault", NO_GIT_BASH: "fault", PLUGIN_ROOT_MISSING: "fault",
+  BUNDLE_HASH_MISMATCH: "fault", CONFIG_PARSE_FAILED: "fault",
+});
+
+// D-ERRCLASS-1
+const ERROR_MARKER: Readonly<Record<ErrorClass, string>> = Object.freeze({
+  refused: "Refused [", invalid: "Invalid call [", fault: "context-mode fault [",
+});
+
+/** D-ERRCLASS-1 */
+export function renderErrorLine(code: ErrorCode, message: string): string {
+  return ERROR_MARKER[ERROR_CLASS[code]] + code + "]: " + message;
+}
 
 // impl/01 §4.3: one left-to-right scan for <name> tokens, no regex.
 export function formatError(code: ErrorCode, vars: Record<string, string | number>): string {
@@ -71,6 +92,6 @@ export class CtxError extends Error {
     this.vars = vars ?? {};
   }
   toLine(): string {
-    return this.message;
+    return renderErrorLine(this.code, this.message);
   }
 }

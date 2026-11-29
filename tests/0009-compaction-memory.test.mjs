@@ -1311,10 +1311,10 @@ describe("ADR-0009 section 8: decision tag, timeline and cross-session ranking i
     const ctx = ctxAt(root, "s1");
     const a = await ctxSearch.handler({ queries: [], sort: "timeline", offset: 20 }, ctx);
     assert.equal(a.isError, true);
-    assert.ok(a.text.startsWith("Invalid argument offset."), a.text);
+    assert.ok(a.text.startsWith("Invalid call [INVALID_ARGS]: Invalid argument offset."), a.text);
     const b = await ctxSearch.handler({ queries: ["x"], after: 1700000000 }, ctx);
     assert.equal(b.isError, true);
-    assert.ok(b.text.startsWith("Invalid argument after."), b.text);
+    assert.ok(b.text.startsWith("Invalid call [INVALID_ARGS]: Invalid argument after."), b.text);
     const c = await ctxSearch.handler({ queries: ["x"], sort: "relevance", after: 1700000000, source: C.DECISION_SOURCE }, ctx);
     assert.equal(c.isError, true);
   }));

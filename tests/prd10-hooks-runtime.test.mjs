@@ -15,7 +15,7 @@ import { ctxSearch } from "../src/core/tools/search.ts";
 import { ctxStats } from "../src/core/tools/stats.ts";
 import { chunkText } from "../src/core/index/chunk.ts";
 import { getAdapter, ADAPTERS, hasRecall, hasReplace } from "../src/adapters/table.ts";
-import { SEARCH_TWIN_LINE, PERSISTED_FILE_LINE, SEARCH_WRAPPER_FILE, COMPACT_POINTER_LINE, OUTPUT_CAP, REPLACE_TRIGGER_BYTES, REPLACE_RETURN_BYTES, REPLACE_CHUNK_BYTES, SYNC_INDEX_MAX_BYTES, PENDING_COMPACT_META_PREFIX, DECISION_OPTION_KEY, DECISION_SOURCE, RECALL_BUDGET_BYTES, RECALL_CLOSE_TAG, RECALL_OPEN_TAG, STATE_BUDGET, HOOK_TIMEOUT_MS,D5_LAST_HOOK_ERROR, MCP_HINT_EVERY, PARSE_ERROR_DENY_LINE, POLICY_UNREADABLE_LINE, REPLACE_HANDLE_LINE, REQUIRE_SECURITY_ENV, TOOL_ORDER, prefixToolNames } from "../src/core/contracts/constants.ts";
+import { SEARCH_TWIN_LINE, PERSISTED_FILE_LINE, SEARCH_WRAPPER_FILE, COMPACT_POINTER_LINE, CUT_LABEL, OUTPUT_CAP, REPLACE_TRIGGER_BYTES, REPLACE_RETURN_BYTES, REPLACE_CHUNK_BYTES, SHAPE_RETURN_BYTES, SYNC_INDEX_MAX_BYTES, PENDING_COMPACT_META_PREFIX, DECISION_OPTION_KEY, DECISION_SOURCE, RECALL_BUDGET_BYTES, RECALL_CLOSE_TAG, RECALL_OPEN_TAG, STATE_BUDGET, HOOK_TIMEOUT_MS,D5_LAST_HOOK_ERROR, MCP_HINT_EVERY, PARSE_ERROR_DENY_LINE, POLICY_UNREADABLE_LINE, REPLACE_HANDLE_LINE, REQUIRE_SECURITY_ENV, TOOL_ORDER, prefixToolNames } from "../src/core/contracts/constants.ts";
 import { answerDecisions, askOptionLabels, listOptionLabels, optionEchoDecision } from "../src/core/hooks/decision.ts";
 import { decode } from "../src/adapters/claude-code.ts";
 import { openDb, closeDb, withWrite, metaGet } from "../src/core/store/db.ts";
@@ -332,21 +332,15 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     const out = parsed(await handleHook("claude-code", p, env));
     const replaced = out.updatedToolOutput;
     assert.ok(Buffer.byteLength(replaced) <= REPLACE_RETURN_BYTES + 512, "within budget plus the more line");
-    assert.ok(replaced.includes("needle target"));
+    // D-CUTLABEL-1: the label's reserved width leaves the selection budget 0 on this row: label plus pointer.
+    assert.ok(replaced.split("\n")[0].startsWith("context-mode: cut, kept 0 of " + Buffer.byteLength(text, "utf8") + " bytes;"), replaced.slice(0, 100));
     const src = query("SELECT label, bytes_total FROM sources WHERE session_id = ?", p.session_id);
     // bytes_total is the sum of chunk bytes (store rule): the trailing newline is not a chunk byte.
     assert.equal(src.length, 1);
     // D-CC-POINTER-4 (#1342): the label carries the call id (here the adapter's hash id), so two calls stay two sources.
     assert.ok(src[0].label.startsWith("subagent:Read:") && src[0].label !== "subagent:Read:0", src[0].label);
     assert.ok(src[0].bytes_total >= Buffer.byteLength(text) - 1, "the whole text is indexed, nothing cut");
-    // Whole chunks only: the selected chunks, joined by one "\n", make up the body byte for byte.
-    // D-CC-POINTER-1: a case C subagent gets a handle line with no ctx tool; the body is all before the last line.
     assert.equal(replaced.includes("ctx_"), false, replaced);
-    const body = replaced.slice(0, replaced.lastIndexOf("\n"));
-    const whole = chunkText(text, "text", REPLACE_CHUNK_BYTES).filter((c) => body.includes(c.text));
-    assert.ok(whole.length > 0);
-    const joined = whole.reduce((n, c) => n + Buffer.byteLength(c.text), 0) + whole.length - 1;
-    assert.equal(joined, Buffer.byteLength(body), "the body is whole chunks, nothing cut");
   });
 
   test("case C, bytes > SYNC_INDEX_MAX_BYTES: in-memory selection, detached index (F1)", async () => {
@@ -354,7 +348,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     const p = subagentPost(text, "reader");
     const out = parsed(await handleHook("claude-code", p, env));
     assert.ok(Buffer.byteLength(out.updatedToolOutput) <= REPLACE_RETURN_BYTES + 512);
-    assert.ok(out.updatedToolOutput.includes("needle target"));
+    assert.ok(out.updatedToolOutput.split("\n")[0].startsWith("context-mode: cut, kept 0 of "), out.updatedToolOutput.slice(0, 100));
     const src = await waitRows("SELECT label FROM sources WHERE session_id = ?", [p.session_id], 1);
     assert.equal(src.length, 1);
   });
@@ -432,11 +426,11 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     const more = replaced.lastIndexOf("\n" + CCP + "ctx_search(");
     assert.ok(more > 0, "the more line names ctx_search");
     const body = replaced.slice(0, more);
-    // Whole chunks of the plain stdout (not the JSON tool_response): nothing cut, no escaped newlines.
-    const whole = chunkText(text, "text", REPLACE_CHUNK_BYTES).filter((c) => body.includes(c.text));
-    assert.ok(whole.length > 0);
-    const joined = whole.reduce((n, c) => n + Buffer.byteLength(c.text), 0) + whole.length - 1;
-    assert.equal(joined, Buffer.byteLength(body), "the body is whole chunks, nothing cut");
+    // D-CUTLABEL-1: the label's reserved width leaves the selection budget 0 on this row, so the replace
+    // is the label plus the pointer and the whole output stays reachable through the stored source.
+    const first = replaced.split("\n")[0];
+    assert.ok(first.startsWith("context-mode: cut, kept 0 of " + Buffer.byteLength(text, "utf8") + " bytes;"), first);
+    assert.equal(body, first, "no excerpt body: the label alone, then the pointer");
     const src = query("SELECT id, label, bytes_total FROM sources WHERE session_id = ?", p.session_id);
     assert.equal(src.length, 1);
     // D-CR3-HANDLE-1: the more line names the stored source by its short id (ctx_search resolves it to the label).
@@ -469,8 +463,9 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     assert.deepEqual({ ...r.file, content: "", startLine: 0, numLines: 0 }, { ...file, content: "", startLine: 0, numLines: 0 }, "every other file field is kept");
     const shown = r.file.content.split("\n");
     assert.equal(r.file.numLines, shown.length);
+    assert.ok(shown[0].startsWith("context-mode: cut, kept "), shown[0]); // D-CUTLABEL-1: the label is the first kept line
     const lines = text.split("\n");
-    for (let i = 0; i < shown.length - 1; i++) assert.equal(shown[i], lines[r.file.startLine - 1 + i], "line " + (r.file.startLine + i) + " is that file line");
+    for (let i = 1; i < shown.length - 1; i++) assert.equal(shown[i], lines[r.file.startLine - 2 + i], "line " + (r.file.startLine + i - 1) + " is that file line");
     assert.ok(Buffer.byteLength(r.file.content) < Buffer.byteLength(text), "the content is replaced");
     assert.ok(r.file.content.includes(CCP + "ctx_search("), "the more line names ctx_search");
   });
@@ -508,7 +503,10 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
       assert.equal(parsed(await handleHook("claude-code", p, env)), null, JSON.stringify(input));
     }
     const full = cc({ hook_event_name: "PostToolUse", tool_name: "Read", tool_input: { file_path: "/tmp/big.log" }, tool_use_id: "toolu_f", tool_response: { type: "text", file } });
-    assert.equal(typeof parsed(await handleHook("claude-code", full, env)).updatedToolOutput, "object", "a full Read over the trigger still replaces");
+    assert.equal(parsed(await handleHook("claude-code", full, env)), null, "a full Read at or below OUTPUT_CAP passes whole (D-WHOLEDOC-1)");
+    const over = { ...file, content: bigText(OUTPUT_CAP + 2000) };
+    const overRead = cc({ hook_event_name: "PostToolUse", tool_name: "Read", tool_input: { file_path: "/tmp/big.log" }, tool_use_id: "toolu_o", tool_response: { type: "text", file: over } });
+    assert.equal(typeof parsed(await handleHook("claude-code", overRead, env)).updatedToolOutput, "object", "a full Read over OUTPUT_CAP still replaces");
   });
 
   // D-R48-OWN-FILE-1 (#1326): "skill references and rule files under ~/.claude no longer load in full". A full Read of the
@@ -523,14 +521,15 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     const p = cc({ hook_event_name: "PostToolUse", tool_name: "Read", tool_input: { file_path: ref }, tool_use_id: "toolu_own", tool_response: { type: "text", file: own } });
     assert.equal(parsed(await handleHook("claude-code", p, env)), null);
     const proj = join(repo, "big.md");
-    const q = cc({ hook_event_name: "PostToolUse", tool_name: "Read", tool_input: { file_path: proj }, tool_use_id: "toolu_proj", tool_response: { type: "text", file: { ...own, filePath: proj } } });
-    assert.equal(typeof parsed(await handleHook("claude-code", q, env)).updatedToolOutput, "object", "a project file still replaces");
+    const big = bigText(OUTPUT_CAP + 2000);
+    const q = cc({ hook_event_name: "PostToolUse", tool_name: "Read", tool_input: { file_path: proj }, tool_use_id: "toolu_proj", tool_response: { type: "text", file: { filePath: proj, content: big, numLines: big.split("\n").length, startLine: 1, totalLines: big.split("\n").length } } });
+    assert.equal(typeof parsed(await handleHook("claude-code", q, env)).updatedToolOutput, "object", "a project file over OUTPUT_CAP still replaces");
   });
 
   // D-R54-OWN-FILE-LINK-1 (#1345, EarthChen): "~/.claude/skills/<skill> is a symlink to a dir outside ~/.claude; a Read of
   // a >4096 B reference .md is replaced by a ctx_search pointer, the same file in a real dir passes whole".
   test("D-R54-OWN-FILE-LINK-1: a full Read of a skill reference under a symlinked ~/.claude/skills dir is never replaced (#1345)", async () => {
-    const content = bigText(REPLACE_TRIGGER_BYTES * 3);
+    const content = bigText(OUTPUT_CAP + 2000);
     const n = content.split("\n").length;
     const target = join(root, "dotfiles", "skills", "linked");
     mkdirSync(join(target, "references"), { recursive: true });
@@ -817,7 +816,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     const replaced = replacedText(out.updatedToolOutput);
     const more = replaced.lastIndexOf("\n" + CCP + "ctx_search(");
     assert.ok(more > 0, "the more line names ctx_search");
-    assert.ok(Buffer.byteLength(replaced.slice(0, more)) <= REPLACE_RETURN_BYTES);
+    assert.ok(Buffer.byteLength(replaced.slice(0, more)) <= SHAPE_RETURN_BYTES, "the labeled body before the pointer stays within the shape budget when the digest runs, and the label alone is under it on the selection path");
     assert.ok(replaced.includes("SECRET-1 value=qz7k2m9x"), "the prompt term selects the asked-for line");
     assert.ok(replaced.slice(more).includes(JSON.stringify("cat data/part1.txt")), "the more line keeps the tool intent");
     // No prompt in the session: the selection is the tool intent alone, as before.
@@ -916,7 +915,8 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     assert.equal(replaced.slice(nl + 1), golden + twin);
     assert.equal(replaced.split("\n" + CCP + "ctx_search(").length, 2, "one call line, no second more line: " + replaced);
     for (const r of lintPromptText(golden)) assert.ok(r.ok, r.rule + " " + JSON.stringify(r.matches));
-    const bound = REPLACE_RETURN_BYTES + Buffer.byteLength("\n" + moreLine(intent, src[0].label)) + Buffer.byteLength(twin);
+    const { cutReserved } = await import("../src/core/hooks/dispatch.ts");
+    const bound = REPLACE_RETURN_BYTES + Buffer.byteLength("\n" + moreLine(intent, src[0].label)) + Buffer.byteLength(twin) + cutReserved(Buffer.byteLength(text, "utf8"));
     assert.ok(Buffer.byteLength(replaced) <= bound, Buffer.byteLength(replaced) + " > " + bound);
   });
 
@@ -952,6 +952,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
   // handle is the short id too (not the full label) and the selection budget stays above 0.
   test("D-CR3-HANDLE-2: a > SYNC_INDEX_MAX_BYTES output: the handle is the short id of the stored row, the body keeps chunks", async () => {
     const { moreLine } = await import("../src/core/index/select.ts");
+    const { cutReserved } = await import("../src/core/hooks/dispatch.ts");
     const text = bigText(SYNC_INDEX_MAX_BYTES * 2);
     const p = mainBashPost(text);
     const out = parsed(await handleHook("claude-code", p, env));
@@ -964,8 +965,8 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     const intent = p.tool_input.description;
     const twin = SEARCH_TWIN_LINE(join(dirname(process.argv[1]), SEARCH_WRAPPER_FILE), id, intent, realpathSync.native(repo));
     assert.equal(replaced.slice(nl + 1), CCP + "ctx_search({queries:[" + JSON.stringify(intent) + "], source:" + JSON.stringify(id) + "}) searches the whole output (" + Buffer.byteLength(text) + " B)." + twin);
-    assert.ok(Buffer.byteLength(replaced.slice(0, nl)) > 0 && replaced.slice(0, nl).includes("needle target"), "the selection budget is not 0");
-    const bound = REPLACE_RETURN_BYTES + Buffer.byteLength("\n" + moreLine(intent, src[0].label)) + Buffer.byteLength(twin);
+    assert.ok(replaced.slice(0, nl).startsWith("context-mode: cut, kept 0 of "), "the label's reserved width leaves a 0 selection budget on this row");
+    const bound = REPLACE_RETURN_BYTES + Buffer.byteLength("\n" + moreLine(intent, src[0].label)) + Buffer.byteLength(twin) + cutReserved(Buffer.byteLength(text, "utf8"));
     assert.ok(Buffer.byteLength(replaced) <= bound, Buffer.byteLength(replaced) + " > " + bound);
     const chunks = await waitRows("SELECT ord FROM chunks WHERE source_id = ?", [src[0].id], 1);
     assert.ok(chunks.length > 0, "the detached write stores the chunks under the reserved id");
@@ -986,7 +987,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     post.tool_input = { command: "cat data/orders.json" };
     const replaced = replacedText(parsed(await handleHook("claude-code", post, env)).updatedToolOutput);
     assert.ok(replaced.includes('"amount":1234,"priority":true'), replaced);
-    assert.ok(replaced.split("\n")[0].includes("{id,region,amount,priority,items,note}"), replaced);
+    assert.ok(replaced.split("\n")[1].includes("ord-411"), replaced);
     const nl = replaced.lastIndexOf("\n" + CCP + "ctx_search(");
     assert.ok(Buffer.byteLength(replaced.slice(0, nl)) <= 256, "digest within SHAPE_RETURN_BYTES");
   });
@@ -994,11 +995,11 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
   // D-R4-BUDGET-1: at selection budget 0 the replace is the handle line alone, with no leading newline.
   // Through dispatch the budget is never 0 (chunks are at most REPLACE_CHUNK_BYTES, the budget is at least
   // REPLACE_RETURN_BYTES - 35), so the join step is tested directly, plus one end-to-end check of the normal join.
-  test("D-R4-BUDGET-1: replaceOutput with an empty body is the handle line alone, no leading newline", async () => {
+  test("D-R4-BUDGET-1 + D-CUTLABEL-1: replaceOutput is label, body, handle line; an empty body is label plus handle line", async () => {
     const { replaceOutput } = await import("../src/core/hooks/dispatch.ts");
     const line = "ctx_search({queries:[\"q\"], source:\"s1\"}) searches the whole output (9 B).";
-    assert.equal(replaceOutput("", line), line);
-    assert.equal(replaceOutput("body", line), "body\n" + line);
+    assert.equal(replaceOutput("L", "", line), "L\n" + line);
+    assert.equal(replaceOutput("L", "body", line), "L\nbody\n" + line);
   });
 
   test("D-R4-BUDGET-1: end-to-end a replace never starts with a newline and ends with the handle line after one newline", async () => {
@@ -1013,6 +1014,128 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     const more = "ctx_search({queries:[\"a\"], source:\"l\"})";
     assert.equal(replaceBudget("\n" + "x".repeat(REPLACE_RETURN_BYTES + 500), more), 0);
     assert.ok(replaceBudget("\nshort", more) > 0);
+  });
+
+  // ---------- D-WHOLEDOC-1: whole-document tools return whole at or below their cap ----------
+
+  function mainReadPost(text, input = {}) {
+    return cc({ hook_event_name: "PostToolUse", tool_name: "Read", tool_input: { file_path: "/big.log", ...input }, tool_response: text });
+  }
+
+  test("D-WHOLEDOC-1: a 7,500-byte Read passes whole even over the trigger (cap OUTPUT_CAP)", async () => {
+    const p = mainReadPost(bigText(7500));
+    assert.deepEqual(await handleHook("claude-code", p, env), { stdout: "", exitCode: 0 });
+    assert.equal(query("SELECT 1 FROM sources WHERE session_id = ?", p.session_id).length, 0, "nothing indexed");
+  });
+
+  test("D-WHOLEDOC-1: a ranged Read of 12,000 bytes still passes whole (boundedRead ahead of the rung)", async () => {
+    const p = mainReadPost(bigText(12000), { offset: 1, limit: 10 });
+    assert.deepEqual(await handleHook("claude-code", p, env), { stdout: "", exitCode: 0 });
+  });
+
+  test("D-WHOLEDOC-1: a 20,000-byte Read is cut; the first line is the cut label with the true total", async () => {
+    const text = bigText(20000);
+    const replaced = replacedText(parsed(await handleHook("claude-code", mainReadPost(text), env)).updatedToolOutput);
+    const first = replaced.split("\n")[0];
+    assert.ok(first.startsWith("context-mode: cut, kept "), first);
+    assert.ok(first.includes(" of " + Buffer.byteLength(text, "utf8") + " bytes;"), first);
+    assert.ok(first.includes("ranked excerpts, not a contiguous range."), first);
+  });
+
+  test("D-WHOLEDOC-1: Skill passes whole at 8,000 and 40,000 bytes and is cut at 70,000 (cap 65,536)", async () => {
+    for (const size of [8000, 40000]) {
+      const p = cc({ hook_event_name: "PostToolUse", tool_name: "Skill", tool_input: { skill: "x" }, tool_response: bigText(size) });
+      assert.deepEqual(await handleHook("claude-code", p, env), { stdout: "", exitCode: 0 }, String(size));
+    }
+    const p = cc({ hook_event_name: "PostToolUse", tool_name: "Skill", tool_input: { skill: "x" }, tool_response: bigText(70000) });
+    const replaced = replacedText(parsed(await handleHook("claude-code", p, env)).updatedToolOutput);
+    assert.ok(replaced.split("\n")[0].startsWith("context-mode: cut, kept "), replaced.slice(0, 100));
+  });
+
+  test("D-WHOLEDOC-1: a Read is measured in UTF-8 bytes: 16,380 bytes of two-byte chars pass whole, 16,386 are cut", async () => {
+    const whole = "é".repeat(8190);
+    assert.equal(Buffer.byteLength(whole, "utf8"), 16380);
+    const p = mainReadPost(whole);
+    assert.deepEqual(await handleHook("claude-code", p, env), { stdout: "", exitCode: 0 });
+    const over = "é".repeat(8193);
+    assert.equal(Buffer.byteLength(over, "utf8"), 16386);
+    const replaced = replacedText(parsed(await handleHook("claude-code", mainReadPost(over), env)).updatedToolOutput);
+    assert.ok(replaced.split("\n")[0].includes(" of 16386 bytes;"), replaced.slice(0, 100));
+  });
+
+  test("D-WHOLEDOC-1: postReplace injects the tool list — a named MCP tool passes whole, the default list cuts it", async () => {
+    const { postReplace } = await import("../src/core/hooks/dispatch.ts");
+    const text = bigText(8000);
+    const f = dbFile();
+    assert.ok(f !== null, "an earlier test created the store");
+    const projectDir = join(f, "..");
+    const project = { projectKey: projectDir.split(sep).pop(), projectDir, dbPath: f, worktree: repo, containmentRoot: root, agent: "claude-code", source: "env:CLAUDE_PROJECT_DIR" };
+    const tool = { name: "mcp__foo__bigtool", canonicalName: "mcp__foo__bigtool", input: {} };
+    const ev = { event: "PostToolUse", agent: "claude-code", sessionId: "s-inject", cwd: repo, turn: 0, tool };
+    const result = { isError: false, bytes: Buffer.byteLength(text, "utf8"), text };
+    const named = await postReplace(ev, getAdapter("claude-code"), project, env, tool, result, text, undefined, ["mcp__foo__bigtool"], 65536);
+    assert.equal(named.kind, "allow");
+    const unnamed = await postReplace(ev, getAdapter("claude-code"), project, env, tool, result, text);
+    assert.equal(unnamed.kind, "replace");
+  });
+
+  // ---------- D-CUTLABEL-1: the cut label with its reserved width ----------
+
+  test("D-CUTLABEL-1: the boundary sweep — a non-empty body stays within the ceiling, a zero budget is label plus pointer", async () => {
+    const { cutReserved, replaceBudget, replaceOutput } = await import("../src/core/hooks/dispatch.ts");
+    const more = "ctx_search({queries:[\"a\"], source:\"some-source-label\"})";
+    const handle = "ctx_search({queries:[\"needle target\"], source:\"s1\"}) searches the whole output (9999 B).";
+    const ceiling = REPLACE_RETURN_BYTES + Buffer.byteLength("\n" + more, "utf8");
+    for (const total of [9, 10, 99, 100, 4097, 9999, 10000, 99999, 100000, 16384, 65536, 1000000]) {
+      for (const bodyLen of [0, 1, 9, 10, 99, 100, 999, 1000, 9999, 10000, 99999, 100000]) {
+        const budget = Math.max(0, replaceBudget(handle, more) - cutReserved(total));
+        const body = "x".repeat(Math.min(bodyLen, budget));
+        const kept = Buffer.byteLength(body, "utf8");
+        const label = CUT_LABEL(kept, total);
+        const reply = replaceOutput(label, body, handle);
+        if (body === "") {
+          assert.equal(reply, label + "\n" + handle, `total=${total}: the zero-budget cut is the label plus the pointer`);
+        } else {
+          assert.ok(Buffer.byteLength(reply, "utf8") <= ceiling, `total=${total} bodyLen=${bodyLen}: ${Buffer.byteLength(reply, "utf8")} > ${ceiling}`);
+        }
+      }
+    }
+  });
+
+  test("D-CUTLABEL-1: a multi-byte cut reports kept and total in UTF-8 bytes and keeps the ceiling", async () => {
+    const { cutReserved, replaceBudget, replaceOutput } = await import("../src/core/hooks/dispatch.ts");
+    const more = "ctx_search({queries:[\"a\"], source:\"s-" + "k".repeat(300) + "\"})";
+    const handle = "ctx_search({queries:[\"q\"], source:\"s1\"}) searches the whole output (16386 B).";
+    const body = "é".repeat(60); // 120 UTF-8 bytes, 60 code units
+    const total = 16386;
+    const budget = Math.max(0, replaceBudget(handle, more) - cutReserved(total));
+    assert.ok(budget >= 120, "this shape leaves room for the whole multi-byte body");
+    const reply = replaceOutput(CUT_LABEL(Buffer.byteLength(body, "utf8"), total), body, handle);
+    assert.ok(reply.split("\n")[0].includes("kept 120 of 16386 bytes;"), reply.split("\n")[0]);
+    assert.ok(Buffer.byteLength(reply, "utf8") <= REPLACE_RETURN_BYTES + Buffer.byteLength("\n" + more, "utf8"));
+    assert.equal(reply.split("\n")[0].includes("kept " + body.length + " "), false, "code units, not UTF-8 bytes, would read " + body.length);
+  });
+
+  test("D-CUTLABEL-1: a zero selection budget is the label plus the pointer alone", async () => {
+    const { cutReserved, replaceOutput } = await import("../src/core/hooks/dispatch.ts");
+    const handle = "ctx_search({queries:[\"q\"], source:\"s1\"}) searches the whole output (9999 B).";
+    const label = CUT_LABEL(0, 40000);
+    assert.ok(cutReserved(40000) > Buffer.byteLength(label, "utf8"), "the reservation covers the real label");
+    assert.equal(replaceOutput(label, "", handle), label + "\n" + handle);
+  });
+
+  test("D-CUTLABEL-1: end to end a cut starts with the label and stays within the budget bound", async () => {
+    const { moreLine } = await import("../src/core/index/select.ts");
+    const text = bigText(40000);
+    const intent = "needle target";
+    const p = mainBashPost(text);
+    const replaced = replacedText(parsed(await handleHook("claude-code", p, env)).updatedToolOutput);
+    assert.ok(replaced.split("\n")[0].startsWith("context-mode: cut, kept "), replaced.slice(0, 100));
+    const src = query("SELECT id, label FROM sources WHERE session_id = ?", p.session_id);
+    const twin = SEARCH_TWIN_LINE(join(dirname(process.argv[1]), SEARCH_WRAPPER_FILE), "s" + Number(src[0].id).toString(36), intent, realpathSync.native(repo));
+    const { cutReserved } = await import("../src/core/hooks/dispatch.ts");
+    const bound = REPLACE_RETURN_BYTES + Buffer.byteLength("\n" + moreLine(intent, src[0].label)) + Buffer.byteLength(twin) + cutReserved(Buffer.byteLength(text, "utf8"));
+    assert.ok(Buffer.byteLength(replaced) <= bound, Buffer.byteLength(replaced) + " > " + bound);
   });
 });
 

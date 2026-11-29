@@ -4,7 +4,7 @@
 // (ContentStore + SessionDB + auto-memory, oldest first, epoch-ms `after` cursor).
 import { z } from "zod/v4";
 import { DECISION_SOURCE, LABEL_PAGE_BYTES, OUTPUT_CAP, SEARCH_PAGE_SIZE, SEARCH_REPLY_HITS, SNIPPET_MAX_BYTES } from "../contracts/constants.ts";
-import { formatError } from "../contracts/errors.ts";
+import { formatError, renderErrorLine } from "../contracts/errors.ts";
 import type { CtxSearchInput, DbHandle, Hit, SearchScope, TimelineRow, ToolContext, ToolReply } from "../contracts/types.ts";
 import { capBytes } from "../sandbox/cap.ts";
 import { closeDb, openDb } from "../store/db.ts";
@@ -44,7 +44,7 @@ function reply(text: string, isError: boolean): ToolReply {
 }
 
 function invalid(field: string, action: string): ToolReply {
-  return reply(formatError("INVALID_ARGS", { field, action }), true);
+  return reply(renderErrorLine("INVALID_ARGS", formatError("INVALID_ARGS", { field, action })), true); // D-ERRCLASS-1: the marker rides every rendered error line
 }
 
 function sourceCount(db: DbHandle, scope: SearchScope, ctx: ToolContext, source: string | undefined): number {

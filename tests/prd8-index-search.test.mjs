@@ -783,7 +783,7 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
         const root = mkdtempSync(join(tmpdir(), "cm-walk2-"));
         const outerContain = mkdtempSync(join(tmpdir(), "cm-walk2-contain-"));
         try {
-          assert.throws(() => walkDir(root, outerContain), /OUTSIDE_ROOT|outside the project/);
+          assert.throws(() => walkDir(root, outerContain), /OUTSIDE_ROOT|outside this session's project directory/);
         } finally {
           rmSync(root, { recursive: true, force: true });
           rmSync(outerContain, { recursive: true, force: true });
@@ -3195,7 +3195,7 @@ describe("PRD-v2 section 8 / ctx_index", () => {
       const out = await ctxIndex.handler({}, ctxFor(root));
       assert.equal(out.isError, true);
       // Canonical 00 §3.3 text (DECISIONS-r9 M23, impl/05 A5), DEVIATIONS D-M2-T8-1.
-      assert.equal(out.text, "Pass exactly one of path, content, url. Fix: drop the extra field.");
+      assert.equal(out.text, "Invalid call [ONE_OF_INPUT]: Pass exactly one of path, content, url. Fix: drop the extra field.");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -3227,7 +3227,8 @@ describe("PRD-v2 section 8 / ctx_index", () => {
     try {
       const out = await ctxIndex.handler({ path: "../../../etc/passwd" }, ctxFor(root));
       assert.equal(out.isError, true);
-      assert.ok(/outside the project/.test(out.text));
+      assert.ok(/Refused \[OUTSIDE_ROOT\]: /.test(out.text), out.text);
+      assert.ok(/outside this session's project directory/.test(out.text), out.text);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -3307,7 +3308,7 @@ describe("PRD-v2 section 8 / ctx_index", () => {
       const tls = await withDns({ "gateway.docker.internal": "127.0.0.1" }, () =>
         withProxyEnv({ https_proxy: `http://gateway.docker.internal:${p.port}` }, () =>
           ctxIndex.handler({ url: "https://docs.parity.test/page" }, ctxFor(root))));
-      assert.equal(tls.text, "Fetch failed: 403. Fix: check the URL or proxy.", "the CONNECT reached the proxy");
+      assert.equal(tls.text, "context-mode fault [FETCH_FAILED]: Fetch failed: 403. Fix: check the URL or proxy.", "the CONNECT reached the proxy");
       assert.ok(p.seen.some((x) => x.method === "CONNECT" && x.url === "docs.parity.test:443"), JSON.stringify(p.seen));
     } finally {
       await p.close();
@@ -3321,7 +3322,7 @@ describe("PRD-v2 section 8 / ctx_index", () => {
       for (const url of ["http://cm-v2-unreachable.invalid/x", "ftp://example.com/x", "not a url"]) {
         const out = await withProxyEnv({}, () => ctxIndex.handler({ url }, ctxFor(root)));
         assert.equal(out.isError, true, url);
-        assert.ok(out.text.startsWith("Fetch failed: "), out.text);
+        assert.ok(out.text.startsWith("context-mode fault [FETCH_FAILED]: Fetch failed: "), out.text);
         assert.ok(out.text.endsWith(". Fix: check the URL or proxy."), out.text);
         assert.ok(!out.text.includes("\n"), out.text);
         assert.ok(!out.text.includes(" at "), out.text);

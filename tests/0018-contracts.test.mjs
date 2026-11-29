@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { AGENT_IDS } from "../src/core/contracts/agents.ts";
 import * as C from "../src/core/contracts/constants.ts";
 import { HOOK_HOST_FILE } from "../src/core/contracts/constants.ts";
-import { CtxError, ERROR_TEXT, formatError } from "../src/core/contracts/errors.ts";
+import { CtxError, ERROR_CLASS, ERROR_TEXT, formatError } from "../src/core/contracts/errors.ts";
 import { ADAPTERS } from "../src/adapters/table.ts";
 
 // Concurrent.
@@ -72,11 +72,34 @@ describe("ADR-0018: contracts (concurrent)", { concurrency: CONC }, () => {
       assert.equal(C.COMPACT_POINTER_LINE, 'context-mode: earlier work of this session is in ctx_resume (state block) and ctx_search(scope:"session", sort:"timeline").');
       assert.equal("READ_HINT_BYTES" in C, false, "READ_HINT_BYTES is retired (DECISIONS-r8)");
       // D-M1-3: impl/00 names win; one name per value, no dead constant.
-      for (const k of ["NODE_MIN_VERSION", "INDEX_WRITE_BATCH_BYTES", "OWNER_PID_STALE_CHECK_MS"]) assert.equal(k in C, false, `${k} must not exist (D-M1-3)`);
+      for (const k of ["NODE_MIN_VERSION", "INDEX_WRITE_BATCH_BYTES", "OWNER_PID_STALE_CHECK_MS", "SKILL_LOAD_TOOLS"]) assert.equal(k in C, false, `${k} must not exist (D-M1-3)`);
     });
 
     test("SNIPPET_MAX_BYTES fits OUTPUT_CAP / SEARCH_PAGE_SIZE (DECISIONS-r9 M21)", () => {
       assert.ok(C.SNIPPET_MAX_BYTES <= Math.floor(C.OUTPUT_CAP / C.SEARCH_PAGE_SIZE));
+    });
+
+    test("whole-document settings: defaults, env names and the read-once readers (D-WHOLEDOC-1)", () => {
+      assert.deepEqual([...C.WHOLE_DOCUMENT_TOOLS_DEFAULT], ["Read", "view", "Skill"]);
+      assert.ok(Object.isFrozen(C.WHOLE_DOCUMENT_TOOLS_DEFAULT));
+      assert.equal(C.WHOLE_DOCUMENT_MAX_BYTES_DEFAULT, 65536);
+      assert.equal(C.WHOLE_DOCUMENT_TOOLS_ENV, "CTX_WHOLE_DOCUMENT_TOOLS");
+      assert.equal(C.WHOLE_DOCUMENT_MAX_BYTES_ENV, "CTX_WHOLE_DOCUMENT_MAX_BYTES");
+      assert.deepEqual([...C.readWholeDocumentTools(undefined)], ["Read", "view", "Skill"]);
+      assert.deepEqual([...C.readWholeDocumentTools("")], ["Read", "view", "Skill"]);
+      assert.deepEqual([...C.readWholeDocumentTools(" , ,")], ["Read", "view", "Skill"]);
+      assert.deepEqual([...C.readWholeDocumentTools(" mcp__x__big , Read ")], ["mcp__x__big", "Read"]);
+      assert.equal(C.readWholeDocumentCap(undefined), 65536);
+      assert.equal(C.readWholeDocumentCap(""), 65536);
+      assert.equal(C.readWholeDocumentCap("0"), 65536);
+      assert.equal(C.readWholeDocumentCap("-4"), 65536);
+      assert.equal(C.readWholeDocumentCap("1.5"), 65536);
+      assert.equal(C.readWholeDocumentCap("8192"), 8192);
+      assert.equal(C.isReadTool("Read"), true);
+      assert.equal(C.isReadTool("view"), true);
+      assert.equal(C.isReadTool("Skill"), false);
+      assert.equal(C.DEFAULT_READ_TOOL, "Read");
+      assert.equal(C.CUT_LABEL(120, 16386), "context-mode: cut, kept 120 of 16386 bytes; ranked excerpts, not a contiguous range.");
     });
 
     test("MCP_HINT_EVERY defaults to 10 without a valid env override", () => {
@@ -99,7 +122,7 @@ describe("ADR-0018: contracts (concurrent)", { concurrency: CONC }, () => {
     const VARS = {
       NODE_TOO_OLD: { v: "22.1.0" }, NO_SQLITE: {}, DB_GONE: {}, NO_PROJECT: { kind: "spawn-cwd" },
       UNKNOWN_FIELD: { f: "query" }, TIMEOUT: { ms: 600000 }, NO_RUNTIME: { lang: "python" },
-      NO_GIT_BASH: {}, FETCH_FAILED: { code: "ENOTFOUND" }, SSRF: { host: "127.0.0.1" }, OUTSIDE_ROOT: { p: "/etc/passwd", root: "/repo" },
+      NO_GIT_BASH: {}, FETCH_FAILED: { code: "ENOTFOUND" }, SSRF: { host: "127.0.0.1" }, OUTSIDE_ROOT: { p: "/etc/passwd", root: "/repo", read: "Read", cap: "16384" },
       INVALID_ARGS: { field: "offset", action: "drop offset with sort:\"timeline\"" }, ONE_OF_INPUT: { names: "code, file" },
       SPAWN_FAILED: { detail: "ENOENT" },
       DB_CORRUPT: {}, SCHEMA_STALE: { found: 2, want: 1 }, NO_GIT_DIR: { path: "/repo" }, NO_HOME: { name: "HOME" },
@@ -118,7 +141,7 @@ describe("ADR-0018: contracts (concurrent)", { concurrency: CONC }, () => {
       NO_GIT_BASH: "Git Bash not found. Fix: install Git for Windows.",
       FETCH_FAILED: "Fetch failed: ENOTFOUND. Fix: check the URL or proxy.",
       SSRF: "Blocked private address 127.0.0.1. Fix: use a public URL.",
-      OUTSIDE_ROOT: "Path /etc/passwd is outside the project. Fix: use a path inside /repo.",
+      OUTSIDE_ROOT: "Path /etc/passwd is outside this session's project directory /repo. Fix: Read /etc/passwd in parts with offset and limit when it is over 16384 bytes, or start a session in /repo to run code against it.",
       INVALID_ARGS: 'Invalid argument offset. Fix: drop offset with sort:"timeline".',
       ONE_OF_INPUT: "Pass exactly one of code, file. Fix: drop the extra field.",
       SPAWN_FAILED: "Failed to start the process: ENOENT. Fix: check the command and PATH.",
@@ -173,16 +196,59 @@ describe("ADR-0018: contracts (concurrent)", { concurrency: CONC }, () => {
       assert.throws(() => formatError("OUTSIDE_ROOT", { p: "/x" }), /missing var root for OUTSIDE_ROOT/);
     });
 
-    test("CtxError carries code, vars and the one-line message; toLine() === message", () => {
+    test("CtxError carries code, vars; toLine renders the class marker with the code before the text (R2)", () => {
       const e = new CtxError("TIMEOUT", { ms: 1000 });
       assert.ok(e instanceof Error);
       assert.equal(e.code, "TIMEOUT");
       assert.deepEqual(e.vars, { ms: 1000 });
       assert.equal(e.message, "Timed out after 1000 ms. Fix: pass background: true.");
-      assert.equal(e.toLine(), e.message);
+      assert.equal(e.toLine(), "Invalid call [TIMEOUT]: " + e.message);
       const bare = new CtxError("DB_GONE");
       assert.deepEqual(bare.vars, {});
-      assert.equal(bare.toLine(), EXPECTED.DB_GONE);
+      assert.equal(bare.toLine(), "context-mode fault [DB_GONE]: " + EXPECTED.DB_GONE);
+    });
+
+    test("ERROR_CLASS classifies every code exactly once (R1): refused, invalid call, fault", () => {
+      assert.deepEqual(Object.keys(ERROR_CLASS).sort(), Object.keys(ERROR_TEXT).sort());
+      assert.ok(Object.isFrozen(ERROR_CLASS));
+      for (const code of ["OUTSIDE_ROOT", "SSRF"]) assert.equal(ERROR_CLASS[code], "refused", code);
+      for (const code of ["UNKNOWN_FIELD", "INVALID_ARGS", "ONE_OF_INPUT", "TIMEOUT"]) assert.equal(ERROR_CLASS[code], "invalid", code);
+      for (const code of Object.keys(ERROR_TEXT)) {
+        if (["OUTSIDE_ROOT", "SSRF", "UNKNOWN_FIELD", "INVALID_ARGS", "ONE_OF_INPUT", "TIMEOUT"].includes(code)) continue;
+        assert.equal(ERROR_CLASS[code], "fault", code);
+      }
+    });
+
+    test("the three class markers are pairwise distinct and render with the code (R2)", () => {
+      const refused = new CtxError("OUTSIDE_ROOT", VARS.OUTSIDE_ROOT).toLine();
+      const invalid = new CtxError("TIMEOUT", VARS.TIMEOUT).toLine();
+      const fault = new CtxError("DB_CORRUPT", VARS.DB_CORRUPT).toLine();
+      assert.ok(refused.startsWith("Refused [OUTSIDE_ROOT]: "), refused);
+      assert.ok(invalid.startsWith("Invalid call [TIMEOUT]: "), invalid);
+      assert.ok(fault.startsWith("context-mode fault [DB_CORRUPT]: "), fault);
+      const prefixes = [refused, invalid, fault].map((l) => l.slice(0, l.indexOf("]: ") + 1));
+      assert.equal(new Set(prefixes).size, 3, prefixes.join(" | "));
+    });
+
+    test("R3: a fault's formatted line never says refused; invalid calls keep their Fix clause", () => {
+      for (const code of Object.keys(ERROR_TEXT)) {
+        const out = formatError(code, VARS[code]);
+        if (ERROR_CLASS[code] === "fault") {
+          assert.equal(out.includes("refused"), false, code + ": " + out);
+          assert.equal(out.includes("refuses"), false, code + ": " + out);
+        }
+        if (ERROR_CLASS[code] === "invalid") assert.ok(out.includes(". Fix: "), code + ": " + out);
+      }
+    });
+
+    test("OUTSIDE_ROOT names the root and the host Read tool, derives its byte figure, names no shell (R4)", () => {
+      const line = formatError("OUTSIDE_ROOT", VARS.OUTSIDE_ROOT);
+      assert.ok(line.includes("outside this session's project directory /repo"), line);
+      assert.ok(line.includes("Fix: Read /etc/passwd in parts with offset and limit"), line);
+      assert.ok(line.includes("over " + String(C.OUTPUT_CAP) + " bytes"), line);
+      assert.equal(/\bsed\b/.test(line), false, line);
+      assert.equal(line.includes("`") || line.includes("$("), false, line);
+      assert.equal(line.includes("\n"), false, line);
     });
 
     test("contracts source: no regex, imports only node:* or local type re-exports", () => {
@@ -419,7 +485,7 @@ describe("ADR-0018: contracts (concurrent)", { concurrency: CONC }, () => {
       assert.equal(ERROR_TEXT.CONFIG_PARSE_FAILED, "<agent> config at <path> did not parse as <format>. Fix: fix the syntax error and re-run ctx_upgrade.");
       const e = new CtxError("CONFIG_PARSE_FAILED", VARS.CONFIG_PARSE_FAILED);
       assert.equal(e.code, "CONFIG_PARSE_FAILED");
-      assert.equal(e.toLine(), EXPECTED.CONFIG_PARSE_FAILED);
+      assert.equal(e.toLine(), "context-mode fault [CONFIG_PARSE_FAILED]: " + EXPECTED.CONFIG_PARSE_FAILED);
     });
 
     test("[M5] release constants for doctor D1 (D-M5-arch-5)", () => {

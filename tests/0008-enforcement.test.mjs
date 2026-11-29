@@ -12,7 +12,7 @@ import { MAX_NEST_DEPTH, OUTPUT_CAP, PARSE_ERROR_DENY_LINE, POLICY_UNREADABLE_LI
 import { unwrap } from "../src/core/policy/unwrap.ts";
 import { psDump, psWords } from "../src/core/policy/powershell.ts";
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { READ_DENY_MESSAGE, READ_DENY_RANGE_MESSAGE, READ_DENY_RANGE_TEMPLATE, READ_DENY_TEMPLATE } from "../src/core/policy/read-deny.ts";
+import { READ_DENY_MESSAGE, OUTSIDE_ROOT_MESSAGE, READ_DENY_RANGE_MESSAGE, READ_DENY_RANGE_TEMPLATE, READ_DENY_TEMPLATE } from "../src/core/policy/read-deny.ts";
 import { lintHookText } from "../build/prompt-lint.mjs";
 import { buildMatcher } from "../build/manifests.ts";
 import { getAdapter } from "../src/adapters/table.ts";
@@ -741,6 +741,19 @@ describe("ADR-0008 security rules (ported from v1)", { concurrency: CONC }, () =
 
   // project-boundary-852: v2 containment is src/core/project/contain.ts isInside (tests/store/contain.test.mjs
   // covers it); the ctx_execute file argument boundary is checked here end to end.
+  test("OUTSIDE_ROOT_MESSAGE: refused marker, root, host Read tool, derived byte figure, no shell route", () => {
+    const line = OUTSIDE_ROOT_MESSAGE("/etc/passwd", "/repo", "Read", "mcp__context-mode__");
+    assert.ok(line.startsWith("Refused [OUTSIDE_ROOT]: "), line);
+    assert.ok(line.includes("outside this session's project directory /repo"), line);
+    assert.ok(line.includes("Fix: Read /etc/passwd in parts with offset and limit"), line);
+    assert.ok(line.includes("over " + OUTPUT_CAP + " bytes"), line);
+    assert.equal(/\bsed\b/i.test(line), false, line);
+    assert.equal(line.includes("\n"), false, line);
+    const bare = OUTSIDE_ROOT_MESSAGE("/etc/passwd", "/repo", "view");
+    assert.ok(bare.startsWith("Refused [OUTSIDE_ROOT]: "), bare);
+    assert.ok(bare.includes("Fix: view /etc/passwd"), bare);
+  });
+
   test("[W1-core] #852: ctx_execute file outside the project is refused, inside is allowed (symlink escape too)", async () => {
     const { ctxExecute } = await import("../src/core/tools/execute.ts");
     const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-852-")));

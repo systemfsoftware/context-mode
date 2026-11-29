@@ -6,11 +6,11 @@ const { lstatSync, readFileSync } = process.getBuiltinModule("node:fs") as typeo
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { AGENT_IDS, type AgentId } from "../contracts/agents.ts";
 import {
-  COMPACTED_META_PREFIX, COMPACT_POINTER_LINE, COMPACT_STATE_KEY, DECISION_OPTION_KEY, DECISION_SOURCE, DECISION_TOOL, EDIT_PATH_KEYS, EDIT_TOOLS, EXIT_CODE_LINE_PREFIX,
-  OWN_TOOL_PREFIX, MCP_SERVER_TOOL_PREFIX, PLUGIN_CALL_ID_PREFIX, prefixToolNames, MAX_CHUNK_BYTES, REPLACE_CHUNK_BYTES, REPLACE_HANDLE_LINE, REPLACE_RETURN_BYTES, REPLACE_TRIGGER_BYTES, RANGE_READ_TOOLS, READ_PATH_KEYS, SKILL_LOAD_TOOLS, READ_RANGE_KEYS, SHAPE_RETURN_BYTES, PARSE_ERROR_DENY_LINE, PENDING_COMPACT_FLAG, PENDING_COMPACT_KEY,
+  COMPACTED_META_PREFIX, COMPACT_POINTER_LINE, COMPACT_STATE_KEY, CUT_LABEL, DECISION_OPTION_KEY, DECISION_SOURCE, DECISION_TOOL, EDIT_PATH_KEYS, EDIT_TOOLS, EXIT_CODE_LINE_PREFIX, OUTPUT_CAP,
+  OWN_TOOL_PREFIX, MCP_SERVER_TOOL_PREFIX, PLUGIN_CALL_ID_PREFIX, prefixToolNames, MAX_CHUNK_BYTES, REPLACE_CHUNK_BYTES, REPLACE_HANDLE_LINE, REPLACE_RETURN_BYTES, REPLACE_TRIGGER_BYTES, READ_PATH_KEYS, READ_RANGE_KEYS, SHAPE_RETURN_BYTES, PARSE_ERROR_DENY_LINE, PENDING_COMPACT_FLAG, PENDING_COMPACT_KEY,
   PENDING_COMPACT_META_PREFIX, POLICY_UNREADABLE_LINE, RECALL_KEY, RECALL_MAX_ROWS, RECALL_PRELIMIT, RECALL_READ_BUSY_MS, RECALL_TIER2_MIN_MS, RECALL_SEEN_META_PREFIX, RECALL_UNIT_CANDIDATES, RECALL_UNITS_SEEN_META_PREFIX, RESUME_HINT, RESUME_HINT_KEY, RUN_WRAPPER_FILE,
   RUN_WRAPPER_AGENT, RUN_WRAPPER_NODE, PERSISTED_FILE_LINE, SEARCH_TWIN_LINE, SEARCH_WRAPPER_FILE, SUBAGENT_HANDLE_LINE, ECHO_MAX_BYTES, SHELL_TOOL, SOURCE_LABEL_MAX_CHARS, SUBAGENT_SOURCE_PREFIX, SYNC_INDEX_MAX_BYTES, TOOL_PREFIX_SLOT,
-  USER_DENY_REASON_PREFIX,
+  USER_DENY_REASON_PREFIX, isReadTool, WHOLE_DOCUMENT_MAX_BYTES, WHOLE_DOCUMENT_TOOLS,
   SUBAGENT_RUN_DENY, WORKSPACE_FOLDER_FLAG, PROJECTS_DIR_NAME, CLAUDE_TOOL_RESULTS_DIR_NAME, PERSISTED_OUTPUT_MAX_BYTES,
 } from "../contracts/constants.ts";
 import type {
@@ -537,20 +537,23 @@ async function postToolUse(ev: CanonicalHookEvent, row: AdapterRow, project: Pro
 
 /** D-R48-OWN-FILE-1 (#1326): a read-like tool whose target is one of the agent's own instruction or skill files. */
 function ownRead(ev: CanonicalHookEvent, tool: ToolCall, env: NodeJS.ProcessEnv): boolean {
-  if (!RANGE_READ_TOOLS.includes(tool.canonicalName)) return false;
+  if (!isReadTool(tool.canonicalName)) return false;
   const p = READ_PATH_KEYS.map((k) => tool.input[k]).find((v): v is string => typeof v === "string" && v !== "");
   return p !== undefined && isOwnFile(ev.agent, ev.cwd, p, env);
 }
 
-async function postReplace(ev: CanonicalHookEvent, row: AdapterRow, project: ProjectContext, env: NodeJS.ProcessEnv,
-  tool: ToolCall, result: ToolResultInfo, text: string, persistedFile?: string): Promise<Decision> {
+export async function postReplace(ev: CanonicalHookEvent, row: AdapterRow, project: ProjectContext, env: NodeJS.ProcessEnv,
+  tool: ToolCall, result: ToolResultInfo, text: string, persistedFile?: string,
+  wholeTools: readonly string[] = WHOLE_DOCUMENT_TOOLS, wholeCap: number = WHOLE_DOCUMENT_MAX_BYTES): Promise<Decision> {
   // step 5: replace, DECISIONS-r9 F1 split. Subagent case B/C (ADR-0016), and the main agent on a row
   // with a replace channel ("run, then replace", D-M7-RR-1, DECISIONS-r10 (1)).
   if (result.bytes <= REPLACE_TRIGGER_BYTES) return ALLOW; // D-M7-SV-1
   if (boundedRead(tool)) return ALLOW; // D-R41-READ-OFFSET-1 (#1314): the user asked for these lines
   if (ompRangedRead(ev, tool)) return ALLOW; // D-1392-OMP-RANGE-1 (#1392): the same window, written in the path
   if (ownRead(ev, tool, env)) return ALLOW; // D-R48-OWN-FILE-1 (#1326): a skill or rule file reaches the model whole
-  if (SKILL_LOAD_TOOLS.includes(tool.canonicalName)) return ALLOW; // D-1404-SKILL-LOAD-1 (#1404): a loaded skill joins the prompt whole
+  // D-WHOLEDOC-1: OUTPUT_CAP for the Read names — the Read deny already pages larger Reads.
+  if ((wholeTools.includes(tool.canonicalName) || wholeTools.includes(tool.name))
+    && Buffer.byteLength(text, "utf8") <= (isReadTool(tool.canonicalName) || isReadTool(tool.name) ? OUTPUT_CAP : wholeCap)) return ALLOW;
   if (result.keep === true) return ALLOW; // D-M2-MCP-1: an MCP result with a non-text block stays as the host made it
   // ADR-0001: one path per row, no runtime fallback. A row with no replace channel gets no replace decision on
   // any path, the subagent one too (D-STATS-RET-2): its encoder drops it, so the model gets the whole output.
@@ -568,7 +571,7 @@ async function postReplace(ev: CanonicalHookEvent, row: AdapterRow, project: Pro
     const has = (names: readonly string[]): boolean => set !== null && names.some((n) => set.includes(n));
     canRead = has(row.nativeTools.read ?? []);
     caller = { ctx: subCase === "A", shell: has(row.nativeTools.shell),
-      read: RANGE_READ_TOOLS.includes(tool.canonicalName) && has(row.nativeTools.read ?? []) };
+      read: isReadTool(tool.canonicalName) && has(row.nativeTools.read ?? []) };
     // D-1382-NO-ROUTE-1 (#1382, ADR-0016 lines 11 and 16): a known tool set with no ctx tool, no shell and no ranged
     // Read has no call that opens the handle, so the replace is a dead end: the output reaches it whole.
     if (set !== null && !caller.ctx && !caller.shell && !caller.read) return ALLOW;
@@ -615,17 +618,21 @@ async function postReplace(ev: CanonicalHookEvent, row: AdapterRow, project: Pro
   const handleLine = caller.ctx
     ? REPLACE_HANDLE_LINE(intent, handle, result.bytes, row.toolNamePrefix, askedWords(intent, prompt, text))
     : SUBAGENT_HANDLE_LINE(handle, result.bytes, caller.read);
-  const budget = replaceBudget(handleLine, moreLine(intent, label));
+  const more = moreLine(intent, label);
+  const totalBytes = Buffer.byteLength(text, "utf8");
+  const reserved = cutReserved(totalBytes); // D-CUTLABEL-1
+  const budget = Math.max(0, replaceBudget(handleLine, more) - reserved);
   // D-CC-POINTER-2 (#1358): on the claude-code row a caller with a shell also gets the MCP-free search.mjs call,
   // which works when the MCP server is not connected. It sits after the budget: the selection is unchanged.
   // D-CC-POINTER-6 (#1406): a file the host persisted and this hook read is named after the budget too, for a caller with Read.
   // The search.mjs twin takes a source id; a spooled source (no id yet) keeps the ctx_search line alone.
   const pointer = handleLine + (caller.shell && ev.agent === RUN_WRAPPER_AGENT && sourceId !== null ? searchTwin(handle, intent, project) : "")
     + (persistedFile !== undefined && canRead ? PERSISTED_FILE_LINE(persistedFile) : "");
-  const digest = shapeDigest(text, rankQuery ?? intent, SHAPE_RETURN_BYTES); // D-M2-JSON-1
-  if (digest !== null) return { kind: "replace", output: replaceOutput(digest, pointer) };
+  const digest = shapeDigest(text, rankQuery ?? intent, Math.max(0, SHAPE_RETURN_BYTES - reserved)); // D-M2-JSON-1, D-CUTLABEL-1
+  if (digest !== null) return { kind: "replace", output: replaceOutput(CUT_LABEL(Buffer.byteLength(digest, "utf8"), totalBytes), digest, pointer) };
   const selected = selectChunksInMemory(chunks, intent, budget, label, rankQuery);
-  return { kind: "replace", output: selected.more !== null ? replaceOutput(selected.text, pointer) : selected.text };
+  const cut = CUT_LABEL(Buffer.byteLength(selected.text, "utf8"), totalBytes);
+  return { kind: "replace", output: selected.more !== null ? replaceOutput(cut, selected.text, pointer) : (selected.text === "" ? cut : cut + "\n" + selected.text) };
 }
 
 type Caller = { ctx: boolean; shell: boolean; read: boolean };
@@ -643,7 +650,7 @@ function searchTwin(handle: string, intent: string, project: ProjectContext): st
 
 // D-R41-READ-OFFSET-1 (#1314): a read-like tool called with offset, limit or view_range is a bounded window.
 export function boundedRead(tool: ToolCall): boolean {
-  return RANGE_READ_TOOLS.includes(tool.canonicalName) && READ_RANGE_KEYS.some((k) => tool.input[k] !== undefined && tool.input[k] !== null);
+  return isReadTool(tool.canonicalName) && READ_RANGE_KEYS.some((k) => tool.input[k] !== undefined && tool.input[k] !== null);
 }
 
 // D-1392-OMP-RANGE-1 (#1392, ADR-0026): OMP's read has `path` only and takes the line range inline (OMP 18.21.0
@@ -652,7 +659,7 @@ export function boundedRead(tool: ToolCall): boolean {
 // letter, a colon inside a folder name) is a full read and stays replaced. A file whose literal name holds the suffix
 // is read whole by OMP (path-utils.ts splitPathAndSelPreferringLiteral), so it stays replaced too.
 function ompRangedRead(ev: CanonicalHookEvent, tool: ToolCall): boolean {
-  if (ev.agent !== "omp" || !RANGE_READ_TOOLS.includes(tool.canonicalName)) return false;
+  if (ev.agent !== "omp" || !isReadTool(tool.canonicalName)) return false;
   const p = READ_PATH_KEYS.map((k) => tool.input[k]).find((v): v is string => typeof v === "string" && v !== "");
   if (p === undefined || !rangedPathSuffix(p)) return false;
   try {
@@ -708,10 +715,14 @@ function asciiLetter(s: string): boolean {
   return c.length === 1 && c >= "a" && c <= "z";
 }
 
-// D-R4-BUDGET-1: the replace is the body, one newline, the handle line. An empty body (selection budget 0, no
-// chunk fits) gives the handle line alone, with no leading newline.
-export function replaceOutput(body: string, handleLine: string): string {
-  return body === "" ? handleLine : body + "\n" + handleLine;
+// D-R4-BUDGET-1 + D-CUTLABEL-1
+export function replaceOutput(label: string, body: string, handleLine: string): string {
+  return body === "" ? label + "\n" + handleLine : label + "\n" + body + "\n" + handleLine;
+}
+
+// D-CUTLABEL-1: kept is at most total, so CUT_LABEL(total, total) is the widest label the cut can render.
+export function cutReserved(total: number): number {
+  return Buffer.byteLength(CUT_LABEL(total, total), "utf8") + 1;
 }
 
 // D-R4-BUDGET-1: the selection budget left after the handle line and the newline that joins it to the body.

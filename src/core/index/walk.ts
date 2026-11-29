@@ -5,6 +5,7 @@ import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import type { Dirent } from "node:fs";
 import { join } from "node:path";
 import { CtxError } from "../contracts/errors.ts";
+import { DEFAULT_READ_TOOL, OUTPUT_CAP } from "../contracts/constants.ts";
 import { isInside } from "../project/contain.ts";
 
 export interface WalkFile { absPath: string; relPath: string; }
@@ -24,7 +25,7 @@ const GIT_DIR = ".git";
 
 export function walkDir(root: string, containmentRoot: string): WalkFile[] {
   const real = realpathSync(root);
-  if (!isInside(containmentRoot, real)) throw new CtxError("OUTSIDE_ROOT", { p: root, root: containmentRoot });
+  if (!isInside(containmentRoot, real)) throw new CtxError("OUTSIDE_ROOT", { p: root, root: containmentRoot, read: DEFAULT_READ_TOOL, cap: String(OUTPUT_CAP) }); // D-OUTSIDE-ROUTE-1
   const found: Found[] = [];
   visit(real, [], [], containmentRoot, new Set([real]), found);
   found.sort(compareFound);
