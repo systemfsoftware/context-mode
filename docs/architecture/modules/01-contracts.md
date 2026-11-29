@@ -86,6 +86,9 @@ Exports every row of the table below, by the exact name in column 1. No other mo
 | `HOOK_COMBINED_P95_MS` | `number` | `60` | GS6, A31 |
 | `READ_HINT_BYTES` | retired | was `51200` | ADR-0008 "Read: hint to deny" retires this in favor of `OUTPUT_CAP` for both the Read deny threshold and the ranged-Read hint threshold, so there is one cap, not two |
 | `REPLACE_TRIGGER_BYTES` | `number` | `4096`, overridden by env `CTX_REPLACE_TRIGGER_BYTES` if that env parses as a positive safe integer, else `4096` (D-R48-TRIGGER-1, #1326) | D-M7-SV-1 |
+| `WHOLE_DOCUMENT_TOOLS_DEFAULT` | `string[]` | `["Read", "view", "Skill"]`, overridden by env `CTX_WHOLE_DOCUMENT_TOOLS` (comma-separated names, read once at process start; blank or empty keeps the default) | D-WHOLEDOC-1 |
+| `WHOLE_DOCUMENT_MAX_BYTES` | `number` | `65536`, overridden by env `CTX_WHOLE_DOCUMENT_MAX_BYTES` if that env parses as a positive safe integer, else `65536` | D-WHOLEDOC-1 |
+| `SKILL_LOAD_TOOLS` | retired | was `["Skill"]` | D-WHOLEDOC-1 subsumes D-1404-SKILL-LOAD-1 (#1404): the whole-document list carries Skill with a cap |
 | `MCP_HINT_EVERY` | `number` | `10`, overridden by env `CTX_MCP_HINT_EVERY` if that env parses as a positive integer, else `10` | Q1 |
 | `EXIT_SIGTERM_MS` | `number` | `2000` | GP9, #862 |
 | `EXIT_SIGKILL_MS` | `number` | `5000` | GP9, #862 |

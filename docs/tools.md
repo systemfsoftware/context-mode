@@ -73,3 +73,13 @@ A live call with the same two files and two of those queries (Context Mode 2.0.0
 ```
 
 See [how-it-works.md](how-it-works.md) and [algorithms.md](algorithms.md) for how the tools work.
+
+## Settings
+
+Environment settings, read once when a hook or the server starts. An invalid value keeps the default.
+
+| Setting | Values | What it does |
+|---|---|---|
+| `CTX_REPLACE_TRIGGER_BYTES` | a positive integer of bytes; default `4096` | A tool output over this size is stored for search and the agent gets a short pointer instead. Raise it to keep 2-6 KB outputs whole; a higher value saves less context. |
+| `CTX_WHOLE_DOCUMENT_TOOLS` | comma-separated tool names; default `Read,view,Skill` | These tools' results come back whole at or below their cap instead of being replaced. Name any tool whose output the agent must read in full, for example an MCP tool. |
+| `CTX_WHOLE_DOCUMENT_MAX_BYTES` | a positive integer of bytes; default `65536` | The cap that applies to the whole-document tools except Read; Read keeps its own one-read limit (`OUTPUT_CAP`, 16,384 B). |
