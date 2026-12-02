@@ -72,7 +72,6 @@ Measured on one heavily used developer machine running the current fork:
 - **Never withhold content the agent named over saving bytes.** R1 outranks the kept-out share. One forced re-read costs more than the bytes it saves.
 - **Measure net savings, not the kept-out share.** Tokens saved minus the tokens spent on pointers and retrieval is the number that counts.
 - **New name, no `ctx_*` tools.** Upstream tool names carry model habits for tools we drop or merge.
-- **Keep the sandboxed code-execution tool.** A coding agent's shell runs commands and returns their output raw; it does not run code over data and return only the answer. That is a separate job from running commands, so R10 does not merge them. The measured kept-out shares (shell trimming 65.2%, code execution 47.2% over 7 days) count only printed output, not the data a script reads and never prints, so they understate code execution and do not decide this.
 - **Search only where it is used.** 447,784 chunks indexed against 177 searches shows that indexing everything doesn't pay. Planning decides what, if anything, still gets indexed.
 
 ### Success Criteria
@@ -97,8 +96,9 @@ Measured on one heavily used developer machine running the current fork:
 - [Planning] How tokens are counted (exact tokenizer, one shared tokenizer, or an estimate) within the latency bound (R3, R15).
 - [Planning] How session identity and parent-to-subagent links reach the shaper on each agent (R16).
 - [Planning] Which output kinds get a dedicated skeleton (tests, diffs, JSON, logs), the generic fallback, and how binary or corrupted output is stored safely (R4, R6, R8).
-- [Planning] Whether savings reporting goes to OTLP, a local file for the operator tool, or both (R18), and how code execution's savings on data it reads but never prints are counted.
+- [Planning] Whether savings reporting goes to OTLP, a local file for the operator tool, or both (R18).
 - [Planning] The cutover path that never switches the product off: replay validation, then an atomic switch, without breaking sessions in flight.
 - [Planning] The new product's name and where its repository lives.
+- [Planning] Whether output capping and indexing for code runs lives in a separate code-execution tool or in shaping all shell output. Measured over 30,032 real code-execution calls: 63% were shell commands (75% of them already filtering with head, grep, wc or jq), 37% were JavaScript or Python (74% of those reading a file or parsing JSON in code); 187 used the file parameter and 6,185 asked for the full output to be indexed; replies had a median of 2.2K characters and a p99 of 16K. The agent's own shell can run the same scripts, but does not cap or index their output (R10).
 - [Planning] Rebuild in place on this fork or start a new codebase; verify against this fork's code.
 - [Planning] What happens to the existing store at cutover.
