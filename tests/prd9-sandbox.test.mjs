@@ -738,10 +738,12 @@ describe("PRD-v2 section 9: exec wrapper", () => {
     }
   });
 
-  test("a required wrapper that is unset is refused", () => {
-    const r = resolveExecWrapper({ [C.REQUIRE_EXEC_WRAPPER_ENV]: "1" });
-    assert.ok(!Array.isArray(r));
-    assert.match(r.toLine(), new RegExp(C.EXEC_WRAPPER_ENV));
+  test("a required wrapper that is unset is refused, whatever non-empty value requires it", () => {
+    for (const flag of ["1", "true", "yes"]) {
+      const r = resolveExecWrapper({ [C.REQUIRE_EXEC_WRAPPER_ENV]: flag });
+      assert.ok(!Array.isArray(r), flag);
+      assert.match(r.toLine(), new RegExp(C.EXEC_WRAPPER_ENV), flag);
+    }
   });
 
   test("ctx_execute runs a shell command and a script file under the wrapper", async () => {
@@ -789,7 +791,7 @@ describe("PRD-v2 section 9: exec wrapper", () => {
       assert.equal(existsSync(done), true);
       const lines = readFileSync(log, "utf8").trim().split("\n");
       assert.equal(lines.length, 1);
-      assert.doesNotMatch(lines[0], /node/);
+      assert.match(lines[0], /^WRAPPED:\/\S*\/(ba|z|da)?sh$/);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -804,9 +806,11 @@ describe("PRD-v2 section 9: exec wrapper", () => {
         assert.match(out.text, /one-wrap/);
       });
       assert.equal(readFileSync(log, "utf8").trim().split("\n").length, 2);
+      const marker = join(root, "ran");
       const refused = await withEnv({ [C.EXEC_WRAPPER_ENV]: undefined, [C.REQUIRE_EXEC_WRAPPER_ENV]: "1" }, () =>
-        ctxBatch.handler({ commands: ["echo never-ran"], queries: ["never-ran"] }, ctxFor(root)));
+        ctxBatch.handler({ commands: [`touch ${marker}`], queries: ["ran"] }, ctxFor(root)));
       assert.match(refused.text, new RegExp(C.EXEC_WRAPPER_ENV));
+      assert.equal(existsSync(marker), false);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

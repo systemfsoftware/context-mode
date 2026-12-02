@@ -15,7 +15,8 @@ function isWrapper(value: unknown): value is string[] {
 export function resolveExecWrapper(env: NodeJS.ProcessEnv): readonly string[] | CtxError {
   const raw = env[EXEC_WRAPPER_ENV];
   if (raw === undefined || raw === "") {
-    return env[REQUIRE_EXEC_WRAPPER_ENV] === "1" ? invalid(REQUIRED_FIX) : [];
+    const required = env[REQUIRE_EXEC_WRAPPER_ENV];
+    return required !== undefined && required !== "" ? invalid(REQUIRED_FIX) : [];
   }
   let parsed: unknown;
   try {
