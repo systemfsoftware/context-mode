@@ -19,6 +19,7 @@ import { capBytes } from "../sandbox/cap.ts";
 import { buildChildEnv } from "../sandbox/env.ts";
 import { rewriteWindowsBuildTools } from "../sandbox/win-build.ts";
 import { findRuntime, noRuntimeError } from "../sandbox/runtimes.ts";
+import { resolveExecWrapper } from "../sandbox/exec-wrapper.ts";
 import { runProcess, type RunResult } from "../sandbox/spawn.ts";
 import { nodeLaunch } from "../sandbox/host-node.ts";
 import { closeDb, openDb } from "../store/db.ts";
@@ -189,6 +190,8 @@ async function handler(raw: ExecuteInput, ctx: ToolContext): Promise<ToolReply> 
     runtime = null;
   }
   if (runtime === null) return fail(noRuntimeError(input.language).toLine());
+  const wrapper = resolveExecWrapper(process.env);
+  if (wrapper instanceof CtxError) return fail(wrapper.toLine());
   // Steps 6-7.
   const env = buildChildEnv(process.env, extra);
   const timeoutMs = input.timeoutMs ?? EXEC_TIMEOUT_MS;
@@ -206,6 +209,7 @@ async function handler(raw: ExecuteInput, ctx: ToolContext): Promise<ToolReply> 
       writeFileSync(file, scriptText(input.language, input.code), "utf8");
       argv = scriptArgv(input.language, runtime, file);
     }
+    argv = [...wrapper, ...argv];
     // Step 9.
     if (input.background === true) {
       const node = nodeLaunch(env); // D-R44-OC-HOSTNODE-1: a Bun host's execPath is the host binary
