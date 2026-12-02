@@ -222,6 +222,8 @@ export const DATA_ROOT = "~/.context-mode"; // PRD §4; the store module expands
 export const DATA_DIR_ENV = "CONTEXT_MODE_DATA_DIR"; // #1318 D-DATA-DIR-ENV-1: set and not empty, it replaces DATA_ROOT for every read and write
 export const INTERNAL_ERROR_LINE = "Internal error. Fix: run ctx_doctor."; // impl/11 §5 step 7d, §7 table
 export const REQUIRE_SECURITY_ENV = "CONTEXT_MODE_REQUIRE_SECURITY"; // v1 issue #468; DECISIONS-r9 E2
+export const EXEC_WRAPPER_ENV = "CONTEXT_MODE_EXEC_WRAPPER";
+export const REQUIRE_EXEC_WRAPPER_ENV = "CONTEXT_MODE_REQUIRE_EXEC_WRAPPER";
 
 // Subagent tool-set sources (impl/08 §5.2, ADR-0016 "How the subagent's tools are known", DEVIATIONS D-M3-E3-1)
 export const HOST_CONFIG_DIR_NAME = ".claude"; // project and user agents: <root>/.claude/agents/<type>.md

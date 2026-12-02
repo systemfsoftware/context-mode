@@ -14,6 +14,7 @@ import { canonicalKey } from "../journal/append.ts";
 import { capBytes } from "../sandbox/cap.ts";
 import { buildChildEnv } from "../sandbox/env.ts";
 import { findRuntime, noRuntimeError } from "../sandbox/runtimes.ts";
+import { resolveExecWrapper } from "../sandbox/exec-wrapper.ts";
 import { runProcess } from "../sandbox/spawn.ts";
 import { closeDb, openDb } from "../store/db.ts";
 import { ftsInsert, ftsQuery, nextLabelSerial } from "../store/fts.ts";
@@ -86,7 +87,9 @@ async function runCommand(cmd: string, shell: string | null, ctx: ToolContext, d
   if (shell === null) return stoppedAt(cmd, noRuntimeError(SHELL).toLine());
   const left = deadline - Date.now();
   if (left <= 0) return stoppedAt(cmd, formatError("TIMEOUT", { ms: boundMs }));
-  const r = await runProcess([shell, SHELL_INLINE_FLAG, cmd], {
+  const wrapper = resolveExecWrapper(process.env);
+  if (wrapper instanceof CtxError) return stoppedAt(cmd, wrapper.toLine());
+  const r = await runProcess([...wrapper, shell, SHELL_INLINE_FLAG, cmd], {
     cwd: ctx.project.worktree,
     env: buildChildEnv(process.env),
     signal: ctx.signal,

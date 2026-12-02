@@ -16,6 +16,7 @@ import { formatError } from "../src/core/contracts/errors.ts";
 import { checkShell } from "../src/core/ops/doctor-env.ts";
 import { capBytes } from "../src/core/sandbox/cap.ts";
 import { buildChildEnv } from "../src/core/sandbox/env.ts";
+import { resolveExecWrapper } from "../src/core/sandbox/exec-wrapper.ts";
 import { killTree } from "../src/core/sandbox/kill.ts";
 import { findRuntime } from "../src/core/sandbox/runtimes.ts";
 import { runProcess } from "../src/core/sandbox/spawn.ts";
@@ -683,6 +684,129 @@ describe("PRD-v2 section 9: ctx_batch", { concurrency: CONC }, () => {
       assert.ok(out.text.includes("Timed out after " + bound + " ms"));
       assert.ok(out.text.includes("first-xyz"));
       assert.equal(out.text.includes("\nnever-xyz"), false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("PRD-v2 section 9: exec wrapper", () => {
+  function ctxFor(root) {
+    return {
+      project: { projectKey: "1".repeat(16), projectDir: join(root, "projects", "1".repeat(16)), dbPath: join(root, "projects", "1".repeat(16), "context.db"), worktree: root, containmentRoot: root, agent: "claude-code", source: "env:CLAUDE_PROJECT_DIR" },
+      sessionId: "s1", turn: 1, signal: new AbortController().signal,
+    };
+  }
+
+  async function withEnv(vars, fn) {
+    const saved = Object.fromEntries(Object.keys(vars).map((k) => [k, process.env[k]]));
+    for (const [k, v] of Object.entries(vars)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    try {
+      return await fn();
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  }
+
+  function markingWrapper(root) {
+    const file = join(root, "wrap.sh");
+    writeFileSync(file, "#!/bin/sh\nprintf 'WRAPPED:%s\\n' \"$1\" >> \"$WRAP_LOG\"\nexec \"$@\"\n");
+    chmodSync(file, 0o755);
+    return file;
+  }
+
+  test("an unset wrapper that is not required is an empty prefix", () => {
+    assert.deepEqual(resolveExecWrapper({}), []);
+    assert.deepEqual(resolveExecWrapper({ [C.EXEC_WRAPPER_ENV]: "" }), []);
+  });
+
+  test("a JSON array of non-empty strings is the prefix", () => {
+    assert.deepEqual(resolveExecWrapper({ [C.EXEC_WRAPPER_ENV]: '["/bin/launcher","--"]' }), ["/bin/launcher", "--"]);
+  });
+
+  test("a malformed wrapper is refused with a line naming the variable", () => {
+    for (const raw of ["not json", '"/bin/launcher"', "[]", '["/bin/launcher", ""]', "[1]", "{}"]) {
+      const r = resolveExecWrapper({ [C.EXEC_WRAPPER_ENV]: raw });
+      assert.ok(!Array.isArray(r), raw);
+      assert.match(r.toLine(), new RegExp(C.EXEC_WRAPPER_ENV), raw);
+    }
+  });
+
+  test("a required wrapper that is unset is refused", () => {
+    const r = resolveExecWrapper({ [C.REQUIRE_EXEC_WRAPPER_ENV]: "1" });
+    assert.ok(!Array.isArray(r));
+    assert.match(r.toLine(), new RegExp(C.EXEC_WRAPPER_ENV));
+  });
+
+  test("ctx_execute runs a shell command and a script file under the wrapper", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-wrap-"));
+    try {
+      const log = join(root, "wrap.log");
+      await withEnv({ [C.EXEC_WRAPPER_ENV]: JSON.stringify([markingWrapper(root)]), WRAP_LOG: log }, async () => {
+        const sh = await ctxExecute.handler({ language: "shell", code: "echo shell-ran" }, ctxFor(root));
+        assert.match(sh.text, /shell-ran/);
+        const js = await ctxExecute.handler({ language: "javascript", code: "console.log('js-ran')" }, ctxFor(root));
+        assert.match(js.text, /js-ran/);
+      });
+      const lines = readFileSync(log, "utf8").trim().split("\n");
+      assert.equal(lines.length, 2);
+      for (const line of lines) assert.match(line, /^WRAPPED:\//);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("ctx_execute with a required, unset wrapper refuses and starts no process", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-wrap-"));
+    try {
+      const marker = join(root, "ran");
+      const out = await withEnv({ [C.EXEC_WRAPPER_ENV]: undefined, [C.REQUIRE_EXEC_WRAPPER_ENV]: "1" }, () =>
+        ctxExecute.handler({ language: "shell", code: `touch ${marker}` }, ctxFor(root)));
+      assert.equal(out.isError, true);
+      assert.match(out.text, new RegExp(C.EXEC_WRAPPER_ENV));
+      assert.equal(existsSync(marker), false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("ctx_execute in the background wraps the code, not the node launcher", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-wrap-"));
+    try {
+      const log = join(root, "wrap.log");
+      const done = join(root, "done");
+      await withEnv({ [C.EXEC_WRAPPER_ENV]: JSON.stringify([markingWrapper(root)]), WRAP_LOG: log }, async () => {
+        const out = await ctxExecute.handler({ language: "shell", code: `touch ${done}`, background: true }, ctxFor(root));
+        assert.equal(out.isError, false, out.text);
+      });
+      for (let i = 0; i < 50 && !existsSync(done); i += 1) await new Promise((r) => setTimeout(r, 100));
+      assert.equal(existsSync(done), true);
+      const lines = readFileSync(log, "utf8").trim().split("\n");
+      assert.equal(lines.length, 1);
+      assert.doesNotMatch(lines[0], /node/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("ctx_batch runs each command under the wrapper and refuses each when a required wrapper is unset", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-wrap-"));
+    try {
+      const log = join(root, "wrap.log");
+      await withEnv({ [C.EXEC_WRAPPER_ENV]: JSON.stringify([markingWrapper(root)]), WRAP_LOG: log }, async () => {
+        const out = await ctxBatch.handler({ commands: ["echo one-wrap", "echo two-wrap"], queries: ["one-wrap"] }, ctxFor(root));
+        assert.match(out.text, /one-wrap/);
+      });
+      assert.equal(readFileSync(log, "utf8").trim().split("\n").length, 2);
+      const refused = await withEnv({ [C.EXEC_WRAPPER_ENV]: undefined, [C.REQUIRE_EXEC_WRAPPER_ENV]: "1" }, () =>
+        ctxBatch.handler({ commands: ["echo never-ran"], queries: ["never-ran"] }, ctxFor(root)));
+      assert.match(refused.text, new RegExp(C.EXEC_WRAPPER_ENV));
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
