@@ -5,7 +5,7 @@
 // Only Markdown files count; transcripts (.jsonl) and other data in the same dirs keep the normal rules.
 import { extname, join, resolve, sep } from "node:path";
 import type { AgentId } from "../contracts/agents.ts";
-import { AGENT_FILE_EXT, AGENT_HOME_DIR, SHARED_SKILLS_DIR } from "../contracts/constants.ts";
+import { AGENT_FILE_EXT, AGENT_HOME_DIR, SHARED_SKILLS_DIR, SKILL_NAME_DIR_AND_FILE } from "../contracts/constants.ts";
 import {
   claudeDirOf, codexDirOf, copilotDirOf, geminiDirOf, homeDirOf, kiroDirOf, opencodeDirOf, piAgentDirOf, vscodeUserDirOf,
 } from "../project/config-dir.ts";
@@ -30,18 +30,19 @@ export function ownDirsOf(agent: AgentId, env: NodeJS.ProcessEnv): string[] {
 
 // D-OWN-SKILL-ROOT-1: Claude Code also loads skills from `--add-dir <d>/.claude/skills/<name>/` and
 // `--plugin-dir <p>/skills/<name>/`. No hook field or env carries those roots, so they are recognised by the `skills`
-// component their layout requires, on the resolved path (a ".." step is folded first). Details in DEVIATIONS.md.
+// component their layout requires, on the resolved path of a path with no ".." step. The same layouts also match a
+// project's own `.claude/skills/` and a plugin's own checkout. Details in DEVIATIONS.md.
 const SKILLS_SEGMENT = "skills";
 // The hook's module load set excludes fs/promises (PRD-v2 section 10), so fs comes the way contain.ts takes it.
 const { existsSync } = process.getBuiltinModule("node:fs") as typeof import("node:fs");
 const PLUGIN_MANIFEST = join(".claude-plugin", "plugin.json");
 
-/** A `skills/<name>/...` path in one of the two flag layouts: `<d>/.claude/skills/` (`--add-dir`), or
- *  `<p>/skills/` where `<p>` holds `.claude-plugin/plugin.json` (`--plugin-dir`). A `skills` dir in any other
- *  checkout keeps the normal rules. */
+/** A `skills/<name>/...` path in a layout Claude Code loads skills from: `<d>/.claude/skills/` (an `--add-dir`
+ *  root, or a project's own skills dir), or `<p>/skills/` where `<p>` holds `.claude-plugin/plugin.json` (a
+ *  `--plugin-dir` root, or a plugin's own checkout). A `skills` dir with neither keeps the normal rules. */
 function isFlagSkillFile(abs: string): boolean {
   const parts = abs.split(sep);
-  for (let at = 1; at < parts.length - 2; at++) {
+  for (let at = 1; at < parts.length - SKILL_NAME_DIR_AND_FILE; at++) {
     if (parts[at] !== SKILLS_SEGMENT) continue;
     if (parts[at - 1] === ".claude") return true;
     if (existsSync(join(parts.slice(0, at).join(sep) || sep, PLUGIN_MANIFEST))) return true;
@@ -56,7 +57,9 @@ function isFlagSkillFile(abs: string): boolean {
 export function isOwnFile(agent: AgentId, cwd: string, p: string, env: NodeJS.ProcessEnv = process.env): boolean {
   if (extname(p).toLowerCase() !== AGENT_FILE_EXT) return false;
   const abs = resolve(cwd, p);
-  if (agent === "claude-code" && isFlagSkillFile(abs)) return true;
+  // The ".." check guards this branch too: resolve folds "skills/<link>/../x" into the skills dir, but the OS reads
+  // beside the link target.
+  if (agent === "claude-code" && !hasParentStep(cwd, p) && isFlagSkillFile(abs)) return true;
   const dirs = ownDirsOf(agent, env);
   return (!hasParentStep(cwd, p) && isLexicallyInsideAny(dirs, abs)) || isInsideAny(dirs, abs);
 }

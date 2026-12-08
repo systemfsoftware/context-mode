@@ -850,6 +850,9 @@ describe("ADR-0008 security rules (ported from v1)", { concurrency: CONC }, () =
     // A checkout that merely has a skills/<name>/ tree is neither layout: no .claude parent, no plugin manifest.
     assert.equal(isOwnFile("claude-code", cwd, join(base, "repo", "skills", "context", "references", "guide.md"), env), false, "a skills tree in an ordinary checkout");
     assert.equal(isOwnFile("claude-code", cwd, join(base, "repo", "config", "skills", "x", "SKILL.md"), env), false, "a nested skills tree without a manifest");
+    // A ".." step through a link under a skill root: resolve lands in the skills dir, the OS reads beside the target.
+    assert.equal(isOwnFile("claude-code", cwd, [added, ".claude", "skills", "linked", "..", "sub", "x.md"].join(sep), env), false, "a .. step under an --add-dir skill root");
+    assert.equal(isOwnFile("claude-code", cwd, [plugin, "skills", "linked", "..", "sub", "x.md"].join(sep), env), false, "a .. step under a plugin skill root");
     assert.equal(isOwnFile("claude-code", cwd, added + "/.claude/skills/harness-creator/references/diagnosis.md", env), true, "an --add-dir skill reference over the 4,096 B trigger");
     assert.equal(isOwnFile("claude-code", cwd, plugin + "/skills/ce-work/SKILL.md", env), true, "a --plugin-dir skill");
     assert.equal(isOwnFile("claude-code", cwd, added + "/.claude/skills/harness-creator/state.json", env), false, "data in the same dir");
