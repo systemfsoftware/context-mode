@@ -532,7 +532,9 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
   test("D-R54-OWN-FILE-LINK-1: a full Read of a skill reference under a symlinked ~/.claude/skills dir is never replaced (#1345)", async () => {
     const content = bigText(REPLACE_TRIGGER_BYTES * 3);
     const n = content.split("\n").length;
-    const target = join(root, "dotfiles", "skills", "linked");
+    // D-OWN-SKILL-ROOT-1: the target sits outside any `skills/` segment, so this test still checks that the link
+    // itself extends no own status; a target under a `skills/` segment is own by that rule, whatever the link.
+    const target = join(root, "dotfiles", "shared", "linked");
     mkdirSync(join(target, "references"), { recursive: true });
     writeFileSync(join(target, "references", "api.md"), content);
     writeFileSync(join(target, "references", "log.jsonl"), content);
@@ -546,8 +548,8 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     const direct = join(target, "references", "api.md");
     assert.equal(typeof parsed(await handleHook("claude-code", read(direct, "toolu_link_direct"), env)).updatedToolOutput, "object", "the link target read by its own path is not an own file");
     // A ".." step through the link: path.resolve folds it to ~/.claude/skills/outside.md, the OS reads
-    // dotfiles/skills/outside.md. That file is not an own file, so the Read still replaces (review r54 round 2).
-    writeFileSync(join(root, "dotfiles", "skills", "outside.md"), content);
+    // dotfiles/shared/outside.md. That file is not an own file, so the Read still replaces (review r54 round 2).
+    writeFileSync(join(root, "dotfiles", "shared", "outside.md"), content);
     const dotdot = [root, ".claude", "skills", "linked", "..", "outside.md"].join(sep);
     assert.equal(typeof parsed(await handleHook("claude-code", read(dotdot, "toolu_link_dotdot"), env)).updatedToolOutput, "object", "a .. step through the link still replaces");
   });

@@ -3,7 +3,7 @@
 // $CLAUDE_CONFIG_DIR, plugin skills under plugins/cache) or in the shared ~/.agents/skills dir. They are
 // instructions: the agent needs the whole text, so the Read deny and the PostToolUse replace let them through.
 // Only Markdown files count; transcripts (.jsonl) and other data in the same dirs keep the normal rules.
-import { extname, join, resolve } from "node:path";
+import { extname, join, resolve, sep } from "node:path";
 import type { AgentId } from "../contracts/agents.ts";
 import { AGENT_FILE_EXT, AGENT_HOME_DIR, SHARED_SKILLS_DIR } from "../contracts/constants.ts";
 import {
@@ -28,13 +28,25 @@ export function ownDirsOf(agent: AgentId, env: NodeJS.ProcessEnv): string[] {
   return [...own, shared];
 }
 
+// D-OWN-SKILL-ROOT-1: Claude Code also loads skills from `--add-dir <d>/.claude/skills/<name>/` and
+// `--plugin-dir <p>/skills/<name>/`. No hook field or env carries those roots, so they are recognised by the `skills`
+// component their layout requires, on the resolved path (a ".." step is folded first). Details in DEVIATIONS.md.
+const SKILLS_SEGMENT = "skills";
+
+function isFlagSkillFile(abs: string): boolean {
+  const parts = abs.split(sep);
+  const at = parts.indexOf(SKILLS_SEGMENT);
+  return at >= 0 && at < parts.length - 2;
+}
+
 /** True when `p` (the path as the tool gave it, relative to `cwd`) is a Markdown file inside one of this agent's own
  *  dirs, by realpath components or, for a link the user made under the dir (D-R54-OWN-FILE-LINK-1, #1345:
  *  ~/.claude/skills/<s> -> ~/dotfiles/...), by the path as written. The ".." check runs on `p` before path.resolve:
  *  resolve folds "link/.." to the link's dir, but the OS reads the parent of the link target. */
 export function isOwnFile(agent: AgentId, cwd: string, p: string, env: NodeJS.ProcessEnv = process.env): boolean {
   if (extname(p).toLowerCase() !== AGENT_FILE_EXT) return false;
-  const dirs = ownDirsOf(agent, env);
   const abs = resolve(cwd, p);
+  if (agent === "claude-code" && isFlagSkillFile(abs)) return true;
+  const dirs = ownDirsOf(agent, env);
   return (!hasParentStep(cwd, p) && isLexicallyInsideAny(dirs, abs)) || isInsideAny(dirs, abs);
 }
