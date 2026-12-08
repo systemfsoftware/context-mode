@@ -282,6 +282,7 @@ export const MAX_NEST_DEPTH = 32; // impl/08 §2.3 step 2a, ADR-0008 "Parse erro
 export const READ_DENY_FIXED_CAP = 120;
 // D-R48-OWN-FILE-1 (#1326): the shared skill dir of the Agent Skills layout (~/.agents/skills), read by several agents.
 export const SHARED_SKILLS_DIR = Object.freeze([".agents", "skills"] as const);
+export const SKILL_NAME_DIR_AND_FILE = 2;
 
 // impl/08 §6.2, ADR-0008 "Deny message" (kept verbatim). Lines, joined by "\n":
 //   DENY_PREFIX + DENY_WHAT[kind] + DENY_WHAT_SUFFIX

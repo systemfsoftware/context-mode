@@ -836,6 +836,30 @@ describe("ADR-0008 security rules (ported from v1)", { concurrency: CONC }, () =
     }
   });
 
+  // D-OWN-SKILL-ROOT-1: Claude Code loads skills from `--add-dir` and `--plugin-dir` roots outside its config dir, and no
+  // hook field or env carries that list. A Markdown file under the `skills` segment those layouts require is its own.
+  test("D-OWN-SKILL-ROOT-1: a skill file under an added or plugin dir is own; data and other Markdown are not", (t) => {
+    const env = { HOME: "/home/agent", CLAUDE_CONFIG_DIR: "/home/agent/.claude" };
+    const cwd = "/work/repo";
+    const added = "/opt/memory";
+    const base = mkdtempSync(join(tmpdir(), "own-skill-root-"));
+    const plugin = join(base, "compound-engineering");
+    mkdirSync(join(plugin, ".claude-plugin"), { recursive: true });
+    writeFileSync(join(plugin, ".claude-plugin", "plugin.json"), "{}");
+    t.after(() => rmSync(base, { recursive: true, force: true }));
+    // A checkout that merely has a skills/<name>/ tree is neither layout: no .claude parent, no plugin manifest.
+    assert.equal(isOwnFile("claude-code", cwd, join(base, "repo", "skills", "context", "references", "guide.md"), env), false, "a skills tree in an ordinary checkout");
+    assert.equal(isOwnFile("claude-code", cwd, join(base, "repo", "config", "skills", "x", "SKILL.md"), env), false, "a nested skills tree without a manifest");
+    // A ".." step through a link under a skill root: resolve lands in the skills dir, the OS reads beside the target.
+    assert.equal(isOwnFile("claude-code", cwd, [added, ".claude", "skills", "linked", "..", "sub", "x.md"].join(sep), env), false, "a .. step under an --add-dir skill root");
+    assert.equal(isOwnFile("claude-code", cwd, [plugin, "skills", "linked", "..", "sub", "x.md"].join(sep), env), false, "a .. step under a plugin skill root");
+    assert.equal(isOwnFile("claude-code", cwd, added + "/.claude/skills/harness-creator/references/diagnosis.md", env), true, "an --add-dir skill reference over the 4,096 B trigger");
+    assert.equal(isOwnFile("claude-code", cwd, plugin + "/skills/ce-work/SKILL.md", env), true, "a --plugin-dir skill");
+    assert.equal(isOwnFile("claude-code", cwd, added + "/.claude/skills/harness-creator/state.json", env), false, "data in the same dir");
+    assert.equal(isOwnFile("claude-code", cwd, "/home/agent/notes.md", env), false, "Markdown outside any skill root");
+    assert.equal(isOwnFile("codex", cwd, plugin + "/skills/ce-work/SKILL.md", env), false, "a skill root only Claude Code takes by flag");
+  });
+
   test("D-R48-DENY-ROUTE-1: every Read deny names a call that works for its path (#1326)", async () => {
     const { ctxExecute } = await import("../src/core/tools/execute.ts");
     const { root, files, done } = ownLayout();
