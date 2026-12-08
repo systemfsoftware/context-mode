@@ -32,11 +32,21 @@ export function ownDirsOf(agent: AgentId, env: NodeJS.ProcessEnv): string[] {
 // `--plugin-dir <p>/skills/<name>/`. No hook field or env carries those roots, so they are recognised by the `skills`
 // component their layout requires, on the resolved path (a ".." step is folded first). Details in DEVIATIONS.md.
 const SKILLS_SEGMENT = "skills";
+// The hook's module load set excludes fs/promises (PRD-v2 section 10), so fs comes the way contain.ts takes it.
+const { existsSync } = process.getBuiltinModule("node:fs") as typeof import("node:fs");
+const PLUGIN_MANIFEST = join(".claude-plugin", "plugin.json");
 
+/** A `skills/<name>/...` path in one of the two flag layouts: `<d>/.claude/skills/` (`--add-dir`), or
+ *  `<p>/skills/` where `<p>` holds `.claude-plugin/plugin.json` (`--plugin-dir`). A `skills` dir in any other
+ *  checkout keeps the normal rules. */
 function isFlagSkillFile(abs: string): boolean {
   const parts = abs.split(sep);
-  const at = parts.indexOf(SKILLS_SEGMENT);
-  return at >= 0 && at < parts.length - 2;
+  for (let at = 1; at < parts.length - 2; at++) {
+    if (parts[at] !== SKILLS_SEGMENT) continue;
+    if (parts[at - 1] === ".claude") return true;
+    if (existsSync(join(parts.slice(0, at).join(sep) || sep, PLUGIN_MANIFEST))) return true;
+  }
+  return false;
 }
 
 /** True when `p` (the path as the tool gave it, relative to `cwd`) is a Markdown file inside one of this agent's own
