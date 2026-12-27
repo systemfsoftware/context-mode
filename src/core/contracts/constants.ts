@@ -675,7 +675,6 @@ export const PLUGIN_CACHE_DIR_NAME = "cache"; // ~/.claude/plugins/cache/<market
 export const PLUGIN_MARKETPLACE_NAME = "context-mode"; // ADR-0011 install: context-mode@context-mode
 export const DATA_PLUGINS_DIR_NAME = "plugins"; // <DATA_ROOT>/plugins/<agent>/{current,<sha>}
 export const PLUGIN_CURRENT_LINK = "current"; // symlink to the active version dir
-export const PLUGIN_ROLLBACK_GENERATIONS = 1; // impl/07 §6 step 4d: one kept previous dir
 export const RELEASE_SUMS_FILE = "SHA256SUMS"; // impl/07 §6 step 4b
 export const GIT_REMOTE_NAME = "origin";
 export const EXTENSIONS_DIR_NAME = "extensions"; // Gemini/Qwen: <agent home>/extensions/context-mode
@@ -708,7 +707,6 @@ export const V1_KEY_PATH_SEP = "."; // V1Finding.path / HostConfigEdit.path segm
 export const UPGRADE_GIT_TIMEOUT_MS = 120000; // release smoke: one git step
 export const GIT_CLONE_ARGS = Object.freeze(["clone", "--depth", "1", "--branch"] as const); // + RELEASE_BRANCH, url, dir
 export const GIT_HEAD_SHA_ARGS = Object.freeze(["rev-parse", "HEAD"] as const);
-export const UPGRADE_FETCH_DIR_PREFIX = ".fetch-"; // <DATA_ROOT>/plugins/<agent>/.fetch-<pid> before rename to <sha>
 export const SUMS_LINE_SEP = "  "; // SHA256SUMS line: "<hex>  <relative/path>" (impl/13 §4)
 export const SUMS_HASH_ALGORITHM = "sha256";
 export const UPGRADE_CONFIG_AREA = "host config"; // uninstall step 3 when no own entry exists
@@ -740,12 +738,6 @@ export const TABLE_PIPE = "|";
 export const TABLE_PIPE_ESCAPED = "\\|";
 export const TOML_TABLE_OPEN = "[";
 export const TOML_TABLE_CLOSE = "]";
-// Wave-2 split files under src/core/ops/ (size rule; DEVIATIONS D-M5-U1-6). tools/doctor.ts and tools/upgrade.ts
-// stay thin handlers that call these.
-export const OPS_SPLIT_FILES = Object.freeze([
-  "doctor-env.ts", "doctor-config.ts", "doctor-hook.ts", "doctor-db.ts", "doctor-heal.ts",
-  "verify-sums.ts", "plugin-swap.ts", "host-write.ts", "v1-remove.ts", "uninstall.ts",
-] as const);
 // doctor-env.ts: D1 version, D2 Node and node:sqlite, D6 MCP (impl/07 §5).
 export const SQLITE_MODULE = "node:sqlite"; // D2: await import(SQLITE_MODULE)
 export const NODE_VERSION_PREFIX = "v"; // process.version "v24.15.0" -> compare "24.15.0" with NODE_MIN
@@ -872,14 +864,8 @@ export function D11_RUNTIME_FIX(lang: string): string { return `install ${lang},
 export const DB_SIBLING_SUFFIXES = Object.freeze(["", DB_WAL_SUFFIX, DB_SHM_SUFFIX] as const);
 export const HEAL_TMP_SUFFIX = ".heal"; // VACUUM INTO <context.db>.heal, then rename over context.db
 export const HEAL_TS_SEP = "."; // context.db.<ts>.bak
-// verify-sums.ts: SHA256SUMS (impl/07 §6 step 4b, impl/13 §4).
 export const SUMS_LINE_END = "\n";
 export const HASH_ENCODING = "hex";
-// plugin-swap.ts: atomic `current` swap (impl/07 §6 step 4c-4d).
-export const PLUGIN_LINK_TMP_SUFFIX = ".swap"; // symlink current.swap -> <sha>, then rename it to current
-export const PLUGIN_LINK_OLD_SUFFIX = ".old"; // current is renamed to current.old first (Windows: no rename over a dir link)
-export const PLUGIN_LINK_TYPE = "dir"; // fs.symlink type on POSIX: relative <sha> target
-export const PLUGIN_LINK_TYPE_WIN32 = "junction"; // on win32 a dir symlink needs admin or Developer Mode (EPERM); a junction needs neither, absolute target (D-WIN-JUNCTION-1)
 // uninstall.ts: stop marker read by the owning server (impl/07 uninstall step 1, impl/02 §7).
 export const OWNER_STOP_EXT = ".stop"; // <projectDir>/owners/<serverId>.stop next to <serverId>.pid
 export const UPGRADE_DATA_DELETED = "user data deleted"; // uninstall step 4 with confirmDelete

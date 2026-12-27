@@ -188,7 +188,7 @@ describe("ADR-0018: contracts (concurrent)", { concurrency: CONC }, () => {
 
     test("contracts source: no regex, imports only node:* or local type re-exports", () => {
       const files = readdirSync(SRC).filter((f) => f.endsWith(".ts")).sort();
-      assert.deepEqual(files, ["agents.ts", "client-map.ts", "constants.ts", "errors.ts", "types.ts"]);
+      assert.deepEqual(files, ["agents.ts", "constants.ts", "errors.ts", "types.ts"]);
       for (const f of files) {
         const src = readFileSync(join(SRC, f), "utf8");
         assert.equal(/new RegExp|\.match\(|\.matchAll\(|\.replace\(|\.replaceAll\(|\.split\(\s*\//.test(src), false, `${f}: regex use`);
@@ -454,7 +454,6 @@ describe("ADR-0018: contracts (concurrent)", { concurrency: CONC }, () => {
       assert.equal(C.PLUGIN_MARKETPLACE_NAME, "context-mode");
       assert.equal(C.DATA_PLUGINS_DIR_NAME, "plugins");
       assert.equal(C.PLUGIN_CURRENT_LINK, "current");
-      assert.equal(C.PLUGIN_ROLLBACK_GENERATIONS, 1);
       assert.equal(C.RELEASE_SUMS_FILE, "SHA256SUMS");
       assert.equal(C.EXTENSIONS_DIR_NAME, "extensions");
       assert.deepEqual(Object.keys(C.AGENT_HOME_DIR).sort(), [...AGENT_IDS].sort());
@@ -517,7 +516,6 @@ describe("ADR-0018: contracts (concurrent)", { concurrency: CONC }, () => {
       assert.equal(C.HASH_ENCODING, "hex");
       assert.equal(C.OWNER_STOP_EXT, ".stop");
       assert.equal(C.UPGRADE_DATA_DELETED, "user data deleted");
-      assert.deepEqual([...C.OPS_SPLIT_FILES].sort(), ["doctor-config.ts", "doctor-db.ts", "doctor-env.ts", "doctor-heal.ts", "doctor-hook.ts", "host-write.ts", "plugin-swap.ts", "uninstall.ts", "v1-remove.ts", "verify-sums.ts"]);
     });
 
     test("[M5] D-INST-7: the temp-file finding text says it is report only and nothing needs doing", () => {

@@ -18,7 +18,6 @@ import * as kiro from "../src/adapters/kiro.ts";
 import * as zcode from "../src/adapters/zcode.ts";
 import * as pi from "../src/adapters/pi.ts";
 import * as opencode from "../src/adapters/opencode.ts";
-import { CLIENT_NAME_TO_PLATFORM } from "../src/core/contracts/client-map.ts";
 import { HOST_SHAPES, replyErrors, shapeErrors } from "../src/core/ops/hook-shape.ts";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, mkdtempSync, rmSync } from "node:fs";
@@ -192,8 +191,6 @@ describe("ADR-0020 adapters", () => {
       assert.equal(omp.compactDelivery, p.compactDelivery);
       assert.equal(omp.denyChannel, p.denyChannel);
       assert.deepEqual(omp.hookChannel, { kind: "in-process", path: "omp/index.js" });
-      assert.equal(CLIENT_NAME_TO_PLATFORM["omp-coding-agent"], "omp");
-      assert.ok(AGENT_IDS.includes(CLIENT_NAME_TO_PLATFORM["omp-coding-agent"]));
     });
 
     test("pi encode: allow is the empty shape; injected text is a custom-role message with a timestamp", () => {
@@ -293,16 +290,6 @@ describe("ADR-0020 adapters", () => {
         assert.deepEqual(r.hookChannel, HOOK_CHANNEL[id], id + " hookChannel");
         assert.deepEqual(r.skillChannel, SKILL_CHANNEL[id], id + " skillChannel");
       }
-    });
-  });
-
-  describe("ADR-0020 client map", () => {
-    // Unit test for src/core/contracts/client-map.ts (14a GP1/opencode-clientinfo-detect, #1276; D-M7-arch-1).
-    // Unit tests may import src/ (TECH-SPEC §6.2a); e2e/ never does (GS4).
-
-
-    test("MCP clientInfo.name opencode maps to adapter opencode (#1276)", () => {
-      assert.equal(CLIENT_NAME_TO_PLATFORM["opencode"], "opencode");
     });
   });
 
