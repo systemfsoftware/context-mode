@@ -22,15 +22,13 @@ const CODEX_MARKETPLACE = path.join(".agents", "plugins", "marketplace.json");
 
 const BUILT_PREFIX = "plugins/claude-code/";
 const GEMINI_HOOKS = path.join("hooks", "hooks.json");
-const BUNDLES = ["server.mjs", "hook.mjs"];
+const BUNDLES = ["server.mjs", "hook.mjs", "hook"];
+const escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const BUNDLE_RE = new RegExp(`(?:${BUNDLES.map(escapeRegExp).join("|")})(?![\\w.])`, "g");
 
 // Every string in a manifest that ends a path with a shipped bundle gets the built-copy folder in front of the bundle name.
 function repoint(value) {
-  if (typeof value === "string") {
-    let out = value;
-    for (const b of BUNDLES) out = out.split(b).join(BUILT_PREFIX + b);
-    return out;
-  }
+  if (typeof value === "string") return value.replace(BUNDLE_RE, (b) => BUILT_PREFIX + b);
   if (Array.isArray(value)) return value.map(repoint);
   if (value !== null && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, repoint(v)]));
   return value;

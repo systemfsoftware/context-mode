@@ -52,6 +52,15 @@ function rmTempDir(dir) {
     if (process.platform !== "win32" || err.code !== "EPERM") throw err;
   }
 }
+// Tests that call the doctor with no real package bundle still need a runnable native-hook preflight.
+function noBundleDir(home) {
+  const dir = path.join(home, "no-bundle");
+  if (!existsSync(dir)) {
+    mkdirSync(dir, { recursive: true });
+    writeHookBinary(dir);
+  }
+  return dir;
+}
 
 // D-ORPHAN-WAL-1 (tester, next.34): "With the main DB deliberately removed and WAL left, doctor just repeats 'run ctx_doctor'."
 // A real context.db with one canary row still in its WAL; then only context.db goes away, -wal and -shm stay byte for byte.
@@ -400,7 +409,7 @@ describe("ADR-0010 doctor D3, D4, D5b: host config, double fire, v1 leftovers", 
   });
 
   // GEM-WIN-4: Gemini and Qwen ship their hooks inside the extension (<ext>/hooks/hooks.json, <ext>/hooks/qwen.json), not in
-  // ~/.<agent>/settings.json. Gemini's command names the script as "${extensionPath}${/}hook.mjs" (the host fills ${/} with
+  // ~/.<agent>/settings.json. Gemini's command names the binary as "${extensionPath}${/}hook" (the host fills ${/} with
   // the OS separator). Runs on every OS: the files come from the real generator, the paths are plain temp dirs.
   async function extensionInstall(t, id, mutate = (s) => s) {
     const { generateManifests } = await import("../build/manifests.ts");
@@ -424,15 +433,15 @@ describe("ADR-0010 doctor D3, D4, D5b: host config, double fire, v1 leftovers", 
     });
 
     test(`[GEM-WIN-4] doctor-config/D3 fails a ${id} extension whose hook command is not ours`, async (t) => {
-      const { home, row } = await extensionInstall(t, id, (s) => s.replaceAll("hook.mjs", "other.mjs"));
+      const { home, row } = await extensionInstall(t, id, (s) => s.replaceAll('hook\\" --agent', 'other\\" --agent'));
       assert.equal(checkHostConfig(row, { HOME: home, USERPROFILE: home }, home).status, "FAIL");
     });
   }
 
   test("[GEM-WIN-4] doctor-config/D3 gemini: the ${/} token is a separator, a bare ${extensionPath} suffix is not", async (t) => {
     const real = await extensionInstall(t, "gemini");
-    assert.match(readFileSync(real.file, "utf8"), /\$\{extensionPath\}\$\{\/\}hook\.mjs/);
-    const bad = await extensionInstall(t, "gemini", (s) => s.replaceAll("${extensionPath}${/}hook.mjs", "${extensionPath}hook.mjs"));
+    assert.ok(readFileSync(real.file, "utf8").includes('${extensionPath}${/}hook\\"'), "generated gemini hook command names ${extensionPath}${/}hook");
+    const bad = await extensionInstall(t, "gemini", (s) => s.replaceAll("${extensionPath}${/}hook", "${extensionPath}hook"));
     assert.equal(checkHostConfig(bad.row, { HOME: bad.home, USERPROFILE: bad.home }, bad.home).status, "FAIL");
   });
 
@@ -566,7 +575,7 @@ describe("ADR-0010 doctor D3 on Antigravity: one clear line, no Gemini CLI claim
       sessionId: "s1", turn: 1, signal: new AbortController().signal, protocolVersion: "2025-06-18",
       ...(clientName === undefined ? {} : { clientInfo: { name: clientName, version: "1.0.0" } }),
     };
-    const host = { env: { HOME: home, USERPROFILE: home, PATH: process.env.PATH ?? "" }, bundleDir: bundleDir ?? path.join(home, "no-bundle"), piCwd: undefined };
+    const host = { env: { HOME: home, USERPROFILE: home, PATH: process.env.PATH ?? "" }, bundleDir: bundleDir ?? noBundleDir(home), piCwd: undefined };
     return runDoctorChecks(ctx, getAdapter("gemini"), host);
   }
   const run = (home, clientName, bundleDir) => rows(home, clientName, bundleDir).then((rs) => rs.find((r) => r.id === "D3"));
@@ -679,7 +688,7 @@ describe("ADR-0010 doctor on every unsupported host: one clear line, no false FA
       sessionId: "s1", turn: 1, signal: new AbortController().signal, protocolVersion: "2025-06-18",
       ...(clientName === undefined ? {} : { clientInfo: { name: clientName, version: "1.0.0" } }),
     };
-    const host = { env: { HOME: home, USERPROFILE: home, PATH: process.env.PATH ?? "", ...env }, bundleDir: bundleDir ?? path.join(home, "no-bundle"), piCwd: undefined };
+    const host = { env: { HOME: home, USERPROFILE: home, PATH: process.env.PATH ?? "", ...env }, bundleDir: bundleDir ?? noBundleDir(home), piCwd: undefined };
     return runDoctorChecks(ctx, getAdapter(agent), host);
   }
   function assertLine(rs, host) {
@@ -2093,7 +2102,7 @@ describe("ADR-0010 ctx_doctor tool: all checks and order", { concurrency: CONC }
 
   async function doctor(home, agent = "claude-code", extraEnv = {}) {
     const ctx = ctxFor(home, agent);
-    const host = { env: { HOME: home, USERPROFILE: home, PATH: process.env.PATH ?? "", ...extraEnv }, bundleDir: path.join(home, "no-bundle"), piCwd: undefined };
+    const host = { env: { HOME: home, USERPROFILE: home, PATH: process.env.PATH ?? "", ...extraEnv }, bundleDir: noBundleDir(home), piCwd: undefined };
     return { ctx, rows: await runDoctorChecks(ctx, getAdapter(agent), host) };
   }
 
@@ -2109,6 +2118,7 @@ describe("ADR-0010 ctx_doctor tool: all checks and order", { concurrency: CONC }
     const pre = path.join(home, "fake-bun.cjs");
     writeFileSync(pre, "Object.defineProperty(process, 'version', { value: 'v24.3.0' }); Object.defineProperty(process.versions, 'bun', { value: '1.3.14', enumerable: true });");
     const repo = path.join(import.meta.dirname, "..");
+    noBundleDir(home);
     const script = path.join(home, "d2.mjs");
     writeFileSync(script, [
       `import { runDoctorChecks } from ${JSON.stringify(pathToFileURL(path.join(repo, "src/core/tools/doctor.ts")).href)};`,
@@ -2220,7 +2230,7 @@ describe("ADR-0010 ctx_doctor tool: all checks and order", { concurrency: CONC }
     const row = getAdapter("codex");
     const hooks = {};
     for (const [canonical, native] of Object.entries(row.eventMap)) {
-      const group = { hooks: [{ type: "command", command: "node /opt/cm/hook.mjs --agent codex", timeout: 5 }] };
+      const group = { hooks: [{ type: "command", command: '"/opt/cm/hook" --agent codex --node "/usr/local/bin/node"', timeout: 5 }] };
       if (canonical === "PreToolUse" || canonical === "PostToolUse") group.matcher = composeMatcher(row, canonical);
       hooks[native] = [group];
     }
@@ -2285,6 +2295,7 @@ describe("ADR-0010 ctx_doctor tool: all checks and order", { concurrency: CONC }
     generateManifests(bundleDir);
     put(path.join(codexDir, "config.toml"), `[plugins."context-mode@context-mode"]\nenabled = true\n\n${toml}`);
     writeFileSync(path.join(bundleDir, C.HOOK_ENTRY_FILE), `let s="";process.stdin.on("data",(d)=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).hook_event_name==="Stop"?"":${JSON.stringify(RUN_NATIVE)}));`);
+    writeHookBinary(bundleDir);
     put(path.join(bundleDir, C.HOOK_FIXTURE_DIR, C.HOOK_FIXTURE_FILE), { codex: { event: "PreToolUse", payload: { hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "ls" } } } });
     const profile = path.join(root, "os-profile");
     mkdirSync(path.join(profile, ".codex"), { recursive: true });
@@ -2356,7 +2367,7 @@ describe("ADR-0010 ctx_doctor tool: all checks and order", { concurrency: CONC }
     const home = tmp(t);
     // D-DOCTOR-ISSUE-1: a FAIL writes a report file under HOME, so the test passes a temp HOME, never process.env.
     const { doctorReply } = await import("../src/core/tools/doctor.ts");
-    const reply = await doctorReply(ctxFor(home), { env: { HOME: home, USERPROFILE: home, PATH: process.env.PATH ?? "" }, bundleDir: path.join(home, "no-bundle"), piCwd: undefined });
+    const reply = await doctorReply(ctxFor(home), { env: { HOME: home, USERPROFILE: home, PATH: process.env.PATH ?? "" }, bundleDir: noBundleDir(home), piCwd: undefined });
     assert.equal(reply.isError, false);
     assert.ok(reply.text.includes("D10"));
     assert.equal(reply.sandboxBytes, Buffer.byteLength(reply.text, "utf8"));
@@ -2367,7 +2378,7 @@ describe("ADR-0010 ctx_doctor tool: all checks and order", { concurrency: CONC }
   test("[M7] doctor/cli-command: the ctx_doctor report prints the exact context-mode command to run (ADR-0019 D7)", async (t) => {
     const home = tmp(t);
     const { doctorReply } = await import("../src/core/tools/doctor.ts");
-    const reply = await doctorReply(ctxFor(home, "codex"), { env: { HOME: home, USERPROFILE: home, PATH: process.env.PATH ?? "" }, bundleDir: path.join(home, "no-bundle"), piCwd: undefined });
+    const reply = await doctorReply(ctxFor(home, "codex"), { env: { HOME: home, USERPROFILE: home, PATH: process.env.PATH ?? "" }, bundleDir: noBundleDir(home), piCwd: undefined });
     assert.match(reply.text, /^Run in a terminal: context-mode (doctor|setup) --agents codex$/m);
     if (reply.text.includes("| FAIL |")) assert.match(reply.text, /context-mode setup --agents codex/);
     assert.ok(Buffer.byteLength(reply.text, "utf8") <= 4096, "report stays within REPORT_CAP");
@@ -2388,7 +2399,7 @@ describe("ADR-0010 ctx_doctor tool: all checks and order", { concurrency: CONC }
       const base = ctxFor(home);
       const ctx = { ...base, project: { ...base.project, worktree, containmentRoot: worktree } };
       const env = { HOME: home, USERPROFILE: home, PATH: process.env.PATH ?? "", CLAUDE_PROJECT_DIR: worktree, ...extra };
-      return doctorReply(ctx, { env, bundleDir: path.join(home, "no-bundle"), piCwd: undefined });
+      return doctorReply(ctx, { env, bundleDir: noBundleDir(home), piCwd: undefined });
     }
     const infoLine = (text, where) => {
       const lines = linesOf(text);
@@ -2875,7 +2886,7 @@ describe("ADR-0010 ctx_doctor agent issue path (D-DOCTOR-ISSUE-1)", { concurrenc
       sessionId: "s1", turn: 1, signal: new AbortController().signal, protocolVersion: "2025-06-18", clientInfo: { name: agent, version: "9.9.9" },
     };
   }
-  const hostOf = (h, extra = {}) => ({ env: { HOME: h, USERPROFILE: h, PATH: process.env.PATH ?? "", SHELL: "/bin/sh", ...extra }, bundleDir: path.join(h, "no-bundle"), piCwd: undefined });
+  const hostOf = (h, extra = {}) => ({ env: { HOME: h, USERPROFILE: h, PATH: process.env.PATH ?? "", SHELL: "/bin/sh", ...extra }, bundleDir: noBundleDir(h), piCwd: undefined });
 
   test("[M5] doctor-issue/D4-old-temp-file-alone-is-PASS-with-the-finding-and-an-empty-Fix", (t) => {
     const h = home(t);
@@ -3058,7 +3069,7 @@ describe("ADR-0026 OMP doctor: agent omp, OMP plugin store, OMP verbs, host-limi
   }
   async function reply(home, agent = "omp", extra = {}, clientInfo = undefined) {
     const { doctorReply } = await import("../src/core/tools/doctor.ts");
-    return doctorReply(ctxFor(home, agent, clientInfo), { env: envOf(home, extra), bundleDir: path.join(home, "no-bundle"), piCwd: undefined });
+    return doctorReply(ctxFor(home, agent, clientInfo), { env: envOf(home, extra), bundleDir: noBundleDir(home), piCwd: undefined });
   }
   const runLine = (text) => text.split("\n").find((l) => l.startsWith(C.REPORT_COMMAND_PREFIX));
 

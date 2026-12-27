@@ -2,15 +2,16 @@
 // Setup writes: "<pkg>/hook" --agent <id> --node "<node>"; generated manifests write: hook --agent <id>
 // (or a host's plugin-root variable + /hook). Node hook.mjs commands are legacy and only setup repairs them.
 import {
-  AGENT_ARG, HOST_NODE_COMMAND, HOOK_BINARY_FILE, HOOK_ENTRY_FILE, HOOK_NODE_ARG, SHELL_QUOTE,
+  AGENT_ARG, HOST_NODE_COMMAND, HOOK_BINARY_FILE, HOOK_ENTRY_FILE, HOOK_NODE_ARG, HOOK_SCRIPT_SEPS, SHELL_QUOTE,
 } from "../contracts/constants.ts";
 
-const PATH_SEPS = ["/", "\\"] as const;
-
 function lastSegment(p: string): string {
-  let at = -1;
-  for (const sep of PATH_SEPS) at = Math.max(at, p.lastIndexOf(sep));
-  return p.slice(at + 1);
+  let start = 0;
+  for (const sep of HOOK_SCRIPT_SEPS) {
+    const at = p.lastIndexOf(sep);
+    if (at >= 0) start = Math.max(start, at + sep.length);
+  }
+  return p.slice(start);
 }
 
 /** Split a hook command into quoted/bare tokens. Setup and manifests quote whole paths only. */

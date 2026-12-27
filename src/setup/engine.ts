@@ -1378,13 +1378,13 @@ export function detectAgents(reg: CheckRow[], ctx: SetupContext): AgentId[] {
 export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
   const ctx: SetupContext = { home: opts.home, pkgDir: opts.pkgDir, env: opts.env, cwd: opts.cwd, platform: opts.platform, arch: opts.arch };
   const runId = opts.runId ?? new Date().toISOString().split(":").join("-").split(".").join("-");
-  const reg = buildRegistry(ctx);
   // preflight. #1328 D-NODE-OLD-1: Node first. Below NODE_MIN the server serves only ctx_doctor, so every agent
   // would fail verify and roll back; one line names the cause and the fix instead.
   const nodeVersion = opts.nodeVersion ?? process.version;
   if (nodeTooOld(nodeVersion)) return { exitCode: 1, agents: [], error: formatError("NODE_TOO_OLD", { v: nodeVersion }) };
   const blocked = bloodPreflightError(ctx.pkgDir, ctx.platform ?? process.platform, ctx.arch ?? process.arch);
   if (blocked !== null) return { exitCode: 1, agents: [], error: blocked, preflight: true };
+  const reg = buildRegistry(ctx);
   for (const f of ["server.mjs", "hook.mjs"]) {
     if (!existsSync(path.join(ctx.pkgDir, f))) return { exitCode: 1, agents: [], error: `preflight: ${path.join(ctx.pkgDir, f)} is missing` };
   }

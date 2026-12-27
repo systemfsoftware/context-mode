@@ -1132,9 +1132,9 @@ describe("ADR-0023 build: native host manifests", () => {
     const cmds = hookCommands(json(root, rel));
     assert.ok(cmds.length > 0, label + ": hook commands in " + rel);
     for (const c of cmds) {
-      const files = fileTokens(c.split(" "));
-      assert.equal(files.length, 1, label + ": one file in " + c);
-      assert.ok(isFile(root, files[0]), label + ": hook bundle " + files[0] + " shipped");
+      const program = stripRoot(c.trim().split(/\s+/)[0]);
+      assert.equal(path.posix.basename(program), "hook", label + ": native hook binary in " + c);
+      assert.ok(isFile(root, program), label + ": hook binary " + program + " shipped");
     }
   }
   function assertSkills(root, dir, prefix, label) {
