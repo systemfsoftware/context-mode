@@ -161,7 +161,7 @@ jobs:
       - run: npm install
         name: dev tooling (npm is dev-only, never shipped)
       - name: build, manifests, 3 skills, SHA256SUMS (D-M6-arch-3)
-        shell: nix develop .#ci -c bash -euo pipefail {0}
+        shell: nix develop .#ci -c bash --noprofile --norc -eo pipefail {0}
         env:
           SHA: ${{ needs.plan.outputs.sha }}
           VERSION: ${{ needs.plan.outputs.version }}
@@ -396,7 +396,7 @@ jobs:
       - run: npm install
         name: dev tooling (npm is dev-only, never shipped)
       - name: build, manifests, 3 skills, SHA256SUMS
-        shell: nix develop .#ci -c bash -euo pipefail {0}
+        shell: nix develop .#ci -c bash --noprofile --norc -eo pipefail {0}
         env:
           SHA: ${{ needs.main-plan.outputs.sha }}
           VERSION: ${{ needs.main-plan.outputs.version }}

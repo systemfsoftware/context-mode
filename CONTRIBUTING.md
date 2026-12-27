@@ -8,7 +8,7 @@ If you are a person: ask your agent to "file a context-mode issue", or run `/ctx
 
 Security problems go to https://github.com/mksglu/context-mode/security/advisories/new, never to a public issue.
 
-To build a clone on Linux x64 or macOS arm64, install [Nix](https://nixos.org/download/) with flakes enabled, then run:
+To build a clone on Linux x64 or macOS arm64 (not yet proven there), install Node 24.15 or newer and [Nix](https://nixos.org/download/) with flakes enabled, then run:
 
 ```sh
 npm install --no-package-lock
