@@ -265,6 +265,14 @@ function list(ui: Ui): number {
 }
 
 async function remove(ui: Ui): Promise<number> {
+  if (!ui.f.dryRun) {
+    const blocked = bloodPreflightError(ui.ctx.pkgDir, ui.ctx.platform ?? process.platform, ui.ctx.arch ?? process.arch);
+    if (blocked !== null) {
+      if (ui.f.json) out(JSON.stringify({ command: "setup", exitCode: EXIT_FAIL, agents: [], error: blocked, preflight: true }));
+      else err(blocked);
+      return EXIT_FAIL;
+    }
+  }
   if (!ui.f.dryRun && !ui.f.yes) {
     if (!ui.clack) { err(`context-mode: ${NO_TTY}`); return EXIT_USAGE; }
     const ok = await ui.clack.confirm({ message: "Undo every setup run and put each touched file back?", initialValue: false });
