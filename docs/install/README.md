@@ -113,11 +113,11 @@ Every agent gets hooks and the skills `/ctx-doctor`, `/ctx-stats`, `/ctx-upgrade
 
 ## From source
 
-Use this to test a build from a clone. The repo root is the dev package: it has no `bin`, so `npm i -g .` gives no `context-mode` command. The user package is the release tree.
+Use this to test a build from a clone, on Linux x64 or macOS arm64 with [Nix](https://nixos.org/download/) and flakes enabled. The repo root is the dev package: it has no `bin`, so `npm i -g .` gives no `context-mode` command. The user package is the release tree.
 
 ```sh
 npm install --no-package-lock
-node build/build.mjs --out release-out
+nix develop -c node build/build.mjs --out release-out
 npm i -g ./release-out
 context-mode --version
 ```

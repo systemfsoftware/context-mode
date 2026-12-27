@@ -8,6 +8,15 @@ If you are a person: ask your agent to "file a context-mode issue", or run `/ctx
 
 Security problems go to https://github.com/mksglu/context-mode/security/advisories/new, never to a public issue.
 
+To build a clone on Linux x64 or macOS arm64, install [Nix](https://nixos.org/download/) with flakes enabled, then run:
+
+```sh
+npm install --no-package-lock
+nix develop -c node build/build.mjs --out release-out
+```
+
+The flake pins the Blood compiler and the SQLite source by hash. The built binary runs without Nix.
+
 Main is the only source: every fix lands on main, and the next release run ships it.
 
 When a `fix:`, `feat:` or `perf:` commit that names `#N` lands on main, a GitHub Action adds the label `fixed-on-main` to issue N (a revert takes it off again).
