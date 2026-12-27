@@ -1131,10 +1131,15 @@ describe("ADR-0023 build: native host manifests", () => {
     assert.ok(isFile(root, rel), label + ": hook file " + rel + " shipped");
     const cmds = hookCommands(json(root, rel));
     assert.ok(cmds.length > 0, label + ": hook commands in " + rel);
+    const shipped = ["server.mjs", "hook.mjs", "hook"];
     for (const c of cmds) {
-      const program = stripRoot(c.trim().split(/\s+/)[0]);
+      const tokens = c.match(/"[^"]*"|\S+/g) ?? [];
+      const named = tokens.map(stripRoot).filter((t) => shipped.includes(path.posix.basename(t)));
+      assert.equal(named.length, 1, label + ": exactly one shipped program in " + c + ": " + JSON.stringify(named));
+      const program = named[0];
       assert.equal(path.posix.basename(program), "hook", label + ": native hook binary in " + c);
       assert.ok(isFile(root, program), label + ": hook binary " + program + " shipped");
+      assert.ok((statSync(path.join(root, program)).mode & 0o111) !== 0, label + ": hook binary " + program + " executable");
     }
   }
   function assertSkills(root, dir, prefix, label) {
@@ -1287,7 +1292,7 @@ describe("ADR-0023 build: native host manifests", () => {
     assert.ok(g.mcpServers["context-mode"].args.includes("gemini"), "gemini-main: server runs with --agent gemini");
     assertHooks(main, "hooks/hooks.json", "gemini-main");
     for (const c of hookCommands(json(main, "hooks/hooks.json"))) {
-      assert.ok(c.includes(BUILT + "hook"), "gemini-main: hook path is inside " + BUILT + ": " + c);
+      assert.ok(c.includes(BUILT + 'hook"'), "gemini-main: hook path is inside " + BUILT + ": " + c);
       assert.ok(c.endsWith("--agent gemini"), "gemini-main: " + c);
     }
   });
@@ -1301,7 +1306,7 @@ describe("ADR-0023 build: native host manifests", () => {
     assert.ok(q.mcpServers["context-mode"].args.includes("qwen"), "qwen-main: server runs with --agent qwen");
     assertHooks(main, q.hooks, "qwen-main");
     for (const c of hookCommands(json(main, q.hooks))) {
-      assert.ok(c.includes(BUILT + "hook"), "qwen-main: hook path is inside " + BUILT + ": " + c);
+      assert.ok(c.includes(BUILT + 'hook"'), "qwen-main: hook path is inside " + BUILT + ": " + c);
       assert.ok(c.endsWith("--agent qwen"), "qwen-main: " + c);
     }
   });

@@ -261,7 +261,7 @@ rl.on("line", (l) => {
     put(s.user, { hooksConfig: { disabled: ["my-own-hook", HOOK_CMD(s.pkgDir)] } });
     const a = await doctor(s);
     assert.equal(a.status, "FAIL", JSON.stringify(a, null, 2));
-    assert.ok(regDetail(a).includes("hooksConfig.disabled") && regDetail(a).includes("hook"), regDetail(a));
+    assert.ok(regDetail(a).includes("hooksConfig.disabled") && regDetail(a).includes(HOOK_CMD(s.pkgDir)), regDetail(a));
   });
 
   test("[D-NI-GEMINI-GATE-1] doctor: an admin setting that turns extensions off is a FAIL", SKIP_SH, async (t) => {

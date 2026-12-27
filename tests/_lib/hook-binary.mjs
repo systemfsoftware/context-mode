@@ -4,12 +4,14 @@
 import { chmodSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
+const shellWord = (s) => "'" + s.split("'").join("'\\''") + "'";
+
 export function writeHookBinary(dir, node = process.execPath) {
   const file = path.join(dir, "hook");
   const hook = path.join(dir, "hook.mjs");
   const script = `#!/bin/sh
 case " $* " in *" --agent __context_mode_preflight__ "*) exit 0;; esac
-exec ${JSON.stringify(node)} ${JSON.stringify(hook)} "$@"
+exec ${shellWord(node)} ${shellWord(hook)} "$@"
 `;
   writeFileSync(file, script);
   chmodSync(file, 0o755);

@@ -980,8 +980,8 @@ createInterface({ input: process.stdin }).on("line", (l) => {
         const text = readFileSync(file, "utf8");
         const own = strings(JSON.parse(text)).filter((s) => isOwnHookCommand(s, agent));
         assert.ok(own.length > 0, "own commands exist");
-        for (const s of own) assert.ok(s.includes(path.join(newDir, "hook")), "only the new package dir is left: " + s);
-        assert.equal(text.includes(path.join(oldDir, "hook")), false, "old package dir is gone");
+        for (const s of own) assert.ok(s.includes(path.join(newDir, "hook") + '"'), "only the new package dir is left: " + s);
+        assert.equal(text.includes(path.join(oldDir, "hook") + '"'), false, "old package dir is gone");
       });
     }
 
@@ -992,6 +992,10 @@ createInterface({ input: process.stdin }).on("line", (l) => {
       assert.equal(isOwnHookCommand(low, "zcode"), true, "drive letter case");
       assert.equal(isOwnHookCommand("& " + win, "zcode"), true, "powershell field");
       assert.equal(isOwnHookCommand('"/n/node" "/p/hook.mjs" --agent zcode', "zcode"), true);
+      assert.equal(isOwnHookCommand('bun "/p/hook.mjs" --agent zcode', "zcode"), true, "old bun entry");
+      assert.equal(isOwnHookCommand('nodejs "/p/hook.mjs" --agent zcode', "zcode"), true, "old nodejs entry");
+      assert.equal(isOwnHookCommand('node-22 "/p/hook.mjs" --agent zcode', "zcode"), true, "old node-22 entry");
+      assert.equal(isOwnHookCommand('env node "/p/hook.mjs" --agent zcode', "zcode"), true, "old env node entry");
       assert.equal(isOwnHookCommand(win, "kiro"), false, "other agent");
       assert.equal(isOwnHookCommand('"/n/node" "/p/hook.mjs" --agent zcode-extra', "zcode"), false, "id is a whole word");
       assert.equal(isOwnHookCommand("my-own-hook", "zcode"), false);

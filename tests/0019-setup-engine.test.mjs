@@ -1523,7 +1523,8 @@ exit 0`);
     assert.equal(res.agents[0].status, "PASS", JSON.stringify(res.agents[0], null, 2));
     assert.ok(readFileSync(path.join(s.home, ".codex", "config.toml"), "utf8").includes(JSON.stringify(path.join(s.pkgDir, "server.mjs"))));
     const hookText = readFileSync(path.join(s.home, ".codex", "hooks.json"), "utf8");
-    for (const ev of CODEX_CACHE_EVENTS) assert.ok(JSON.parse(hookText).hooks[ev]?.some((m) => m.hooks.some((h) => h.command.includes(path.join(s.pkgDir, "hook")))), `${ev}\n${hookText}`);
+    const hookBinary = `"${path.join(s.pkgDir, "hook")}"`;
+    for (const ev of CODEX_CACHE_EVENTS) assert.ok(JSON.parse(hookText).hooks[ev]?.some((m) => m.hooks.some((h) => h.command.includes(hookBinary))), `${ev}\n${hookText}`);
   });
 
   // D-NI-EXT-DOCTOR-1 (ADR-0023): `qwen extensions install <source>` (Qwen Code 0.26.1) and `gemini extensions install
@@ -1828,7 +1829,10 @@ exit 0`);
     ["gemini", [".gemini", "settings.json"], { theme: "dark", hooks: { BeforeTool: [{ hooks: [{ type: "command", command: "context-mode hook gemini BeforeTool" }] }], AfterTool: [{ hooks: [{ type: "command", command: "my-own-hook" }] }] } },
       (doc) => { assert.equal(doc.theme, "dark"); assert.equal(JSON.stringify(doc.hooks).includes("context-mode hook gemini"), false); assert.ok(JSON.stringify(doc.hooks).includes("my-own-hook")); }],
     ["copilot-cli", [".copilot", "hooks", "context-mode.json"], { version: 1, hooks: { sessionEnd: [{ type: "command", bash: "my-own-hook" }] } },
-      (doc) => { assert.ok(JSON.stringify(doc.hooks).includes(path.join("pkg", "hook"))); assert.ok(JSON.stringify(doc.hooks).includes("my-own-hook")); }],
+      (doc) => {
+        const hookJson = JSON.stringify(path.join("pkg", "hook")).slice(1, -1) + '\\"';
+        assert.ok(JSON.stringify(doc.hooks).includes(hookJson)); assert.ok(JSON.stringify(doc.hooks).includes("my-own-hook"));
+      }],
   ]) {
     test(`setup: ${id} hook file with a BOM and CRLF parses, is edited, keeps its layout; remove gives the original bytes back (GEM-WIN-1, CP-WIN-4)`, { skip: process.platform === "win32" && "fake agent binaries are sh scripts" }, async (t) => {
       const s = sandbox(t);
@@ -1897,7 +1901,7 @@ exit 0`);
     const doc = JSON.parse(text);
     const start = doc.hooks.sessionStart.map((e) => e.command);
     assert.ok(start.includes("my-own-hook"), "user entry stays");
-    assert.equal(start.filter((c) => c.includes(path.join("pkg", "hook"))).length, 1, "one v2 command, no duplicate: " + JSON.stringify(start));
+    assert.equal(start.filter((c) => c.includes(path.join("pkg", "hook") + '"')).length, 1, "one v2 command, no duplicate: " + JSON.stringify(start));
     assert.equal(doc.hooks.sessionEnd.some((e) => e.command === "my-own-end"), true);
     const rm = await runRemove({ home: s.home, env: s.env, runId: "r1" });
     assert.equal(rm.exitCode, 0, JSON.stringify(rm, null, 2));

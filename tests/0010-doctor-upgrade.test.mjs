@@ -370,8 +370,9 @@ describe("ADR-0010 doctor D3, D4, D5b: host config, double fire, v1 leftovers", 
     const cmds = [
       '"C:\\Program Files\\context-mode\\hook" --agent codex --node "C:\\Program Files\\nodejs\\node.exe"',
       '"/opt/my dir/cm/hook" --agent codex --node "/usr/local/bin/node"',
-      '/opt/cm/hook --agent codex',
-      '"/opt/my dir/cm/hook" --agent codex',
+      '/opt/node_modules/context-mode/hook --agent codex',
+      '"/opt/my dir/context-mode/hook" --agent codex',
+      '"${CLAUDE_PLUGIN_ROOT}/hook" --agent codex',
     ];
     for (const cmd of cmds) {
       const home = tmp(t);
@@ -390,6 +391,9 @@ describe("ADR-0010 doctor D3, D4, D5b: host config, double fire, v1 leftovers", 
       '/opt/cm/other --agent codex',
       '/opt/cm/hook --agent gemini',
       '/opt/cm/hook --agent codex --node',
+      '/usr/local/bin/hook --agent codex',
+      '/opt/cm/hook --agent codex',
+      '"/opt/my dir/cm/hook" --agent codex',
     ];
     for (const cmd of cmds) {
       const home = tmp(t);

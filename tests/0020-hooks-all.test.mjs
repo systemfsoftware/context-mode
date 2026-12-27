@@ -399,7 +399,7 @@ createInterface({ input: process.stdin }).on("line", (l) => {
     }
     const hooks = JSON.parse(readFileSync(hookFile, "utf8").slice(1)).hooks;
     assert.ok(hooks.some((h) => h.action?.command === "my-own-hook"), "user hook kept");
-    assert.ok(hooks.some((h) => String(h.action?.command).includes(path.join("pkg", "hook"))), "our hook added");
+    assert.ok(hooks.some((h) => String(h.action?.command).includes(path.join("pkg", "hook") + '"')), "our hook added");
     const d = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["kiro"] });
     assert.equal(d.agents[0].status, "PASS", JSON.stringify(d.agents[0]));
     assert.equal(runRemove({ home: s.home, env: s.env }).exitCode, 0);
@@ -521,7 +521,8 @@ describe("ADR-0020 Windows hook shell command", { concurrency: CONC }, () => {
         assert.equal(row.hookRunCommand[0], path.join(pkg, "hook"), `${platform}/${id}`);
         for (const e of hookEntries(row)) {
           assert.ok(e.command.startsWith(`"${path.join(pkg, "hook")}" --agent ${id} --node `), `${platform}/${id}: ${e.command}`);
-          if (e.powershell !== undefined) assert.equal(e.powershell, "& " + e.command);
+          if (id === "copilot-cli" || id === "vscode") assert.equal(e.powershell, "& " + e.command, `${platform}/${id}: powershell field required`);
+          else assert.equal(e.powershell, undefined, `${platform}/${id}: no powershell field`);
         }
       }
     }
