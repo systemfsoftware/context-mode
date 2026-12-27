@@ -2,7 +2,7 @@
 // Setup writes: "<pkg>/hook" --agent <id> --node "<node>"; generated manifests write: hook --agent <id>
 // (or a host's plugin-root variable + /hook). Node hook.mjs commands are legacy and only setup repairs them.
 import {
-  AGENT_ARG, HOST_NODE_COMMAND, HOOK_BINARY_FILE, HOOK_ENTRY_FILE, HOOK_NODE_ARG, HOOK_SCRIPT_SEPS, SHELL_QUOTE,
+  AGENT_ARG, HOOK_BINARY_FILE, HOOK_ENTRY_FILE, HOOK_NODE_ARG, HOOK_SCRIPT_SEPS, HOST_SEP_TOKEN, SERVER_KEY, SHELL_QUOTE,
 } from "../contracts/constants.ts";
 
 function lastSegment(p: string): string {
@@ -12,6 +12,19 @@ function lastSegment(p: string): string {
     if (at >= 0) start = Math.max(start, at + sep.length);
   }
   return p.slice(start);
+}
+
+function isOwnedBinaryPath(binary: string): boolean {
+  const text = binary.split(HOST_SEP_TOKEN).join("/").split("\\").join("/").toLowerCase();
+  if (text.startsWith("${claude_plugin_root}/") || text.startsWith("${plugin_root}/") || text.startsWith("${extensionpath}/")) {
+    return true;
+  }
+  const segments = text.split("/");
+  if (segments.includes(SERVER_KEY.toLowerCase())) return true;
+  for (let i = 0; i + 1 < segments.length; i++) {
+    if (segments[i] === "plugins" && segments[i + 1] === "claude-code") return true;
+  }
+  return false;
 }
 
 /** Split a hook command into quoted/bare tokens. Setup and manifests quote whole paths only. */
@@ -25,10 +38,32 @@ export function splitHookCommand(command: string): string[] | null {
     while (i < n && (text[i] === " " || text[i] === "\t")) i++;
     if (i >= n) break;
     if (text[i] === SHELL_QUOTE) {
-      const close = text.indexOf(SHELL_QUOTE, i + 1);
-      if (close < 0) return null;
-      out.push(text.slice(i + 1, close));
-      i = close + 1;
+      let value = "";
+      let closed = false;
+      i++;
+      while (i < n) {
+        const ch = text[i];
+        if (ch === "\\") {
+          const next = text[i + 1];
+          if (next === "\\" || next === SHELL_QUOTE || next === "$" || next === "\u0060") {
+            value += next;
+            i += 2;
+            continue;
+          }
+          value += ch;
+          i++;
+          continue;
+        }
+        if (ch === SHELL_QUOTE) {
+          closed = true;
+          i++;
+          break;
+        }
+        value += ch;
+        i++;
+      }
+      if (!closed) return null;
+      out.push(value);
       if (i < n && text[i] !== " " && text[i] !== "\t") return null;
       continue;
     }
@@ -41,15 +76,14 @@ export function splitHookCommand(command: string): string[] | null {
   return out.length > 0 ? out : null;
 }
 
-/** Old setup form: "<node>" "<dir>/hook.mjs" --agent <id>. */
+/** Old setup form: any command ending in "<dir>/hook.mjs" --agent <id>, whatever started it. */
 export function isLegacyOwnHookCommand(command: unknown, agent: string): boolean {
   if (typeof command !== "string") return false;
   const tokens = splitHookCommand(command);
-  if (tokens === null || tokens.length !== 4) return false;
-  const node = lastSegment(tokens[0]).toLowerCase();
-  if (node !== HOST_NODE_COMMAND && node !== HOST_NODE_COMMAND + ".exe") return false;
-  if (lastSegment(tokens[1]) !== HOOK_ENTRY_FILE) return false;
-  return tokens[2] === AGENT_ARG && tokens[3] === agent;
+  if (tokens === null || tokens.length < 3) return false;
+  const at = tokens.length - 3;
+  if (lastSegment(tokens[at]) !== HOOK_ENTRY_FILE) return false;
+  return tokens[at + 1] === AGENT_ARG && tokens[at + 2] === agent;
 }
 
 export interface BinaryHookCommand {
@@ -58,7 +92,7 @@ export interface BinaryHookCommand {
   node?: string;
 }
 
-/** New form: <dir>/hook --agent <id> [--node <node>]. */
+/** Own new form: <dir>/hook --agent <id> [--node <node>]; without --node the path must be ours. */
 export function parseBinaryHookCommand(command: unknown): BinaryHookCommand | null {
   if (typeof command !== "string") return null;
   const tokens = splitHookCommand(command);
@@ -73,12 +107,15 @@ export function parseBinaryHookCommand(command: unknown): BinaryHookCommand | nu
       agent = tokens[++i];
     } else if (flag === HOOK_NODE_ARG) {
       if (node !== undefined || i + 1 >= tokens.length) return null;
-      node = tokens[++i];
+      const value = tokens[++i];
+      if (value === "") return null;
+      node = value;
     } else {
       return null;
     }
   }
   if (agent === undefined || agent === "") return null;
+  if (node === undefined && !isOwnedBinaryPath(tokens[0])) return null;
   return node === undefined ? { binary: tokens[0], agent } : { binary: tokens[0], agent, node };
 }
 
@@ -99,6 +136,7 @@ export function hookProgramPath(command: unknown): string | null {
   if (binary !== null) return binary.binary;
   if (typeof command !== "string") return null;
   const tokens = splitHookCommand(command);
-  if (tokens !== null && tokens.length >= 2 && lastSegment(tokens[1]) === HOOK_ENTRY_FILE) return tokens[1];
-  return null;
+  if (tokens === null) return null;
+  const at = tokens.findIndex((token) => lastSegment(token) === HOOK_ENTRY_FILE);
+  return at < 0 ? null : tokens[at];
 }

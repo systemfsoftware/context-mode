@@ -186,8 +186,6 @@ export function stableNodePath(execPath: string, fs: NodePathFs = REAL_FS): stri
   return execPath;
 }
 
-/** Windows is not supported by the native hook binary; the platform preflight stops setup and doctor there. */
-
 /** The node setup writes into host configs (D-STABLE-NODE-1). */
 export const SETUP_NODE = stableNodePath(process.execPath);
 
@@ -195,8 +193,25 @@ function serverCmd(ctx: SetupContext, id: AgentId): string[] {
   return [SETUP_NODE, path.join(ctx.pkgDir, SERVER_BUNDLE), AGENT_FLAG, id];
 }
 
+function quoteDouble(arg: string): string {
+  let out = '"';
+  for (let i = 0; i < arg.length; i++) {
+    const ch = arg.charAt(i);
+    if (ch === '"' || ch === "$" || ch === "\u0060") {
+      out += "\\" + ch;
+    } else if (ch === "\\") {
+      const next = arg.charAt(i + 1);
+      if (next === "" || next === "\\" || next === '"' || next === "$" || next === "\u0060" || next === "\n") out += "\\\\";
+      else out += ch;
+    } else {
+      out += ch;
+    }
+  }
+  return out + '"';
+}
+
 function formatHookCommand(argv: readonly string[]): string {
-  return argv.map((arg, i) => (i === 0 || argv[i - 1] === HOOK_NODE_ARG) && arg !== HOOK_BINARY_FILE && arg !== HOST_NODE_COMMAND ? `"${arg}"` : arg).join(" ");
+  return argv.map((arg, i) => (i === 0 || argv[i - 1] === HOOK_NODE_ARG) && arg !== HOOK_BINARY_FILE && arg !== HOST_NODE_COMMAND ? quoteDouble(arg) : arg).join(" ");
 }
 /** D4: the one v2 hook command string (quoted, so paths with spaces survive the host shell). */
 export function hookCommandString(row: CheckRow): string {

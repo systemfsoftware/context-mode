@@ -1,10 +1,9 @@
 // Pinned Blood 0.0.24 toolchain fetch + release build for the hook binary.
 // The toolchain archive is downloaded once into build/.toolchain, verified by SHA-256 before
 // extraction, and reused only while that digest still matches. No package is patched or forked.
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
-import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -12,6 +11,7 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..
 const BLOOD_VERSION = "0.0.24";
 const CACHE_ROOT = path.join(REPO_ROOT, "build", ".toolchain");
 const RELEASE_BASE = `https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}`;
+const DOWNLOAD_TIMEOUT_MS = 300000;
 const SUPPORTED = Object.freeze({
   "linux-x64": Object.freeze({
     archive: `blood-${BLOOD_VERSION}-linux-x86_64.tar.gz`,
@@ -57,14 +57,16 @@ function cachedToolchain(targetKey, target) {
   const binary = path.join(dir, "blood");
   const sysroot = path.join(dir, "std-store", "sysroot.k2");
   try {
-    return readFileSync(stamp, "utf8").trim() === target.sha256 && existsSync(binary) && existsSync(sysroot);
+    if (readFileSync(stamp, "utf8").trim() !== target.sha256 || !existsSync(sysroot)) return false;
+    const info = statSync(binary);
+    return info.isFile() && (info.mode & 0o111) !== 0;
   } catch {
     return false;
   }
 }
 
 async function download(url) {
-  const res = await fetch(url);
+  const res = await fetch(url, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
   if (!res.ok) throw new Error(`fetch ${url} failed: HTTP ${res.status}`);
   return Buffer.from(await res.arrayBuffer());
 }
