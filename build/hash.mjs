@@ -3,7 +3,7 @@
 // Usage: node build/hash.mjs --out <dir>
 //   Walks <dir> (plain readdirSync recursion), hashes every file except <dir>/SHA256SUMS,
 //   sorts by relative POSIX path and writes `<hex>  <relative/path>\n` lines (sha256sum format,
-//   no trailing blank line). src/core/ops/verify-sums.ts reads the same shape (D-M5-U3-1).
+//   no trailing blank line).
 // Failure: one stderr line `build failed: <reason>` and exit 1 (impl/13 §1).
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
