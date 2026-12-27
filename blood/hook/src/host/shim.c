@@ -8,6 +8,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 static int32_t write_stdin_tmp(const uint8_t *bytes, size_t len) {
@@ -74,6 +76,64 @@ int32_t cm_exec(const uint8_t *spec, size_t spec_len, const uint8_t *stdin_bytes
     if (rc != 0) return rc;
     execvp(argv[0], argv);
     return -errno;
+}
+
+static char *cm_fs_dup(const uint8_t *data, size_t len) {
+    if (data == NULL && len != 0) return NULL;
+    if (memchr(data, 0, len) != NULL) return NULL;
+    char *out = (char *)malloc(len + 1);
+    if (out == NULL) return NULL;
+    if (len > 0) memcpy(out, data, len);
+    out[len] = 0;
+    return out;
+}
+
+int32_t cm_fs_link(const uint8_t *old_data, size_t old_len, const uint8_t *new_data, size_t new_len) {
+    char *oldp = cm_fs_dup(old_data, old_len);
+    char *newp = cm_fs_dup(new_data, new_len);
+    if (oldp == NULL || newp == NULL) {
+        free(oldp);
+        free(newp);
+        return -EINVAL;
+    }
+    int rc = link(oldp, newp);
+    int e = rc == 0 ? 0 : -errno;
+    free(oldp);
+    free(newp);
+    return e;
+}
+
+int32_t cm_fs_rename(const uint8_t *old_data, size_t old_len, const uint8_t *new_data, size_t new_len) {
+    char *oldp = cm_fs_dup(old_data, old_len);
+    char *newp = cm_fs_dup(new_data, new_len);
+    if (oldp == NULL || newp == NULL) {
+        free(oldp);
+        free(newp);
+        return -EINVAL;
+    }
+    int rc = rename(oldp, newp);
+    int e = rc == 0 ? 0 : -errno;
+    free(oldp);
+    free(newp);
+    return e;
+}
+
+int32_t cm_fs_rmdir(const uint8_t *path_data, size_t path_len) {
+    char *path = cm_fs_dup(path_data, path_len);
+    if (path == NULL) return -EINVAL;
+    int rc = rmdir(path);
+    int e = rc == 0 ? 0 : -errno;
+    free(path);
+    return e;
+}
+
+int32_t cm_fs_unlink(const uint8_t *path_data, size_t path_len) {
+    char *path = cm_fs_dup(path_data, path_len);
+    if (path == NULL) return -EINVAL;
+    int rc = unlink(path);
+    int e = rc == 0 ? 0 : -errno;
+    free(path);
+    return e;
 }
 
 int32_t cm_uuid(uint8_t *out, size_t cap) {

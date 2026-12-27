@@ -1,109 +1,622 @@
 namespace context_mode_hook
 
-// SQLite 3.55.0 store shared by the native server. One handle lives in a process-wide Shared<Mutex<u64>>;
-// the C host wrapper owns schema 9 creation, migrations and the single-connection serialization point.
+// SQLite 3.55.0 store shared by the native server. One handle lives in a process-wide Shared<Mutex<u64>>.
+// The C host is a generic SQLite binding only; schema, migrations, publish rules and every write live here.
 
-pub extern service Sqlite {
-    fn open(path: [u8], mut err: [u8]) -> i64 = "cm_store_open"
-    fn close(handle: u64) -> i32 = "cm_store_close"
-    fn last_error(handle: u64, mut out: [u8]) -> i64 = "cm_store_last_error"
-    fn user_version(handle: u64) -> i64 = "cm_store_user_version"
-    fn begin(handle: u64) -> i32 = "cm_store_begin"
-    fn commit(handle: u64) -> i32 = "cm_store_commit"
-    fn rollback(handle: u64) -> i32 = "cm_store_rollback"
-    fn insert_source(handle: u64, session_id: [u8], worktree: [u8], agent: [u8], kind: [u8], label: [u8], bytes_total: i64, chunk_count: i64, created_ts: i64) -> i64 = "cm_store_insert_source"
-    fn insert_chunk(handle: u64, source_id: i64, session_id: [u8], worktree: [u8], agent: [u8], ord: i64, body: [u8], title: [u8]) -> i64 = "cm_store_insert_chunk"
-    fn insert_tri(handle: u64, rowid: i64, body: [u8], title: [u8]) -> i32 = "cm_store_insert_tri"
+pub shareable extern service Sqlite {
+    fn open(path: [u8], mut err: [u8]) -> u64 = "cm_sqlite_open"
+    fn close(db: u64) -> i32 = "cm_sqlite_close"
+    fn busy_timeout(db: u64, ms: i32) -> i32 = "cm_sqlite_busy_timeout"
+    fn exec(db: u64, sql: [u8]) -> i32 = "cm_sqlite_exec"
+    fn prepare(db: u64, sql: [u8]) -> u64 = "cm_sqlite_prepare"
+    fn bind_int64(stmt: u64, idx: i32, value: i64) -> i32 = "cm_sqlite_bind_int64"
+    fn bind_text(stmt: u64, idx: i32, text: [u8]) -> i32 = "cm_sqlite_bind_text"
+    fn bind_blob(stmt: u64, idx: i32, blob: [u8]) -> i32 = "cm_sqlite_bind_blob"
+    fn bind_null(stmt: u64, idx: i32) -> i32 = "cm_sqlite_bind_null"
+    fn step(stmt: u64) -> i32 = "cm_sqlite_step"
+    fn reset(stmt: u64) -> i32 = "cm_sqlite_reset"
+    fn finalize(stmt: u64) -> i32 = "cm_sqlite_finalize"
+    fn column_type(stmt: u64, col: i32) -> i32 = "cm_sqlite_column_type"
+    fn column_int64(stmt: u64, col: i32) -> i64 = "cm_sqlite_column_int64"
+    fn column_double(stmt: u64, col: i32) -> f64 = "cm_sqlite_column_double"
+    fn column_bytes(stmt: u64, col: i32) -> i64 = "cm_sqlite_column_bytes"
+    fn column_text(stmt: u64, col: i32, mut out: [u8]) -> i64 = "cm_sqlite_column_text"
+    fn column_blob(stmt: u64, col: i32, mut out: [u8]) -> i64 = "cm_sqlite_column_blob"
+    fn last_insert_rowid(db: u64) -> i64 = "cm_sqlite_last_insert_rowid"
+    fn changes(db: u64) -> i64 = "cm_sqlite_changes"
+    fn errcode(db: u64) -> i32 = "cm_sqlite_errcode"
+    fn errmsg(db: u64, mut out: [u8]) -> i64 = "cm_sqlite_errmsg"
 }
 
 pub struct StoreError {
     pub code: i64
     pub message: str
+    pub found: i64 = 0
 }
 
-fn c_buffer_text(buf: Vec<u8>) -> str {
-    let v = buf.view_of()
-    let n = v.len
+pub struct StoreChunk {
+    pub ord: i64
+    pub body: str
+    pub title: str
+}
+
+const SCHEMA_VERSION: i64 = 9i64
+const DB_TIMEOUT_MS: i32 = 5000i32
+const DB_BUSY_SLEEP_MS: i64 = 5i64
+const SQLITE_ROW: i32 = 100i32
+const SQLITE_DONE: i32 = 101i32
+const ERR_DB_GONE: i64 = 1i64
+const ERR_DB_CORRUPT: i64 = 2i64
+const ERR_SCHEMA_STALE: i64 = 3i64
+const ERR_IO: i64 = 4i64
+
+const PRAGMAS: str = r#"PRAGMA busy_timeout = 5000;
+PRAGMA journal_mode = WAL;
+"#
+
+const DDL_V1: str = r#"CREATE TABLE IF NOT EXISTS events (
+  seq            INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id     TEXT NOT NULL,
+  worktree       TEXT NOT NULL,
+  agent          TEXT NOT NULL,
+  kind           TEXT NOT NULL CHECK (kind IN ('prompt','edit','cmd','toolerr','index','cost','decision')),
+  tool           TEXT,
+  key            TEXT,
+  path           TEXT,
+  ok             INTEGER,
+  exit_code      INTEGER,
+  bytes          INTEGER,
+  body           TEXT,
+  turn           INTEGER NOT NULL,
+  sandbox_bytes  INTEGER NOT NULL DEFAULT 0,
+  returned_bytes INTEGER NOT NULL DEFAULT 0,
+  created_at     INTEGER NOT NULL,
+  accessed_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_session_kind_seq ON events(session_id, kind, seq);
+CREATE INDEX IF NOT EXISTS idx_events_session_kind_key_seq ON events(session_id, kind, key, seq);
+CREATE TABLE IF NOT EXISTS sources (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id  TEXT NOT NULL,
+  worktree    TEXT NOT NULL,
+  agent       TEXT NOT NULL,
+  kind        TEXT NOT NULL CHECK (kind IN ('path','content','url')),
+  label       TEXT NOT NULL,
+  bytes_total INTEGER NOT NULL,
+  chunk_count INTEGER NOT NULL,
+  created_ts  INTEGER NOT NULL,
+  created_at  TEXT NOT NULL,
+  accessed_ts INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sources_accessed ON sources(accessed_ts);
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks USING fts5(
+  source_id UNINDEXED,
+  session_id UNINDEXED,
+  worktree UNINDEXED,
+  agent UNINDEXED,
+  ord UNINDEXED,
+  body,
+  tokenize = 'unicode61 remove_diacritics 2'
+);
+CREATE TABLE IF NOT EXISTS meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+"#
+
+const DDL_V2: str = r#"CREATE UNIQUE INDEX IF NOT EXISTS idx_events_cost_session_turn ON events(session_id, turn) WHERE kind = 'cost';
+"#
+
+const DDL_V3: str = r#"CREATE VIRTUAL TABLE chunks_v3 USING fts5(
+  source_id UNINDEXED,
+  session_id UNINDEXED,
+  worktree UNINDEXED,
+  agent UNINDEXED,
+  ord UNINDEXED,
+  body,
+  title,
+  tokenize = 'porter unicode61 remove_diacritics 2'
+);
+INSERT INTO chunks_v3(rowid, source_id, session_id, worktree, agent, ord, body, title)
+  SELECT rowid, source_id, session_id, worktree, agent, ord, body, '' FROM chunks;
+DROP TABLE chunks;
+ALTER TABLE chunks_v3 RENAME TO chunks;
+"#
+
+const DDL_V4: str = r#"CREATE VIRTUAL TABLE chunks_tri USING fts5(
+  body,
+  title,
+  tokenize = 'trigram',
+  content = ''
+);
+INSERT INTO chunks_tri(rowid, body, title) SELECT rowid, body, title FROM chunks;
+CREATE VIRTUAL TABLE chunks_vocab USING fts5vocab(chunks, 'row');
+"#
+
+const DDL_V5: str = r#"CREATE VIRTUAL TABLE line_units USING fts5(
+  body,
+  source_id UNINDEXED,
+  session_id UNINDEXED,
+  ord UNINDEXED,
+  tokenize = 'porter unicode61 remove_diacritics 2'
+);
+"#
+
+const DDL_V6: str = r#"UPDATE sources SET label = replace(label, char(92), '/') WHERE kind = 'path' AND instr(label, char(92)) > 0;
+"#
+
+const DDL_V7: str = r#"ALTER TABLE sources ADD COLUMN unit_lo INTEGER;
+ALTER TABLE sources ADD COLUMN unit_hi INTEGER;
+CREATE INDEX IF NOT EXISTS idx_sources_session ON sources(session_id, id);
+UPDATE sources SET unit_lo = g.lo, unit_hi = g.hi
+  FROM (SELECT source_id, MIN(rowid) AS lo, MAX(rowid) AS hi FROM line_units GROUP BY source_id) AS g
+  WHERE g.source_id = sources.id;
+"#
+
+const DDL_V8: str = r#"ALTER TABLE events ADD COLUMN subagent TEXT;
+"#
+
+const DDL_V9: str = r#"ALTER TABLE events ADD COLUMN call_id TEXT;
+CREATE INDEX IF NOT EXISTS idx_events_call_id ON events(call_id) WHERE call_id IS NOT NULL;
+"#
+
+fn migration_sql(version: i64) -> Option<str> {
+    if version == 1i64 { return .Some(DDL_V1) }
+    if version == 2i64 { return .Some(DDL_V2) }
+    if version == 3i64 { return .Some(DDL_V3) }
+    if version == 4i64 { return .Some(DDL_V4) }
+    if version == 5i64 { return .Some(DDL_V5) }
+    if version == 6i64 { return .Some(DDL_V6) }
+    if version == 7i64 { return .Some(DDL_V7) }
+    if version == 8i64 { return .Some(DDL_V8) }
+    if version == 9i64 { return .Some(DDL_V9) }
+    .None
+}
+
+fn store_buffer_text(buf: Vec<u8>, len: i64) -> str {
+    if len <= 0i64 { return "" }
+    let view = buf.view_of()
+    let want = len.to_u64()
+    let n = if want > view.len { view.len } else { want }
+    let text: Result<str, std.Malformed> = try std.text.from_utf8_slice(view[0u64..n])
+    match text {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+fn err_buffer_text(buf: Vec<u8>) -> str {
+    let view = buf.view_of()
+    let n = view.len
     let end = 0u64
     while end < n {
-        if v[end] == 0u8 {
-            break
-        }
+        if view[end] == 0u8 { break }
         end = end + 1u64
     }
-    let text: Result<str, std.Malformed> = try std.text.from_utf8_slice(v[0u64..end])
+    let text: Result<str, std.Malformed> = try std.text.from_utf8_slice(view[0u64..end])
     match text {
         .Ok(s) => s,
         .Err(_) => "store error",
     }
 }
 
-fn last_error_message(handle: u64) -> str needs { Sqlite } {
-    let buf: Vec<u8> = Vec.filled<u8>(1024u64, 0u8)
-    let n = Sqlite.last_error(handle, mut buf.items.slice_mut(0u64, 1024u64))
-    if n <= 0 {
-        return "store error"
-    }
-    c_buffer_text(buf)
+fn sqlite_errmsg(db: u64) -> str needs { Sqlite } {
+    let buf: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let n = Sqlite.errmsg(db, mut buf.items.slice_mut(0u64, 4096u64))
+    store_buffer_text(buf, n)
 }
 
-pub fn open_store(path: str) -> Result<Shared<Mutex<u64>>, StoreError> needs { Sqlite } {
+fn sqlite_error(db: u64, fallback_rc: i32) -> StoreError needs { Sqlite } {
+    let raw = Sqlite.errcode(db)
+    let code = if raw > 0i32 { (raw & 255i32).to_i64() } else { fallback_rc.to_i64() }
+    StoreError { code, message: sqlite_errmsg(db), found: 0i64 }
+}
+
+fn db_exec(db: u64, sql: str) -> Result<(), StoreError> needs { Sqlite } {
+    let bytes = std.bytes.of_str(sql)
+    let rc = Sqlite.exec(db, bytes.view_of())
+    if rc == 0i32 {
+        .Ok(())
+    } else {
+        .Err(sqlite_error(db, rc))
+    }
+}
+
+fn db_prepare(db: u64, sql: str) -> Result<u64, StoreError> needs { Sqlite } {
+    let bytes = std.bytes.of_str(sql)
+    let stmt = Sqlite.prepare(db, bytes.view_of())
+    if stmt != 0u64 {
+        .Ok(stmt)
+    } else {
+        .Err(sqlite_error(db, Sqlite.errcode(db)))
+    }
+}
+
+fn stmt_finalize(stmt: u64) needs { Sqlite } {
+    let _ = Sqlite.finalize(stmt)
+}
+
+fn read_user_version(db: u64) -> Result<i64, StoreError> needs { Sqlite } {
+    let stmt = match db_prepare(db, "PRAGMA user_version") {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let rc = Sqlite.step(stmt)
+    if rc != SQLITE_ROW {
+        let err = sqlite_error(db, rc)
+        stmt_finalize(stmt)
+        return .Err(err)
+    }
+    let version = Sqlite.column_int64(stmt, 0i32)
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 {
+        return .Err(sqlite_error(db, frc))
+    }
+    .Ok(version)
+}
+
+fn apply_migrations(db: u64, from_version: i64) -> Result<(), StoreError> needs { Sqlite } {
+    if from_version == SCHEMA_VERSION { return .Ok(()) }
+    if from_version > SCHEMA_VERSION {
+        return .Err(StoreError {
+            code: ERR_SCHEMA_STALE,
+            message: "context.db schema is newer than this build",
+            found: from_version,
+        })
+    }
+    let _ = match db_exec(db, PRAGMAS) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    let _ = match db_exec(db, "BEGIN IMMEDIATE") {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    let v = from_version + 1i64
+    while v <= SCHEMA_VERSION {
+        match migration_sql(v) {
+            .Some(sql) => {
+                match db_exec(db, sql) {
+                    .Ok(_) => {}
+                    .Err(e) => {
+                        let _ = db_exec(db, "ROLLBACK")
+                        return .Err(e)
+                    }
+                }
+            }
+            .None => {}
+        }
+        v = v + 1i64
+    }
+    let set_rc = db_exec(db, "PRAGMA user_version = 9")
+    match set_rc {
+        .Ok(_) => {}
+        .Err(e) => {
+            let _ = db_exec(db, "ROLLBACK")
+            return .Err(e)
+        }
+    }
+    match db_exec(db, "COMMIT") {
+        .Ok(_) => .Ok(()),
+        .Err(e) => {
+            let _ = db_exec(db, "ROLLBACK")
+            .Err(e)
+        }
+    }
+}
+
+fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    let res: bool = try {
+        let _ = std.sys.Fs.lstat(path.clone())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    res
+}
+
+fn ensure_dir(dir: str) -> Result<(), StoreError> needs { std.sys.Fs } {
+    if dir == "" || dir == "/" || dir == "." { return .Ok(()) }
+    if path_exists(dir) { return .Ok(()) }
+    let parent: str = try { std.path.parent(dir.clone())? } catch {
+        _ => return .Ok(()),
+    }
+    match ensure_dir(parent) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    let res: Result<(), std.sys.IoError> = try { std.sys.Fs.create_dir(dir.clone())? }
+    match res {
+        .Ok(_) => .Ok(()),
+        .Err(e) => match e.kind {
+            .Exists => .Ok(()),
+            .NotPermitted => .Err(StoreError { code: ERR_IO, message: "create project directory: permission denied", found: 0i64 }),
+            .Denied => .Err(StoreError { code: ERR_IO, message: "create project directory: permission denied", found: 0i64 }),
+            _ => .Err(StoreError { code: ERR_IO, message: "create project directory failed", found: 0i64 }),
+        },
+    }
+}
+
+fn remove_quiet(path: str) needs { Shim } {
+    let bytes = std.bytes.of_str(path)
+    let _ = Shim.unlink(bytes.view_of())
+}
+
+fn remove_dir_quiet(path: str) needs { Shim } {
+    let bytes = std.bytes.of_str(path)
+    let _ = Shim.rmdir(bytes.view_of())
+}
+
+fn cleanup_temp(tmp: str) needs { Shim } {
+    remove_quiet(tmp.clone())
+    remove_quiet("${tmp}-wal")
+    remove_quiet("${tmp}-shm")
+}
+
+fn publish_without_link(tmp: str, path: str) -> Result<(), StoreError> needs { std.sys.Fs, std.sys.Clock, Shim } {
+    let claim = "${path}.publish"
+    let started = std.time.wall_ns()
+    loop {
+        if path_exists(path) { return .Ok(()) }
+        let claim_res: Result<(), std.sys.IoError> = try { std.sys.Fs.create_dir(claim.clone())? }
+        match claim_res {
+            .Ok(_) => {
+                if !path_exists(path) {
+                    let tmp_bytes = std.bytes.of_str(tmp)
+                    let path_bytes = std.bytes.of_str(path)
+                    let mv = Shim.rename(tmp_bytes.view_of(), path_bytes.view_of())
+                    if mv != 0i32 {
+                        remove_dir_quiet(claim)
+                        return .Err(StoreError { code: ERR_IO, message: "publish context.db: rename failed", found: 0i64 })
+                    }
+                }
+                remove_dir_quiet(claim)
+                return .Ok(())
+            }
+            .Err(e) => match e.kind {
+                .Exists => {}
+                .NotPermitted => {}
+                _ => return .Err(StoreError { code: ERR_IO, message: "publish context.db: claim failed", found: 0i64 }),
+            },
+        }
+        let now = std.time.wall_ns()
+        let elapsed_ms = (now - started) / 1_000_000i64
+        if elapsed_ms >= DB_TIMEOUT_MS.to_i64() {
+            let stale: bool = try {
+                let st = std.sys.Fs.lstat(claim.clone())?
+                st.modified.ns < started
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if stale { remove_dir_quiet(claim) }
+            return .Err(StoreError { code: ERR_IO, message: "context.db was not published within 5000 ms: publish claim was held; open again", found: 0i64 })
+        }
+        std.time.sleep(std.time.millis(DB_BUSY_SLEEP_MS))
+    }
+}
+
+fn create_atomically(path: str) -> Result<(), StoreError> needs { Sqlite, std.sys.Fs, std.sys.Clock, Shim } {
+    let tmp = "${path}.tmp-${new_uuid()}"
+    let tmp_bytes = std.bytes.of_str(tmp)
+    let ebuf: Vec<u8> = Vec.filled<u8>(512u64, 0u8)
+    let db = Sqlite.open(tmp_bytes.view_of(), mut ebuf.items.slice_mut(0u64, 512u64))
+    if db == 0u64 {
+        cleanup_temp(tmp)
+        return .Err(StoreError { code: ERR_IO, message: err_buffer_text(ebuf), found: 0i64 })
+    }
+    let _ = Sqlite.busy_timeout(db, DB_TIMEOUT_MS)
+    let migrated = apply_migrations(db, 0i64)
+    let close_rc = Sqlite.close(db)
+    match migrated {
+        .Ok(_) => {}
+        .Err(e) => {
+            cleanup_temp(tmp)
+            return .Err(e)
+        }
+    }
+    if close_rc != 0i32 {
+        cleanup_temp(tmp)
+        return .Err(StoreError { code: ERR_IO, message: "close context.db temp failed", found: 0i64 })
+    }
+    let tmp_bytes2 = std.bytes.of_str(tmp)
+    let path_bytes = std.bytes.of_str(path)
+    let linked = Shim.link(tmp_bytes2.view_of(), path_bytes.view_of())
+    if linked == 0i32 {
+        remove_quiet(tmp)
+        return .Ok(())
+    }
+    if path_exists(path) {
+        remove_quiet(tmp)
+        return .Ok(())
+    }
+    let out = publish_without_link(tmp.clone(), path.clone())
+    cleanup_temp(tmp)
+    out
+}
+
+fn map_open_error(err: StoreError) -> StoreError {
+    if err.code == 11i64 || err.code == 26i64 {
+        StoreError { code: ERR_DB_CORRUPT, message: "database disk image is malformed", found: 0i64 }
+    } else {
+        err
+    }
+}
+
+pub fn open_store(path: str) -> Result<Shared<Mutex<u64>>, StoreError>
+    needs { Sqlite, std.sys.Fs, std.sys.Clock, Shim } {
+    let parent: str = try { std.path.parent(path.clone())? } catch {
+        _ => "",
+    }
+    if parent != "" {
+        match ensure_dir(parent) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e),
+        }
+    }
+    let main_exists = path_exists(path)
+    if !main_exists {
+        let wal_exists = path_exists("${path}-wal")
+        let shm_exists = path_exists("${path}-shm")
+        if wal_exists || shm_exists {
+            return .Err(StoreError { code: ERR_DB_GONE, message: "context.db is missing but its WAL/SHM sibling remains", found: 0i64 })
+        }
+        match create_atomically(path.clone()) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e),
+        }
+    }
     let path_bytes = std.bytes.of_str(path)
     let ebuf: Vec<u8> = Vec.filled<u8>(512u64, 0u8)
-    let handle = Sqlite.open(path_bytes.view_of(), mut ebuf.items.slice_mut(0u64, 512u64))
-    if handle <= 0 {
-        return .Err(StoreError { code: handle, message: c_buffer_text(ebuf) })
+    let db = Sqlite.open(path_bytes.view_of(), mut ebuf.items.slice_mut(0u64, 512u64))
+    if db == 0u64 {
+        return .Err(StoreError { code: ERR_IO, message: err_buffer_text(ebuf), found: 0i64 })
     }
-    .Ok(Shared.new_mutex<u64>(handle.to_u64()))
+    let _ = Sqlite.busy_timeout(db, DB_TIMEOUT_MS)
+    let version = match read_user_version(db) {
+        .Ok(v) => v,
+        .Err(e) => {
+            let _ = Sqlite.close(db)
+            return .Err(map_open_error(e))
+        }
+    }
+    match apply_migrations(db, version) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let _ = Sqlite.close(db)
+            return .Err(map_open_error(e))
+        }
+    }
+    .Ok(Shared.new_mutex<u64>(db))
 }
 
 pub fn close_store(move store: Shared<Mutex<u64>>) needs { Sqlite } {
     let _ = store.with_mutex({ mut h =>
-        let raw = h
-        let _ = Sqlite.close(raw)
+        let db = h
+        let _ = Sqlite.close(db)
     })
     Shared.release_mutex(move store)
 }
 
 pub fn store_user_version(store: Shared<Mutex<u64>>) -> i64 needs { Sqlite } {
     store.with_mutex({ mut h =>
-        let raw = h
-        Sqlite.user_version(raw)
-    })
-}
-
-pub fn store_begin(store: Shared<Mutex<u64>>) -> Result<(), StoreError> needs { Sqlite } {
-    store.with_mutex({ mut h =>
-        let raw = h
-        let rc = Sqlite.begin(raw)
-        if rc == 0 {
-            .Ok(())
-        } else {
-            .Err(StoreError { code: rc.to_i64(), message: last_error_message(raw) })
+        let db = h
+        match read_user_version(db) {
+            .Ok(v) => v,
+            .Err(_) => -1i64,
         }
     })
 }
 
-pub fn store_commit(store: Shared<Mutex<u64>>) -> Result<(), StoreError> needs { Sqlite } {
-    store.with_mutex({ mut h =>
-        let raw = h
-        let rc = Sqlite.commit(raw)
-        if rc == 0 {
-            .Ok(())
-        } else {
-            .Err(StoreError { code: rc.to_i64(), message: last_error_message(raw) })
+// A transaction body runs only after store.with_mutex holds the one connection lock; the caller
+// rolls it back on any Err before releasing that lock.
+fn index_text_tx(
+    db: u64,
+    session_id: str,
+    worktree: str,
+    agent: str,
+    kind: str,
+    label: str,
+    bytes_total: i64,
+    created_ms: i64,
+    chunks: Vec<StoreChunk>
+) -> Result<i64, StoreError> needs { Sqlite } {
+    let source_stmt = db_prepare(db, INSERT_SOURCE)?
+    bind_text_checked(db, source_stmt, 1i32, session_id.clone())?
+    bind_text_checked(db, source_stmt, 2i32, worktree.clone())?
+    bind_text_checked(db, source_stmt, 3i32, agent.clone())?
+    bind_text_checked(db, source_stmt, 4i32, kind.clone())?
+    bind_text_checked(db, source_stmt, 5i32, label.clone())?
+    bind_int64_checked(db, source_stmt, 6i32, bytes_total)?
+    bind_int64_checked(db, source_stmt, 7i32, chunks.len().to_i64())?
+    bind_int64_checked(db, source_stmt, 8i32, created_ms)?
+    let created_at = iso_time(created_ms)
+    bind_text_checked(db, source_stmt, 9i32, created_at)?
+    bind_int64_checked(db, source_stmt, 10i32, created_ms)?
+    let step_rc = Sqlite.step(source_stmt)
+    if step_rc != SQLITE_ROW {
+        let err = sqlite_error(db, step_rc)
+        stmt_finalize(source_stmt)
+        return .Err(err)
+    }
+    let source_id = Sqlite.column_int64(source_stmt, 0i32)
+    let frc = Sqlite.finalize(source_stmt)
+    if frc != 0i32 { return .Err(sqlite_error(db, frc)) }
+    let chunk_stmt = db_prepare(db, INSERT_CHUNK)?
+    let tri_stmt = db_prepare(db, INSERT_TRI)?
+    let i = 0u64
+    while i < chunks.len() {
+        let ord = chunks[i].ord
+        let body = chunks[i].body.clone()
+        let title = chunks[i].title.clone()
+        bind_int64_checked(db, chunk_stmt, 1i32, source_id)?
+        bind_text_checked(db, chunk_stmt, 2i32, session_id.clone())?
+        bind_text_checked(db, chunk_stmt, 3i32, worktree.clone())?
+        bind_text_checked(db, chunk_stmt, 4i32, agent.clone())?
+        bind_int64_checked(db, chunk_stmt, 5i32, ord)?
+        bind_text_checked(db, chunk_stmt, 6i32, body.clone())?
+        bind_text_checked(db, chunk_stmt, 7i32, title.clone())?
+        let crc = Sqlite.step(chunk_stmt)
+        if crc != SQLITE_DONE {
+            let err = sqlite_error(db, crc)
+            stmt_finalize(chunk_stmt)
+            stmt_finalize(tri_stmt)
+            return .Err(err)
         }
-    })
+        let rowid = Sqlite.last_insert_rowid(db)
+        let _ = Sqlite.reset(chunk_stmt)
+        bind_int64_checked(db, tri_stmt, 1i32, rowid)?
+        bind_text_checked(db, tri_stmt, 2i32, body)?
+        bind_text_checked(db, tri_stmt, 3i32, title)?
+        let trc = Sqlite.step(tri_stmt)
+        if trc != SQLITE_DONE {
+            let err = sqlite_error(db, trc)
+            stmt_finalize(chunk_stmt)
+            stmt_finalize(tri_stmt)
+            return .Err(err)
+        }
+        let _ = Sqlite.reset(tri_stmt)
+        i = i + 1u64
+    }
+    let cfin = Sqlite.finalize(chunk_stmt)
+    let tfin = Sqlite.finalize(tri_stmt)
+    if cfin != 0i32 { return .Err(sqlite_error(db, cfin)) }
+    if tfin != 0i32 { return .Err(sqlite_error(db, tfin)) }
+    .Ok(source_id)
 }
 
-pub fn store_rollback(store: Shared<Mutex<u64>>) needs { Sqlite } {
-    let _ = store.with_mutex({ mut h =>
-        let raw = h
-        let _ = Sqlite.rollback(raw)
-    })
+fn bind_text_checked(db: u64, stmt: u64, idx: i32, text: str) -> Result<(), StoreError> needs { Sqlite } {
+    let bytes = std.bytes.of_str(text)
+    let rc = Sqlite.bind_text(stmt, idx, bytes.view_of())
+    if rc == 0i32 { .Ok(()) } else { .Err(sqlite_error(db, rc)) }
 }
 
-pub fn store_insert_source(
+fn bind_int64_checked(db: u64, stmt: u64, idx: i32, value: i64) -> Result<(), StoreError> needs { Sqlite } {
+    let rc = Sqlite.bind_int64(stmt, idx, value)
+    if rc == 0i32 { .Ok(()) } else { .Err(sqlite_error(db, rc)) }
+}
+
+fn iso_time(ms: i64) -> str {
+    let secs = ms / 1000i64
+    let rem = ms % 1000i64
+    let stamp = std.time.Timestamp { ns: secs * 1_000_000_000i64 }
+    let base = std.time.format_rfc3339(stamp)
+    let without_z = std.text.replace(base, "Z", "")
+    let millis = if rem < 0i64 { 0i64 } else if rem > 999i64 { 999i64 } else { rem }
+    let frac = if millis < 10i64 {
+        "00$millis"
+    } else if millis < 100i64 {
+        "0$millis"
+    } else {
+        "$millis"
+    }
+    "${without_z}.${frac}Z"
+}
+
+const INSERT_SOURCE: str = "INSERT INTO sources(session_id, worktree, agent, kind, label, bytes_total, chunk_count, created_ts, created_at, accessed_ts) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) RETURNING id"
+const INSERT_CHUNK: str = "INSERT INTO chunks(source_id, session_id, worktree, agent, ord, body, title) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+const INSERT_TRI: str = "INSERT INTO chunks_tri(rowid, body, title) VALUES (?1, ?2, ?3)"
+
+pub fn store_index_text(
     store: Shared<Mutex<u64>>,
     session_id: str,
     worktree: str,
@@ -111,66 +624,28 @@ pub fn store_insert_source(
     kind: str,
     label: str,
     bytes_total: i64,
-    chunk_count: i64,
-    created_ts: i64
+    created_ms: i64,
+    chunks: Vec<StoreChunk>
 ) -> Result<i64, StoreError> needs { Sqlite } {
-    let sid = std.bytes.of_str(session_id)
-    let wt = std.bytes.of_str(worktree)
-    let ag = std.bytes.of_str(agent)
-    let kd = std.bytes.of_str(kind)
-    let lb = std.bytes.of_str(label)
     store.with_mutex({ mut h =>
-        let raw = h
-        let id = Sqlite.insert_source(raw, sid.view_of(), wt.view_of(), ag.view_of(), kd.view_of(), lb.view_of(), bytes_total, chunk_count, created_ts)
-        if id > 0 {
-            .Ok(id)
-        } else {
-            .Err(StoreError { code: id, message: last_error_message(raw) })
+        let db = h
+        match db_exec(db, "BEGIN IMMEDIATE") {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e),
         }
-    })
-}
-
-pub fn store_insert_chunk(
-    store: Shared<Mutex<u64>>,
-    source_id: i64,
-    session_id: str,
-    worktree: str,
-    agent: str,
-    ord: i64,
-    body: str,
-    title: str
-) -> Result<i64, StoreError> needs { Sqlite } {
-    let sid = std.bytes.of_str(session_id)
-    let wt = std.bytes.of_str(worktree)
-    let ag = std.bytes.of_str(agent)
-    let bd = std.bytes.of_str(body)
-    let tt = std.bytes.of_str(title)
-    store.with_mutex({ mut h =>
-        let raw = h
-        let rid = Sqlite.insert_chunk(raw, source_id, sid.view_of(), wt.view_of(), ag.view_of(), ord, bd.view_of(), tt.view_of())
-        if rid > 0 {
-            .Ok(rid)
-        } else {
-            .Err(StoreError { code: rid, message: last_error_message(raw) })
-        }
-    })
-}
-
-pub fn store_insert_tri(
-    store: Shared<Mutex<u64>>,
-    rowid: i64,
-    body: str,
-    title: str
-) -> Result<(), StoreError> needs { Sqlite } {
-    let bd = std.bytes.of_str(body)
-    let tt = std.bytes.of_str(title)
-    store.with_mutex({ mut h =>
-        let raw = h
-        let rc = Sqlite.insert_tri(raw, rowid, bd.view_of(), tt.view_of())
-        if rc == 0 {
-            .Ok(())
-        } else {
-            .Err(StoreError { code: rc.to_i64(), message: last_error_message(raw) })
+        let result = index_text_tx(db, session_id, worktree, agent, kind, label, bytes_total, created_ms, chunks)
+        match result {
+            .Ok(v) => match db_exec(db, "COMMIT") {
+                .Ok(_) => .Ok(v),
+                .Err(e) => {
+                    let _ = db_exec(db, "ROLLBACK")
+                    .Err(e)
+                }
+            },
+            .Err(e) => {
+                let _ = db_exec(db, "ROLLBACK")
+                .Err(e)
+            }
         }
     })
 }

@@ -6,6 +6,10 @@ pub extern service Shim {
     fn exec(spec: [u8], stdin_bytes: [u8]) -> i32 = "cm_exec";
     fn strerror(rc: i32, mut out: [u8]) -> i64 = "cm_strerror";
     fn uuid(mut out: [u8]) -> i32 = "cm_uuid";
+    fn link(old_path: [u8], new_path: [u8]) -> i32 = "cm_fs_link";
+    fn rename(old_path: [u8], new_path: [u8]) -> i32 = "cm_fs_rename";
+    fn rmdir(path: [u8]) -> i32 = "cm_fs_rmdir";
+    fn unlink(path: [u8]) -> i32 = "cm_fs_unlink";
 }
 
 pub fn new_uuid() -> str needs { Shim } {
