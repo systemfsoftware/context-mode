@@ -115,6 +115,8 @@ const ALLOWED_DIRS = [
   "docs/architecture/", "docs/install/",
   "docs/assets/readme/", // README figures and their sources (D-README-THESIS-1)
   "scripts/release/",
+  "blood/",
+  "nix/",
   ".github/",
   ".claude-plugin/", ".codex-plugin/", ".agents/plugins/",
   MAIN_TREE_PLUGIN_DIR,
@@ -135,6 +137,7 @@ const ALLOWED_FILES = [
   "docs/how-it-works.md", "docs/tools.md", "docs/algorithms.md", "docs/performance.md", "docs/UPSTREAM-CREDITS.md",
   // Root files.
   "README.md", "CONTRIBUTING.md", "LICENSE", "stats.json", "package.json", "tsconfig.json", ".gitignore", ".gitattributes",
+  ".fdignore", ".rgignore", "flake.nix", "flake.lock",
   ...MAIN_TREE_FILES,
 ];
 

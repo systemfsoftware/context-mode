@@ -17,6 +17,9 @@ node_modules/
 !/build/npm-downloads.mjs
 # v2 build output and the prompt file build.mjs generates and deletes (impl/13 §2.2)
 release-out/
+# nix build result symlinks
+/result
+/result-*
 src/prompt/_generated.ts
 packages/*/dist/
 *.tsbuildinfo
