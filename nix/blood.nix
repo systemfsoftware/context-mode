@@ -35,7 +35,7 @@ stdenvNoCC.mkDerivation {
   installPhase = ''
     runHook preInstall
     mkdir -p $out/libexec/blood $out/bin
-    cp -a blood std-store $out/libexec/blood/
+    cp -a . $out/libexec/blood/
     chmod 0755 $out/libexec/blood/blood
     ln -s ../libexec/blood/blood $out/bin/blood
     runHook postInstall
@@ -46,6 +46,7 @@ stdenvNoCC.mkDerivation {
     runHook preInstallCheck
     "$out/bin/blood" --version | grep -q '^blood ${version} '
     test -f "$out/libexec/blood/std-store/sysroot.k2"
+    test -f "$out/libexec/blood/share/skill/SKILL.md"
     runHook postInstallCheck
   '';
 
