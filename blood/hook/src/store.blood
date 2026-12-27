@@ -1,0 +1,176 @@
+namespace context_mode_hook
+
+// SQLite 3.55.0 store shared by the native server. One handle lives in a process-wide Shared<Mutex<u64>>;
+// the C host wrapper owns schema 9 creation, migrations and the single-connection serialization point.
+
+pub extern service Sqlite {
+    fn open(path: [u8], mut err: [u8]) -> i64 = "cm_store_open"
+    fn close(handle: u64) -> i32 = "cm_store_close"
+    fn last_error(handle: u64, mut out: [u8]) -> i64 = "cm_store_last_error"
+    fn user_version(handle: u64) -> i64 = "cm_store_user_version"
+    fn begin(handle: u64) -> i32 = "cm_store_begin"
+    fn commit(handle: u64) -> i32 = "cm_store_commit"
+    fn rollback(handle: u64) -> i32 = "cm_store_rollback"
+    fn insert_source(handle: u64, session_id: [u8], worktree: [u8], agent: [u8], kind: [u8], label: [u8], bytes_total: i64, chunk_count: i64, created_ts: i64) -> i64 = "cm_store_insert_source"
+    fn insert_chunk(handle: u64, source_id: i64, session_id: [u8], worktree: [u8], agent: [u8], ord: i64, body: [u8], title: [u8]) -> i64 = "cm_store_insert_chunk"
+    fn insert_tri(handle: u64, rowid: i64, body: [u8], title: [u8]) -> i32 = "cm_store_insert_tri"
+}
+
+pub struct StoreError {
+    pub code: i64
+    pub message: str
+}
+
+fn c_buffer_text(buf: Vec<u8>) -> str {
+    let v = buf.view_of()
+    let n = v.len
+    let end = 0u64
+    while end < n {
+        if v[end] == 0u8 {
+            break
+        }
+        end = end + 1u64
+    }
+    let text: Result<str, std.Malformed> = try std.text.from_utf8_slice(v[0u64..end])
+    match text {
+        .Ok(s) => s,
+        .Err(_) => "store error",
+    }
+}
+
+fn last_error_message(handle: u64) -> str needs { Sqlite } {
+    let buf: Vec<u8> = Vec.filled<u8>(1024u64, 0u8)
+    let n = Sqlite.last_error(handle, mut buf.items.slice_mut(0u64, 1024u64))
+    if n <= 0 {
+        return "store error"
+    }
+    c_buffer_text(buf)
+}
+
+pub fn open_store(path: str) -> Result<Shared<Mutex<u64>>, StoreError> needs { Sqlite } {
+    let path_bytes = std.bytes.of_str(path)
+    let ebuf: Vec<u8> = Vec.filled<u8>(512u64, 0u8)
+    let handle = Sqlite.open(path_bytes.view_of(), mut ebuf.items.slice_mut(0u64, 512u64))
+    if handle <= 0 {
+        return .Err(StoreError { code: handle, message: c_buffer_text(ebuf) })
+    }
+    .Ok(Shared.new_mutex<u64>(handle.to_u64()))
+}
+
+pub fn close_store(move store: Shared<Mutex<u64>>) needs { Sqlite } {
+    let _ = store.with_mutex({ mut h =>
+        let raw = h
+        let _ = Sqlite.close(raw)
+    })
+    Shared.release_mutex(move store)
+}
+
+pub fn store_user_version(store: Shared<Mutex<u64>>) -> i64 needs { Sqlite } {
+    store.with_mutex({ mut h =>
+        let raw = h
+        Sqlite.user_version(raw)
+    })
+}
+
+pub fn store_begin(store: Shared<Mutex<u64>>) -> Result<(), StoreError> needs { Sqlite } {
+    store.with_mutex({ mut h =>
+        let raw = h
+        let rc = Sqlite.begin(raw)
+        if rc == 0 {
+            .Ok(())
+        } else {
+            .Err(StoreError { code: rc.to_i64(), message: last_error_message(raw) })
+        }
+    })
+}
+
+pub fn store_commit(store: Shared<Mutex<u64>>) -> Result<(), StoreError> needs { Sqlite } {
+    store.with_mutex({ mut h =>
+        let raw = h
+        let rc = Sqlite.commit(raw)
+        if rc == 0 {
+            .Ok(())
+        } else {
+            .Err(StoreError { code: rc.to_i64(), message: last_error_message(raw) })
+        }
+    })
+}
+
+pub fn store_rollback(store: Shared<Mutex<u64>>) needs { Sqlite } {
+    let _ = store.with_mutex({ mut h =>
+        let raw = h
+        let _ = Sqlite.rollback(raw)
+    })
+}
+
+pub fn store_insert_source(
+    store: Shared<Mutex<u64>>,
+    session_id: str,
+    worktree: str,
+    agent: str,
+    kind: str,
+    label: str,
+    bytes_total: i64,
+    chunk_count: i64,
+    created_ts: i64
+) -> Result<i64, StoreError> needs { Sqlite } {
+    let sid = std.bytes.of_str(session_id)
+    let wt = std.bytes.of_str(worktree)
+    let ag = std.bytes.of_str(agent)
+    let kd = std.bytes.of_str(kind)
+    let lb = std.bytes.of_str(label)
+    store.with_mutex({ mut h =>
+        let raw = h
+        let id = Sqlite.insert_source(raw, sid.view_of(), wt.view_of(), ag.view_of(), kd.view_of(), lb.view_of(), bytes_total, chunk_count, created_ts)
+        if id > 0 {
+            .Ok(id)
+        } else {
+            .Err(StoreError { code: id, message: last_error_message(raw) })
+        }
+    })
+}
+
+pub fn store_insert_chunk(
+    store: Shared<Mutex<u64>>,
+    source_id: i64,
+    session_id: str,
+    worktree: str,
+    agent: str,
+    ord: i64,
+    body: str,
+    title: str
+) -> Result<i64, StoreError> needs { Sqlite } {
+    let sid = std.bytes.of_str(session_id)
+    let wt = std.bytes.of_str(worktree)
+    let ag = std.bytes.of_str(agent)
+    let bd = std.bytes.of_str(body)
+    let tt = std.bytes.of_str(title)
+    store.with_mutex({ mut h =>
+        let raw = h
+        let rid = Sqlite.insert_chunk(raw, source_id, sid.view_of(), wt.view_of(), ag.view_of(), ord, bd.view_of(), tt.view_of())
+        if rid > 0 {
+            .Ok(rid)
+        } else {
+            .Err(StoreError { code: rid, message: last_error_message(raw) })
+        }
+    })
+}
+
+pub fn store_insert_tri(
+    store: Shared<Mutex<u64>>,
+    rowid: i64,
+    body: str,
+    title: str
+) -> Result<(), StoreError> needs { Sqlite } {
+    let bd = std.bytes.of_str(body)
+    let tt = std.bytes.of_str(title)
+    store.with_mutex({ mut h =>
+        let raw = h
+        let rc = Sqlite.insert_tri(raw, rowid, bd.view_of(), tt.view_of())
+        if rc == 0 {
+            .Ok(())
+        } else {
+            .Err(StoreError { code: rc.to_i64(), message: last_error_message(raw) })
+        }
+    })
+}

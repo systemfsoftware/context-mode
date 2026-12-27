@@ -315,6 +315,14 @@ async function main(outDir, sha, version) {
     if (!keep) rmSync(GENERATED, { force: true });
   }
   generateManifests(outDir, version); // §2.2 step 4: manifests + hook configs from adapters/table.ts (impl/13 §3)
+  const sqliteDir = process.env.SQLITE_AMALGAMATION;
+  if (sqliteDir === undefined || !existsSync(path.join(sqliteDir, "sqlite3.c")) || !existsSync(path.join(sqliteDir, "sqlite3.h"))) {
+    throw new BuildError("SQLITE_AMALGAMATION must point to the SQLite 3.55.0 amalgamation; run the build inside `nix develop`");
+  }
+  // Blood keeps package C sources inside the package; the SQLite amalgamation stays in the
+  // toolchain folder and the compiler wrapper finds it through the C include search path.
+  process.env.NIX_CFLAGS_COMPILE = `${process.env.NIX_CFLAGS_COMPILE ?? ""} -isystem ${sqliteDir}`.trim();
+  process.env.CPATH = process.env.CPATH === undefined ? sqliteDir : `${process.env.CPATH}${path.delimiter}${sqliteDir}`;
   await buildHookBinary(outDir); // non-JS native hook binary; --generated-only skips this
   copyFixture(outDir); // §2.2 step 5
   copySkills(outDir); // §2.2 step 6
