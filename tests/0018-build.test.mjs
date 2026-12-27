@@ -9,6 +9,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { buildHookBinary } from "../build/blood.mjs";
 import { assertOutPackageJson, buildMatcher, generateManifests } from "../build/manifests.ts";
 import { FATAL_VALUE, PROMPT, childEnv, fatalLog, scoreArm } from "../e2e/live/npm-package/claude-code.mjs";
 import { isReleaseVersion } from "../scripts/release/release-tags.mjs";
@@ -141,6 +142,71 @@ describe("ADR-0018 build: release-out tree", () => {
       assert.notEqual(r.status, 0, bad);
       assert.ok(r.stderr.includes(`--version ${bad} is not an x.y.z release version`), r.stderr);
     }
+  });
+});
+
+describe("ADR-0018 build: Blood hook binary checks", () => {
+  function fakeBlood(t, version, body = "") {
+    const dir = mkdtempSync(path.join(tmpdir(), "cm-fake-blood-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const script = `#!/bin/sh
+if [ "$1" = "--version" ]; then printf '%s\\n' '${version}'; exit 0; fi
+out=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-o" ]; then out="$2"; shift; fi
+  shift
+done
+printf '%s' '${body}' > "$out"
+`;
+    writeFileSync(path.join(dir, "blood"), script, { mode: 0o755 });
+    return dir;
+  }
+
+  function fakeOut(t) {
+    const dir = mkdtempSync(path.join(tmpdir(), "cm-blood-check-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    return dir;
+  }
+
+  test("[M5] build/blood-version: requires the whole 0.0.24 word, refusing 0.0.240", { skip: process.platform === "win32" }, async (t) => {
+    const env = { PATH: `${fakeBlood(t, "blood 0.0.240 (store vintage #x)")}${path.delimiter}${process.env.PATH ?? ""}` };
+    await assert.rejects(
+      buildHookBinary(fakeOut(t), { platform: "linux", arch: "x64", env }),
+      /blood on PATH is "blood 0\.0\.240 \(store vintage #x\)", expected 0\.0\.24/,
+    );
+  });
+
+  test("[M5] build/blood-linux-portable: accepts GLIBC 2.34 and refuses newer GLIBC or /nix/store paths", { skip: process.platform === "win32" }, async (t) => {
+    const ok = await buildHookBinary(fakeOut(t), {
+      platform: "linux",
+      arch: "x64",
+      env: { PATH: `${fakeBlood(t, "blood 0.0.24", "GLIBC_2.2.5 GLIBC_2.34")}${path.delimiter}${process.env.PATH ?? ""}` },
+    });
+    assert.ok(existsSync(ok));
+    await assert.rejects(
+      buildHookBinary(fakeOut(t), {
+        platform: "linux",
+        arch: "x64",
+        env: { PATH: `${fakeBlood(t, "blood 0.0.24", "GLIBC_2.42")}${path.delimiter}${process.env.PATH ?? ""}` },
+      }),
+      /Blood hook binary needs GLIBC_2\.42; release binaries must run without Nix on glibc 2\.34/,
+    );
+    await assert.rejects(
+      buildHookBinary(fakeOut(t), {
+        platform: "linux",
+        arch: "x64",
+        env: { PATH: `${fakeBlood(t, "blood 0.0.24", "GLIBC_ABI_DT_RELR")}${path.delimiter}${process.env.PATH ?? ""}` },
+      }),
+      /Blood hook binary needs GLIBC_ABI_DT_RELR; release binaries must run without Nix on glibc 2\.34/,
+    );
+    await assert.rejects(
+      buildHookBinary(fakeOut(t), {
+        platform: "linux",
+        arch: "x64",
+        env: { PATH: `${fakeBlood(t, "blood 0.0.24", "/nix/store/abc")}${path.delimiter}${process.env.PATH ?? ""}` },
+      }),
+      /Blood hook binary contains \/nix\/store/,
+    );
   });
 });
 
