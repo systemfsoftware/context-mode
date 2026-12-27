@@ -7,6 +7,8 @@
 // so this file cannot import the real constant. See
 // docs/architecture/modules/DEVIATIONS.md D-M0-4.
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import path from "node:path";
 
 const CLOSE_TIMEOUT_MS = 2000;
 
@@ -30,7 +32,11 @@ function childEnv(env) {
 }
 
 export function spawnBundle(bundlePath, env, args = [], opts = {}) {
-  const child = spawn(process.execPath, [bundlePath, ...args], {
+  // The native server front is the only program a host starts; the bundle stays beside it
+  // for the unported tools it proxies to.
+  const native = path.join(path.dirname(bundlePath), "hook");
+  const useNative = path.basename(bundlePath) === "server.mjs" && existsSync(native);
+  const child = spawn(useNative ? native : process.execPath, useNative ? ["server", ...args] : [bundlePath, ...args], {
     stdio: ["pipe", "pipe", "pipe"],
     env: childEnv(env),
     ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }),

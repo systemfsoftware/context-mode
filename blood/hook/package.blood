@@ -1,7 +1,7 @@
 Package {
     name: "context_mode_hook"
     entry: "context_mode_hook.main"
-    caps: [.Fs, .Env, .Stdio, .Process, .Clock]
+    caps: [.Fs, .Env, .Stdio, .Process, .Clock, .Scheduler]
     ffi: Ffi {
         symbols: ["cm_*"]
         common: Link {

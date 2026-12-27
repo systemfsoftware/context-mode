@@ -1,0 +1,82 @@
+namespace context_mode_hook
+
+pub struct McpMessage {
+    pub has_id: bool
+    pub id_raw: str
+    pub has_method: bool
+    pub method: str
+    pub params_raw: str
+}
+
+pub fn quote_json(s: str) -> str {
+    std.json.encode<str>(s)
+}
+
+pub fn raw_field(c: std.json.Cursor, key: str) -> Option<str> {
+    let res: Option<str> = try {
+        match c.get_field(key)? {
+            .None => .None,
+            .Some(v) => {
+                let bytes = v.raw()?
+                let text = std.text.from_utf8_slice(bytes)?
+                .Some(text)
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    res
+}
+
+pub fn str_field(c: std.json.Cursor, key: str) -> Option<str> {
+    let res: Option<str> = try {
+        c.opt_str(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    res
+}
+
+pub fn i64_field(c: std.json.Cursor, key: str) -> Option<i64> {
+    let res: Option<i64> = try {
+        c.opt_i64(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    res
+}
+
+pub fn parse_mcp_message(line: [u8]) -> Option<McpMessage> {
+    let c = std.json.Cursor.new(line)
+    let ok = try {
+        let scan = c
+        let k = scan.kind()?
+        scan.skip_value()?
+        let ended = scan.at_end()
+        k is .Object && ended
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !ok {
+        return .None
+    }
+    let id_opt = raw_field(c, "id")
+    let has_id = id_opt.is_some()
+    let id_raw = match id_opt {
+        .Some(s) => s,
+        .None => "",
+    }
+    let method_opt = str_field(c, "method")
+    let has_method = method_opt.is_some()
+    let method = match method_opt {
+        .Some(s) => s,
+        .None => "".clone(),
+    }
+    let params_opt = raw_field(c, "params")
+    let params_raw = match params_opt {
+        .Some(s) => s,
+        .None => "{}".clone(),
+    }
+    .Some(McpMessage { has_id, id_raw, has_method, method, params_raw })
+}
