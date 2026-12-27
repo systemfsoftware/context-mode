@@ -28,23 +28,28 @@
         default = blood pkgs;
       });
 
-      devShells = forEachSystem (pkgs: {
-        default = pkgs.mkShell ({
-          packages = [
-            (blood pkgs)
-            pkgs.nodejs_24
-            (sqliteAmalgamation pkgs)
-          ] ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.clang pkgs.lld ];
-          SQLITE_AMALGAMATION = "${sqliteAmalgamation pkgs}";
-        } // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-          # Blood compiles C sources and links with the clang/lld from this shell.
-          # Link against the pinned glibc but keep the portable /lib64 interpreter and
-          # drop the dev shell's own rpath, so release-out/hook runs without Nix.
-          BLOOD_CC = "${pkgs.clang}/bin/clang";
-          NIX_DYNAMIC_LINKER_x86_64_unknown_linux_gnu = "/lib64/ld-linux-x86-64.so.2";
-          NIX_NO_SELF_RPATH = "1";
+      devShells = forEachSystem (pkgs:
+        let
+          shell = withNode: pkgs.mkShell ({
+            packages = [
+              (blood pkgs)
+              (sqliteAmalgamation pkgs)
+            ] ++ lib.optional withNode pkgs.nodejs_24
+              ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.clang pkgs.lld ];
+            SQLITE_AMALGAMATION = "${sqliteAmalgamation pkgs}";
+          } // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            # Blood compiles C sources and links with the clang/lld from this shell.
+            # Link against the pinned glibc but keep the portable /lib64 interpreter and
+            # drop the dev shell's own rpath, so release-out/hook runs without Nix.
+            BLOOD_CC = "${pkgs.clang}/bin/clang";
+            NIX_DYNAMIC_LINKER_x86_64_unknown_linux_gnu = "/lib64/ld-linux-x86-64.so.2";
+            NIX_NO_SELF_RPATH = "1";
+          });
+        in {
+          default = shell true;
+          # Same toolchain without Node, so CI uses its own setup-node line.
+          ci = shell false;
         });
-      });
 
       checks = forEachSystem (pkgs: {
         blood = blood pkgs;
