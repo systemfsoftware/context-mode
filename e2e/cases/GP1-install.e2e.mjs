@@ -8,10 +8,21 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { createHash } from "node:crypto";
 import { checkGolden } from "../harness/golden.mjs";
 import { spawnBundle } from "../harness/mcp-client.mjs";
 import { normalize } from "../harness/normalize.mjs";
 import { vscodeMcpFile } from "../harness/vscode-user-dir.mjs";
+
+// First shell word of a hook command, with the manifest's portable root variables resolved to the shipped file name.
+function hookProgram(command) {
+  let token = command.trim().split(/\s+/)[0] ?? "";
+  if (token.startsWith('"') && token.endsWith('"')) token = token.slice(1, -1);
+  for (const prefix of ["${CLAUDE_PLUGIN_ROOT}/", "${PLUGIN_ROOT}/", "${extensionPath}${/}"]) {
+    if (token.startsWith(prefix)) token = token.slice(prefix.length);
+  }
+  return token;
+}
 
 // GP1: install and handshake
 {
@@ -186,7 +197,7 @@ import { vscodeMcpFile } from "../harness/vscode-user-dir.mjs";
   // #906: v2 names the platform by the --agent flag, not CONTEXT_MODE_PLATFORM (ADR-0007; DEVIATIONS D-M3-A7-6).
   test("[M3] GP1/codex-platform-env", () => {
     const commands = [...new Set(hookEntries("codex").map((x) => x.entry.command))];
-    assert.deepEqual(commands, ["node hook.mjs --agent codex"]);
+    assert.deepEqual(commands, ["hook --agent codex"]);
     checkGolden("GP1", "codex-platform-env", normalize({ commands }));
   });
 
@@ -358,7 +369,7 @@ import { vscodeMcpFile } from "../harness/vscode-user-dir.mjs";
     for (const h of hookFiles()) {
       assert.ok(commands(readJson(h)).length >= 1, `${h}: declares no hook command`);
       for (const c of commands(readJson(h))) {
-        assert.ok(c.includes("hook.mjs"), `${h}: hook command does not run hook.mjs: ${c}`);
+        assert.equal(hookProgram(c), "hook", `${h}: hook command does not start the native hook binary: ${c}`);
         assert.ok(!c.includes("npx"), `${h}: hook command names npx: ${c}`);
       }
     }
@@ -376,8 +387,7 @@ import { vscodeMcpFile } from "../harness/vscode-user-dir.mjs";
     }
     for (const h of hookFiles()) {
       for (const c of commands(readJson(h))) {
-        const bin = c.split(" ")[0];
-        assert.equal(path.basename(bin), "node", `${h}: hook command is not the bare node name: ${c}`);
+        assert.equal(hookProgram(c), "hook", `${h}: hook command does not start the portable native hook binary: ${c}`);
       }
     }
   });
@@ -578,7 +588,10 @@ import { vscodeMcpFile } from "../harness/vscode-user-dir.mjs";
 
   test("[M6] GP1/npm-pack-includes-runtime-files: every file a manifest or bundle names at runtime is in SHA256SUMS (#889)", () => {
     assert.ok(existsSync(path.join(OUT, "SHA256SUMS")), "release-out/SHA256SUMS missing (run build/build.mjs first)");
-    const sums = new Set(listed());
+    const sums = new Map(readFileSync(path.join(OUT, "SHA256SUMS"), "utf8").split("\n").filter((l) => l !== "").map((l) => {
+      const [hash, ...rel] = l.split("  ");
+      return [rel.join("  "), hash];
+    }));
     const named = new Set(SIDE_FILES);
     for (const m of MANIFESTS) {
       named.add(m);
@@ -588,9 +601,15 @@ import { vscodeMcpFile } from "../harness/vscode-user-dir.mjs";
     for (const s of servers()) named.add(strip(s.args[0]));
     for (const h of hookFiles()) {
       named.add(h);
-      for (const c of commands(readJson(h))) named.add(strip(c.split(" ")[1]));
+      for (const c of commands(readJson(h))) named.add(hookProgram(c));
     }
     for (const f of named) assert.ok(sums.has(f), `${f} named at runtime but not in SHA256SUMS`);
+    for (const f of named) {
+      const abs = path.join(OUT, f);
+      assert.ok(existsSync(abs), `${f} named at runtime but missing`);
+      const digest = createHash("sha256").update(readFileSync(abs)).digest("hex");
+      assert.equal(sums.get(f), digest, `${f} SHA256SUMS digest does not match the file`);
+    }
   });
 
   test("[M6] GP1/plugin-json-unpinned-node: every manifest MCP command is the bare node (#1090)", () => {
@@ -602,7 +621,7 @@ import { vscodeMcpFile } from "../harness/vscode-user-dir.mjs";
       const cs = commands(readJson(h));
       assert.ok(cs.length > 0, h);
       for (const c of cs) {
-        assert.equal(c.split(" ")[0], "node", `${h}: ${c}`);
+        assert.equal(hookProgram(c), "hook", `${h}: not the portable native hook binary: ${c}`);
         assert.ok(!c.includes(process.execPath), `${h}: pinned ${process.execPath}`);
       }
     }

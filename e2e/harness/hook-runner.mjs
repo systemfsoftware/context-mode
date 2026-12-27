@@ -29,11 +29,13 @@ export function hookChildEnv(source = process.env) {
  */
 export function runHook(bundlePath, opts) {
   const { agent, event, payload, env } = opts;
+  const args = ["--agent", agent, "--event", event];
+  const jsBundle = /\.(?:m?js|cjs)$/.test(bundlePath);
   return new Promise((resolve, reject) => {
     const start = Date.now();
     const child = spawn(
-      process.execPath,
-      [bundlePath, "--agent", agent, "--event", event],
+      jsBundle ? process.execPath : bundlePath,
+      jsBundle ? [bundlePath, ...args] : args,
       { stdio: ["pipe", "pipe", "pipe"], env: env ?? hookChildEnv() }
     );
 

@@ -2,7 +2,7 @@
   "hooks": [
     {
       "action": {
-        "command": "node hook.mjs --agent kiro",
+        "command": "hook --agent kiro",
         "type": "command"
       },
       "enabled": true,
@@ -12,7 +12,7 @@
     },
     {
       "action": {
-        "command": "node hook.mjs --agent kiro",
+        "command": "hook --agent kiro",
         "type": "command"
       },
       "enabled": true,
@@ -22,7 +22,7 @@
     },
     {
       "action": {
-        "command": "node hook.mjs --agent kiro",
+        "command": "hook --agent kiro",
         "type": "command"
       },
       "enabled": true,
@@ -33,7 +33,7 @@
     },
     {
       "action": {
-        "command": "node hook.mjs --agent kiro",
+        "command": "hook --agent kiro",
         "type": "command"
       },
       "enabled": true,
@@ -44,7 +44,7 @@
     },
     {
       "action": {
-        "command": "node hook.mjs --agent kiro",
+        "command": "hook --agent kiro",
         "type": "command"
       },
       "enabled": true,
@@ -55,7 +55,7 @@
     },
     {
       "action": {
-        "command": "node hook.mjs --agent kiro",
+        "command": "hook --agent kiro",
         "type": "command"
       },
       "enabled": true,

@@ -28,7 +28,7 @@ import { DatabaseSync } from "node:sqlite";
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
   const REPO_ROOT = path.resolve(__dirname, "..", "..");
   const FIXTURES_ROOT = path.join(REPO_ROOT, "e2e", "fixtures");
-  const HOOK_BUNDLE = path.join(REPO_ROOT, "release-out", "hook.mjs");
+  const HOOK_BUNDLE = path.join(REPO_ROOT, "release-out", "hook");
 
   function loadGolden(name) {
     const p = path.join(__dirname, "..", "golden", "GP3", `${name}.json`);
@@ -479,7 +479,7 @@ process.stdout.write(JSON.stringify({ loaded, out }));
   // #1345 (EarthChen): "~/.claude/skills/<skill> is a symlink to a dir outside ~/.claude; a Read of a >4096 B reference
   // .md is replaced by a ctx_search pointer". Black box (GS4): release-out/hook.mjs with a Claude Code PostToolUse Read.
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
-  const HOOK_BUNDLE = path.join(path.resolve(__dirname, "..", ".."), "release-out", "hook.mjs");
+  const HOOK_BUNDLE = path.join(path.resolve(__dirname, "..", ".."), "release-out", "hook");
 
   test("[R54] GP3/own-file-symlinked-skill: a skill reference under a symlinked ~/.claude/skills dir passes whole (#1345)", (t) => {
     const root = mkdtempSync(path.join(tmpdir(), "cm-gp3-1345-"));
@@ -500,7 +500,7 @@ process.stdout.write(JSON.stringify({ loaded, out }));
         session_id: "gp3-1345", cwd: repo, hook_event_name: "PostToolUse", tool_name: "Read", tool_input: { file_path: filePath }, tool_use_id: "toolu_gp3_1345_" + name,
         tool_response: { type: "text", file: { filePath, content, numLines: n, startLine: 1, totalLines: n } },
       };
-      const r = spawnSync(process.execPath, [HOOK_BUNDLE, "--agent", "claude-code"], { input: JSON.stringify(payload), cwd: repo, env, encoding: "utf8" });
+      const r = spawnSync(HOOK_BUNDLE, ["--agent", "claude-code"], { input: JSON.stringify(payload), cwd: repo, env, encoding: "utf8" });
       assert.equal(r.status, 0, r.stderr);
       return r.stdout;
     };
