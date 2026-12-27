@@ -36,13 +36,21 @@ fn deny_answer(agent: str, reason: str) -> Answer {
     }
 }
 
+fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    if text.len == 0 {
+        return true
+    }
+    try {
+        std.sys.Stdio.write_out_no_sigpipe(text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
 pub fn emit_answer(a: Answer) needs { std.sys.Stdio } {
-    if a.stdout.len > 0 {
-        try {
-            std.sys.Stdio.write_out_no_sigpipe(a.stdout)?
-        } catch {
-            std.sys.IoError { .. } => {}
-        }
+    if !write_stdout(a.stdout) {
+        return
     }
     if a.stderr.len > 0 {
         std.sys.Stdio.eprintln(a.stderr)

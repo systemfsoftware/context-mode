@@ -15,6 +15,7 @@ import { generateManifests } from "../build/manifests.ts";
 import { buildRegistry, printPlan, runRemove, runSetup, hookCommandString } from "../src/setup/index.ts";
 import { SETUP_NODE } from "../src/setup/registry.ts";
 import { hookSample } from "../src/setup/hook-sample.ts";
+import { writeHookBinary } from "./_lib/hook-binary.mjs";
 
   // serial: runSetup and runDoctor share in-process state; the tests fail when they overlap
 describe("ADR-0020 fire matrix: hook channel and skill channel per agent", () => {
@@ -42,6 +43,7 @@ createInterface({ input: process.stdin }).on("line", (l) => {
 });
 `);
     writeFileSync(path.join(dir, "hook.mjs"), `let s = ""; process.stdin.on("data", (d) => { s += d; }); process.stdin.on("end", () => { const p = JSON.parse(s); if (!JSON.stringify(p).includes("context-mode-doctor-hook-runs")) return; const t = "deny: run ctx_execute; ctx_search( finds the rest"; process.stderr.write(t + "\\n"); process.stdout.write(JSON.stringify({ decision: "deny", reason: t })); });\n`);
+    writeHookBinary(dir);
     writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "context-mode", version: "2.0.0" }));
     generateManifests(dir);
     for (const s of SKILLS) cpSync(path.join(REPO, "skills", s), path.join(dir, "skills", s), { recursive: true });
@@ -66,9 +68,7 @@ createInterface({ input: process.stdin }).on("line", (l) => {
       env: { PATH: [bin, "/usr/bin", "/bin"].join(path.delimiter), HOME: home, USERPROFILE: home, CM_HOOK_OVERHEAD_BUDGET_MS: "60000", ...win } };
   }
 
-  // D-C166-WIN-FIRE-2: codex on Windows writes bare node (0.166 runs hooks in PowerShell)
-  // #1375 D-1375-COPILOT-WIN-1: copilot-cli and vscode on Windows write bare node too
-  const hookCmd = (pkgDir, id) => `${["codex", "copilot-cli", "vscode"].includes(id) && process.platform === "win32" ? "node" : `"${NODE}"`} "${path.join(pkgDir, "hook.mjs")}" --agent ${id}`;
+  const hookCmd = (pkgDir, id) => `"${path.join(pkgDir, "hook")}" --agent ${id} --node "${NODE}"`;
   // Agents setup writes by file (no host CLI needed): their hook file and skill dir sit under HOME.
   const FILE_AGENTS = ["codex", "copilot-cli", "vscode", "kiro", "zcode", "opencode"];
 
@@ -399,7 +399,7 @@ createInterface({ input: process.stdin }).on("line", (l) => {
     }
     const hooks = JSON.parse(readFileSync(hookFile, "utf8").slice(1)).hooks;
     assert.ok(hooks.some((h) => h.action?.command === "my-own-hook"), "user hook kept");
-    assert.ok(hooks.some((h) => String(h.action?.command).includes("hook.mjs")), "our hook added");
+    assert.ok(hooks.some((h) => String(h.action?.command).includes(path.join("pkg", "hook"))), "our hook added");
     const d = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["kiro"] });
     assert.equal(d.agents[0].status, "PASS", JSON.stringify(d.agents[0]));
     assert.equal(runRemove({ home: s.home, env: s.env }).exitCode, 0);
@@ -512,22 +512,19 @@ describe("ADR-0020 Windows hook shell command", { concurrency: CONC }, () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
-  // #1375 D-1375-COPILOT-WIN-1: the GitHub Copilot app (rust hooks runner) runs the `command` field as
-  // `pwsh -NoProfile -Command <command>` and does not read the `powershell` field. A quoted node path first is a
-  // ParserError there, so on Windows the copilot-cli and vscode `command` starts with bare node, like codex and qwen.
-  test("#1375 D-1375-COPILOT-WIN-1: on Windows the copilot-cli and vscode hook command starts with bare node", () => {
-    const reg = buildRegistry({ home: WIN_HOME, pkgDir: WIN_PKG, env: {}, platform: "win32" });
-    for (const id of ["copilot-cli", "vscode"]) {
-      const row = reg.find((r) => r.id === id);
-      assert.equal(row.hookCommand[0], "node", id + ": the written line uses bare node");
-      assert.equal(row.hookRunCommand[0], SETUP_NODE, id + ": the doctor still runs the absolute node");
-      for (const e of hookEntries(row)) {
-        assert.ok(e.command.startsWith('node "'), id + ": " + e.command);
-        assert.equal(e.powershell, "& " + e.command, id + ": the powershell field is the same line with the call operator");
+  test("hook commands always start the native binary and pin node (no Windows interpreter branch)", () => {
+    for (const [platform, pkg] of [["win32", WIN_PKG], ["linux", "/opt/context mode"]]) {
+      const reg = buildRegistry({ home: WIN_HOME, pkgDir: pkg, env: {}, platform });
+      for (const id of ["copilot-cli", "vscode", "codex", "qwen"]) {
+        const row = reg.find((r) => r.id === id);
+        assert.equal(row.hookCommand[0], path.join(pkg, "hook"), `${platform}/${id}`);
+        assert.equal(row.hookRunCommand[0], path.join(pkg, "hook"), `${platform}/${id}`);
+        for (const e of hookEntries(row)) {
+          assert.ok(e.command.startsWith(`"${path.join(pkg, "hook")}" --agent ${id} --node `), `${platform}/${id}: ${e.command}`);
+          if (e.powershell !== undefined) assert.equal(e.powershell, "& " + e.command);
+        }
       }
     }
-    const posix = buildRegistry({ home: "/home/jane", pkgDir: "/opt/context mode", env: {}, platform: "linux" });
-    for (const id of ["copilot-cli", "vscode"]) assert.equal(posix.find((r) => r.id === id).hookCommand[0], SETUP_NODE, id + " off Windows: absolute node");
   });
 
   // Real PowerShell parser (pwsh runs on every OS; GitHub runners ship it): the line the Copilot app runs must parse and run.
@@ -581,28 +578,26 @@ describe("ADR-0020 Codex 0.166 hook shell command (D-C166-WIN-FIRE-1)", { concur
   const WIN_PKG = "C:\\Program Files\\nodejs\\node_modules\\context-mode";
   const codexCommands = (row) => Object.values(row.hookInstall.shape.hooks).flatMap((g) => g.flatMap((x) => x.hooks.map((h) => h.command)));
 
-  test("D-C166-WIN-FIRE-1: on Windows the codex hook command starts with bare node, never a quoted path", () => {
-    const row = buildRegistry({ home: WIN_HOME, pkgDir: WIN_PKG, env: {}, platform: "win32" }).find((r) => r.id === "codex");
-    const cmds = codexCommands(row);
-    assert.ok(cmds.length > 0);
-    for (const c of cmds) {
-      assert.ok(c.startsWith('node "'), "starts with bare node: " + c);
-      assert.ok(c.endsWith('hook.mjs" --agent codex'), c);
+  test("codex hook command starts the native binary on every platform and pins node", () => {
+    for (const [platform, pkg] of [["win32", WIN_PKG], ["linux", "/opt/context mode"]]) {
+      const row = buildRegistry({ home: WIN_HOME, pkgDir: pkg, env: {}, platform }).find((r) => r.id === "codex");
+      const cmds = codexCommands(row);
+      assert.ok(cmds.length > 0);
+      for (const c of cmds) {
+        assert.ok(c.startsWith(`"${path.join(pkg, "hook")}" --agent codex --node "`), c);
+        assert.ok(c.endsWith(`"`), c);
+      }
+      assert.equal(hookCommandString(row), cmds[0], "the v1 rewrite and the doctor use the same line");
+      assert.equal(row.hookCommand[0], path.join(pkg, "hook"));
+      assert.equal(row.hookRunCommand[0], path.join(pkg, "hook"));
     }
-    assert.equal(hookCommandString(row), cmds[0], "the v1 rewrite and the doctor use the same line");
-    assert.equal(row.hookCommand[0], "node", "the written line uses bare node");
-    assert.equal(row.hookRunCommand[0], SETUP_NODE, "the doctor still runs the absolute node");
   });
 
-  test("D-C166-WIN-FIRE-1: off Windows the codex hook command keeps the absolute quoted node path (D4)", () => {
-    const row = buildRegistry({ home: "/home/jane", pkgDir: "/opt/context mode", env: {}, platform: "linux" }).find((r) => r.id === "codex");
-    for (const c of codexCommands(row)) assert.ok(c.startsWith('"' + SETUP_NODE + '" "'), c);
-  });
-
-  test("D-C166-WIN-FIRE-1: only codex, qwen (D-R44-QWEN-WIN-1), copilot-cli and vscode (#1375) change; every other host keeps the quoted absolute form on Windows", () => {
+  test("every host hook command starts the native binary with node pinned", () => {
     const reg = buildRegistry({ home: WIN_HOME, pkgDir: WIN_PKG, env: {}, platform: "win32" });
-    const bare = ["codex", "qwen", "copilot-cli", "vscode"];
-    for (const row of reg.filter((r) => !bare.includes(r.id) && r.hookCommand)) assert.ok(hookCommandString(row).startsWith('"'), row.id);
+    for (const row of reg.filter((r) => r.hookCommand)) {
+      assert.ok(hookCommandString(row).startsWith(`"${path.join(WIN_PKG, "hook")}" --agent ${row.id} --node `), row.id);
+    }
   });
 
   // Windows only: PowerShell runs the line the way 0.166 builds it (hook_environment_executor.rs): the JSON line is piped in.

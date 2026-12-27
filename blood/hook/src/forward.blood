@@ -35,7 +35,7 @@ fn one_line(s: str) -> str {
 fn fail_forward(agent: str, raw: Option<std.json.Cursor>, message: str) -> u8
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     std.sys.Stdio.eprintln(one_line("hooks: forward failed: $message"))
-    log_hook_error(agent, "forward", "Error", one_line(message))
+    let _logged = log_hook_error(HookLog { agent: agent.clone(), stage: "forward", label: "Error", message: one_line(message) })
     let answer = failure_answer(agent, raw, "Error")
     emit_answer(answer)
     answer.exit_code
@@ -44,7 +44,7 @@ fn fail_forward(agent: str, raw: Option<std.json.Cursor>, message: str) -> u8
 pub fn stdin_failure(agent: str, message: str) -> u8
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     std.sys.Stdio.eprintln(one_line("hooks: stdin failed: $message"))
-    log_hook_error(agent, "stdin", "Error", one_line(message))
+    let _logged = log_hook_error(HookLog { agent: agent.clone(), stage: "stdin", label: "Error", message: one_line(message) })
     let answer = failure_answer(agent, .None, "Error")
     emit_answer(answer)
     answer.exit_code

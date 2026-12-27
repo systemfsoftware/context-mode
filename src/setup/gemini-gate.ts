@@ -9,9 +9,9 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 
 import { parseHostConfig, hostConfigValueAt } from "../core/ops/host-config.ts";
+import { isAnyOwnHookCommand } from "../core/ops/hook-command.ts";
 import { geminiDirOf } from "../core/project/config-dir.ts";
 import { hostText } from "../core/ops/host-text.ts";
-import { AGENT_FLAG, HOOK_BUNDLE } from "./registry.ts";
 
 const GEMINI_DIR = ".gemini";
 const SETTINGS_FILE = "settings.json";
@@ -52,7 +52,7 @@ function sources(env: Env, home: string, cwd: string): Source[] {
 }
 
 function ownHookEntry(entry: unknown): boolean {
-  return typeof entry === "string" && entry.includes(HOOK_BUNDLE) && entry.includes(`${AGENT_FLAG} ${OWN_AGENT}`);
+  return isAnyOwnHookCommand(entry, OWN_AGENT);
 }
 
 /** One line (what stops the hooks, and the fix), or undefined when no setting gates our hooks. */

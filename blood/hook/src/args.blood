@@ -9,8 +9,8 @@ pub struct Args {
     pub forward: Vec<str>
 }
 
-/// Reads --agent and consumes the --node path setup adds for the hook.mjs fallback. Every other
-/// argument forwards unchanged.
+/// Reads --agent and the --node path setup adds for the hook.mjs fallback. Every argument,
+/// including --node, forwards unchanged.
 pub fn parse_args(argv: Vec<str>) -> Args {
     let agent: str = ""
     let node: str = "node"
@@ -22,6 +22,8 @@ pub fn parse_args(argv: Vec<str>) -> Args {
         let arg: str = argv[i].clone()
         if arg == NODE_FLAG && i + 1 < n {
             node = argv[i + 1].clone()
+            forward.push(arg)
+            forward.push(argv[i + 1].clone())
             i += 2
             continue
         }

@@ -40,21 +40,29 @@ pub fn data_root() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
+pub struct HookLog {
+    pub agent: str
+    pub stage: str
+    pub label: str
+    pub message: str
+}
+
 /// Append one JSON line to <data root>/hook-errors.log. Best effort: a failed log never changes the answer.
-pub fn log_hook_error(agent: str, stage: str, label: str, message: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+pub fn log_hook_error(entry: HookLog) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let root = match data_root() {
         .Some(r) => r,
-        .None => return,
+        .None => return false,
     }
     let file = std.path.join(root, HOOK_ERROR_LOG_FILE)
     let ts = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
-    let line = "{\"ts\":${std.json.encode<str>(ts)},\"agent\":${std.json.encode<str>(agent)},\"stage\":${std.json.encode<str>(stage)},\"label\":${std.json.encode<str>(label)},\"message\":${std.json.encode<str>(message)},\"stack\":\"\"}\n"
+    let line = "{\"ts\":${std.json.encode<str>(ts)},\"agent\":${std.json.encode<str>(entry.agent)},\"stage\":${std.json.encode<str>(entry.stage)},\"label\":${std.json.encode<str>(entry.label)},\"message\":${std.json.encode<str>(entry.message)},\"stack\":\"\"}\n"
     try {
         std.sys.Fs.make_dir_all(root)?
         let fd: std.os.Fd = std.sys.Fs.open(file, .Append)?
         defer std.sys.Fs.close_quiet(move fd)
         std.sys.Fs.write_all(fd, line)?
+        true
     } catch {
-        std.sys.IoError { .. } => {}
+        std.sys.IoError { .. } => false,
     }
 }

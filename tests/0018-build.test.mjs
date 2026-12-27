@@ -372,9 +372,9 @@ describe("ADR-0018 build: manifests", () => {
   test("hook files follow each host shape of impl/10 §1.5", (t) => {
     const dir = scratch(t);
     generateManifests(dir);
-    const cmd = (id) => "node hook.mjs --agent " + id;
+    const cmd = (id) => "hook --agent " + id;
     // D-M3-F-5: Claude Code hooks run with cwd = the project; the command names the plugin root, quoted.
-    const claudeCmd = 'node "${CLAUDE_PLUGIN_ROOT}/hook.mjs" --agent claude-code';
+    const claudeCmd = '"${CLAUDE_PLUGIN_ROOT}/hook" --agent claude-code';
     const claude = readJson(dir, "hooks/claude-code.json");
     assert.deepEqual(claude.hooks.PreToolUse, [{ hooks: [{ command: claudeCmd, timeout: 5, type: "command" }], matcher: MATCHERS["claude-code"] }]);
     assert.deepEqual(claude.hooks.PostToolUse, [{ hooks: [{ command: claudeCmd, timeout: 5, type: "command" }], matcher: `^(${CC_MATCHER_NAMES}|mcp__plugin_context-mode_context-mode__ctx_.*|mcp__.*)$` }]);
@@ -386,12 +386,12 @@ describe("ADR-0018 build: manifests", () => {
     assert.equal(fail.matcher, post.matcher);
     for (const tool of ["Bash", "mcp__grafana__get_datasource", "mcp__plugin_agy-fast_fast__run_checks"]) assert.ok(new RegExp(fail.matcher).test(tool), tool);
     // D-FU-RM-QWEN-1: Qwen replaces only ${CLAUDE_PLUGIN_ROOT} in hook commands.
-    const qwenCmd = 'node "${CLAUDE_PLUGIN_ROOT}/hook.mjs" --agent qwen';
+    const qwenCmd = '"${CLAUDE_PLUGIN_ROOT}/hook" --agent qwen';
     const qwen = readJson(dir, "hooks/qwen.json");
     assert.deepEqual(qwen.hooks.PreToolUse, [{ hooks: [{ command: qwenCmd, timeout: 5, type: "command" }], matcher: MATCHERS.qwen }]);
     assert.deepEqual(qwen.hooks.SessionStart, [{ hooks: [{ command: qwenCmd, timeout: 5, type: "command" }] }]);
     // D-FU-RM-GEMINI-1: Gemini reads hooks only from hooks/hooks.json and expands ${extensionPath} and ${/} in commands.
-    const geminiCmd = 'node "${extensionPath}${/}hook.mjs" --agent gemini';
+    const geminiCmd = '"${extensionPath}${/}hook" --agent gemini';
     const gemini = readJson(dir, "hooks/hooks.json");
     // D-FU-GCH-1: no SessionStart; Claude Code also loads hooks/hooks.json and would run it through /bin/sh.
     assert.deepEqual(Object.keys(gemini.hooks), ["AfterTool", "BeforeAgent", "BeforeTool", "PreCompress"]);
@@ -448,7 +448,7 @@ describe("ADR-0018 build: manifests", () => {
   // name, version, bin, type, engines, files and pi (Pi reads "pi".extensions from the package dir); no dependencies,
   // no scripts, no private.
   const D1_FILES = [
-    ".claude-plugin", ".codex-plugin", ".zcode-plugin", "LICENSE", "README.md", "SHA256SUMS", "cli.mjs", "codex", "copilot", "fixtures", "gemini-extension.json", "hook.mjs", "hooks",
+    ".claude-plugin", ".codex-plugin", ".zcode-plugin", "LICENSE", "README.md", "SHA256SUMS", "cli.mjs", "codex", "copilot", "fixtures", "gemini-extension.json", "hook", "hook.mjs", "hooks",
     "omp", "opencode", "pi", "qwen-extension.json", "run.mjs", "search.mjs", "server.mjs", "skills",
   ];
   test("package.json is the D1 npm shape: name, version, bin, type, engines, files, pi (extensions, skills)", (t) => {
@@ -994,9 +994,9 @@ describe("ADR-0019 build: npm package", () => {
   });
 
   for (const [v1Platform, agent] of [["claude-code", "claude-code"], ["codex", "codex"]]) {
-    test(`[M7] cli/hook-v1-form: "hook ${v1Platform} PreToolUse" gives the same answer as hook.mjs --agent ${agent} (D4)`, () => {
+    test(`[M7] cli/hook-v1-form: "hook ${v1Platform} PreToolUse" gives the same answer as the native hook binary --agent ${agent} (D4)`, () => {
       const input = JSON.stringify(FIXTURE[agent].payload);
-      const direct = spawnSync(process.execPath, [path.join(out, "hook.mjs"), "--agent", agent], { encoding: "utf8", input });
+      const direct = spawnSync(path.join(out, "hook"), ["--agent", agent], { encoding: "utf8", input });
       const v1 = cli(["hook", v1Platform, FIXTURE[agent].event], input);
       const v2 = cli(["hook", "--agent", agent], input);
       assert.equal(v1.status, direct.status);
@@ -1188,7 +1188,7 @@ describe("ADR-0023 build: native host manifests", () => {
     assert.ok(cmds.length > 0);
     for (const c of cmds) {
       const tokens = splitQuoted(c.split("${PLUGIN_ROOT}").join(winRoot));
-      assert.deepEqual(tokens, ["node", winRoot + "/hook.mjs", "--agent", "codex"], c);
+      assert.deepEqual(tokens, [winRoot + "/hook", "--agent", "codex"], c);
     }
   });
   test("[W-CODEX-7] native/codex: mcp.json keeps cwd \".\" and relative args (Codex does not expand ${...} in args)", () => {
@@ -1287,7 +1287,7 @@ describe("ADR-0023 build: native host manifests", () => {
     assert.ok(g.mcpServers["context-mode"].args.includes("gemini"), "gemini-main: server runs with --agent gemini");
     assertHooks(main, "hooks/hooks.json", "gemini-main");
     for (const c of hookCommands(json(main, "hooks/hooks.json"))) {
-      assert.ok(c.includes(BUILT + "hook.mjs"), "gemini-main: hook path is inside " + BUILT + ": " + c);
+      assert.ok(c.includes(BUILT + "hook"), "gemini-main: hook path is inside " + BUILT + ": " + c);
       assert.ok(c.endsWith("--agent gemini"), "gemini-main: " + c);
     }
   });
@@ -1301,7 +1301,7 @@ describe("ADR-0023 build: native host manifests", () => {
     assert.ok(q.mcpServers["context-mode"].args.includes("qwen"), "qwen-main: server runs with --agent qwen");
     assertHooks(main, q.hooks, "qwen-main");
     for (const c of hookCommands(json(main, q.hooks))) {
-      assert.ok(c.includes(BUILT + "hook.mjs"), "qwen-main: hook path is inside " + BUILT + ": " + c);
+      assert.ok(c.includes(BUILT + "hook"), "qwen-main: hook path is inside " + BUILT + ": " + c);
       assert.ok(c.endsWith("--agent qwen"), "qwen-main: " + c);
     }
   });
@@ -1356,14 +1356,13 @@ describe("ADR-0023 build: Gemini hook shell", () => {
     return cmds[0];
   };
 
-  test("GEM-WIN-5: the gemini hook command, hydrated with Windows values, starts with node and quotes the spaced path", () => {
+  test("GEM-WIN-5: the gemini hook command hydrates the extension path and names the native hook binary", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "cm-gem-shell-"));
     try {
       generateManifests(dir);
       const ext = "C:\\Users\\Jane Doe\\.gemini\\extensions\\context-mode";
       const line = hydrate(geminiCommand(dir), { extensionPath: ext, "/": "\\", pathSeparator: "\\" });
-      assert.equal(line, 'node "' + ext + '\\hook.mjs" --agent gemini');
-      assert.ok(!line.startsWith('"'), "a leading quoted string is a PowerShell parse error (D-HW-PS-1)");
+      assert.equal(line, '"' + ext + '\\hook" --agent gemini');
       assert.ok(!line.includes("${"), "no placeholder left for the shell to see");
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
@@ -1410,7 +1409,7 @@ describe("ADR-0023 build: Qwen hook shell", () => {
     return roots.map((r) => path.join(r, "Git", "bin", "bash.exe")).find((p) => existsSync(p));
   };
 
-  test("Q-WIN-5: the qwen hook command, swapped with a Windows path, starts with node and quotes the spaced path", () => {
+  test("Q-WIN-5: the qwen hook command swaps the extension path and names the native hook binary", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "cm-qwen-shell-"));
     try {
       generateManifests(dir);
@@ -1418,8 +1417,7 @@ describe("ADR-0023 build: Qwen hook shell", () => {
       assert.equal(raw.split("${").length - 1, 1, "the only placeholder is the one qwen replaces in hook commands");
       const ext = "C:\\Users\\Jane Doe\\.qwen\\extensions\\context-mode";
       const line = hydrate(raw, ext);
-      assert.equal(line, 'node "' + ext + '/hook.mjs" --agent qwen');
-      assert.ok(!line.startsWith('"'), "a leading quoted string is a PowerShell parse error (D-HW-PS-1)");
+      assert.equal(line, '"' + ext + '/hook" --agent qwen');
       assert.ok(!line.includes("${"), "no placeholder left for the shell to see");
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
@@ -1431,11 +1429,11 @@ describe("ADR-0023 build: Qwen hook shell", () => {
       generateManifests(dir);
       const ext = "C:\\Users\\Jane Doe\\.qwen\\extensions\\context-mode";
       const line = hydrate(qwenCommands(dir), ext);
-      assert.ok(line.startsWith("node "));
+      assert.ok(line.startsWith('"'));
       // Swap only the program: printf shows the one argument bash passes.
-      const r = spawnSync(gitBash(), ["-c", "printf '%s' " + line.slice("node ".length).split(" --agent")[0]], { encoding: "utf8", windowsHide: true });
+      const r = spawnSync(gitBash(), ["-c", "printf '%s' " + line.slice(0, line.indexOf(" --agent"))], { encoding: "utf8", windowsHide: true });
       assert.equal(r.status, 0, r.stderr);
-      assert.equal(r.stdout, ext + "/hook.mjs");
+      assert.equal(r.stdout, ext + "/hook");
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -1445,7 +1443,7 @@ describe("ADR-0023 build: Qwen hook shell", () => {
     try {
       const ext = path.join(root, "ext dir");
       mkdirSync(ext, { recursive: true });
-      writeFileSync(path.join(ext, "hook.mjs"), "let d='';process.stdin.on('data',(c)=>d+=c).on('end',()=>process.stdout.write('ran:' + process.argv.slice(2).join(' ') + ':' + d));\n");
+      writeFileSync(path.join(ext, "hook"), "#!/bin/sh\nprintf 'ran:%s:%s' \"$*\" \"$(cat)\"\n", { mode: 0o755 });
       const out = mkdtempSync(path.join(root, "out "));
       generateManifests(out);
       const line = hydrate(qwenCommands(out), ext);
@@ -1489,7 +1487,7 @@ describe("ADR-0023 build: package hook shell", () => {
     return [...new Set(Object.values(hooks).flatMap((groups) => groups.flatMap((g) => g.hooks.map((h) => h.command))))];
   };
 
-  test("Q-WIN-4: package hook commands start with bare node and quote the spaced path, hydrated with Windows values", () => {
+  test("Q-WIN-4: package hook commands hydrate to the native hook binary and carry their agent", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "cm-pkg-shell-"));
     try {
       generateManifests(dir);
@@ -1498,7 +1496,8 @@ describe("ADR-0023 build: package hook shell", () => {
         const cmds = commands(dir, file);
         assert.equal(cmds.length, 1, id + ": one command for every event");
         const line = hydrate(cmds[0], { CLAUDE_PLUGIN_ROOT: root, extensionPath: root, "/": "\\", pathSeparator: "\\" });
-        assert.ok(line.startsWith("node "), id + ": first token is bare node: " + line);
+        assert.ok(line.startsWith('"' + root), id + ": first token is the quoted hook binary path: " + line);
+        assert.ok(line.includes("hook\""), id + ": names the hook binary: " + line);
         assert.ok(!line.includes("${"), id + ": no placeholder left for the shell to see");
         assert.ok(line.endsWith(" --agent " + id), id + ": " + line);
       }
@@ -1515,8 +1514,8 @@ describe("ADR-0023 build: package hook shell", () => {
         const hooks = JSON.parse(readFileSync(path.join(dir, "hooks", id + ".json"), "utf8")).hooks;
         const cmds = [...new Set(Object.values(hooks).flatMap((entries) => entries.map((h) => h.command)))];
         assert.equal(cmds.length, 1, id + ": one command for every event");
-        assert.ok(cmds[0].startsWith("node "), id + ": first token is bare node: " + cmds[0]);
-        assert.ok(!cmds[0].startsWith('"') && !cmds[0].includes("${"), id + ": no leading quote, no placeholder");
+        assert.ok(cmds[0].startsWith("hook --agent "), id + ": first token is the portable hook binary: " + cmds[0]);
+        assert.ok(!cmds[0].includes("${"), id + ": no placeholder");
         assert.ok(cmds[0].endsWith(" --agent " + id), id + ": " + cmds[0]);
       }
     } finally { rmSync(dir, { recursive: true, force: true }); }

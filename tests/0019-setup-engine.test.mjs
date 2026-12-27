@@ -21,6 +21,7 @@ import { FAKE_APP_SERVER, PLUGIN_EVENTS, PLUGIN_ID, PLUGIN_KEY, hashOf } from ".
 import { vscodeUserDirOf } from "../src/core/project/config-dir.ts";
 import { detectV1 } from "../src/core/ops/detect-v1.ts";
 import { runUninstall } from "../src/core/ops/uninstall.ts";
+import { writeHookBinary } from "./_lib/hook-binary.mjs";
 
   // serial: runSetup and runDoctor share in-process state; the tests fail when they overlap
 describe("ADR-0019 section 3: setup engine (setup, doctor, remove, spawn, lock, backup)", () => {
@@ -48,6 +49,7 @@ rl.on("line", (l) => {
 });
 `);
     writeFileSync(path.join(dir, "hook.mjs"), `let s = ""; process.stdin.on("data", (d) => { s += d; }); process.stdin.on("end", () => { const p = JSON.parse(s); if (!JSON.stringify(p).includes("context-mode-doctor-hook-runs")) return; const t = "deny: run ctx_execute; ctx_search( finds the rest"; process.stderr.write(t + "\\n"); process.stdout.write(JSON.stringify({ decision: "deny", reason: t })); });\n`);
+    writeHookBinary(dir);
     writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "context-mode", version: "2.0.0" }));
     // ADR-0020: the release package ships skills/; setup renders them into the host skill dir.
     cpSync(path.join(import.meta.dirname, "..", "skills"), path.join(dir, "skills"), { recursive: true });
@@ -123,16 +125,16 @@ rl.on("line", (l) => {
     }
   });
 
-  // D-R44-QWEN-WIN-1 (host audit qwen-3): Qwen spawns a hook through cmd.exe /d /s /c; a quoted node path reaches node with literal quotes.
-  test("[D-R44-QWEN-WIN-1] registry: qwen on Windows writes bare node, the doctor runs the absolute node; other hosts keep the absolute path", () => {
-    const reg = buildRegistry({ home: "/h", pkgDir: "/abs/pkg", env: {}, platform: "win32" });
-    const qwen = reg.find((r) => r.id === "qwen");
-    assert.equal(qwen.hookCommand[0], "node");
-    assert.equal(qwen.hookRunCommand[0], NODE);
-    assert.equal(hookCommandString(qwen).startsWith('node "'), true, hookCommandString(qwen));
-    assert.equal(reg.find((r) => r.id === "kiro").hookCommand[0], NODE);
-    const posix = buildRegistry({ home: "/h", pkgDir: "/abs/pkg", env: {}, platform: "linux" });
-    assert.equal(posix.find((r) => r.id === "qwen").hookCommand[0], NODE);
+  test("registry: every host hook command starts the native binary and pins node for the fallback", () => {
+    for (const platform of ["linux", "darwin", "win32"]) {
+      const reg = buildRegistry({ home: "/h", pkgDir: "/abs/pkg", env: {}, platform });
+      for (const id of ["qwen", "kiro", "codex"]) {
+        const row = reg.find((r) => r.id === id);
+        assert.equal(row.hookCommand[0], path.join("/abs/pkg", "hook"), `${platform}/${id}`);
+        assert.equal(row.hookRunCommand[0], path.join("/abs/pkg", "hook"), `${platform}/${id}`);
+        assert.ok(hookCommandString(row).startsWith(`"${path.join("/abs/pkg", "hook")}" --agent ${id} --node `), hookCommandString(row));
+      }
+    }
   });
 
   // D-STABLE-NODE-1 (host audit copilot-cli-3, vscode-3; #1183 stable-interpreter-path): a Homebrew node runs from
@@ -147,13 +149,11 @@ rl.on("line", (l) => {
     assert.equal(stableNodePath("/usr/local/bin/node", same), "/usr/local/bin/node"); // not a Cellar path: unchanged
   });
 
-  test("registry: server and hook commands are absolute node + absolute file, never the bin name", () => {
+  test("registry: hook commands start the native binary with node pinned; server stays node + server.mjs", () => {
     const reg = buildRegistry({ home: "/h", pkgDir: "/abs/pkg", env: {} });
     for (const r of reg.filter((x) => x.hookCommand)) {
-      // D-C166-WIN-FIRE-2: codex on Windows writes bare node (0.166 runs hooks in PowerShell); the doctor runs hookRunCommand
-      const node = ["codex", "qwen", "copilot-cli", "vscode"].includes(r.id) && process.platform === "win32" ? "node" : NODE; // D-R44-QWEN-WIN-1, #1375
-      assert.deepEqual(r.hookCommand, [node, path.join("/abs/pkg", "hook.mjs"), "--agent", r.id]);
-      assert.equal(r.hookRunCommand[0], NODE);
+      assert.deepEqual(r.hookCommand, [path.join("/abs/pkg", "hook"), "--agent", r.id, "--node", NODE]);
+      assert.deepEqual(r.hookRunCommand, [path.join("/abs/pkg", "hook"), "--agent", r.id, "--node", NODE]);
     }
     const codex = reg.find((r) => r.id === "codex");
     assert.deepEqual(codex.serverCommand, [NODE, path.join("/abs/pkg", "server.mjs"), "--agent", "codex"]);
@@ -184,7 +184,7 @@ rl.on("line", (l) => {
     assert.ok(toml.includes(JSON.stringify(NODE)), "absolute node");
     assert.ok(toml.includes(JSON.stringify(path.join(s.pkgDir, "server.mjs"))), "absolute server.mjs");
     const hooks = JSON.parse(readFileSync(codexHooks, "utf8"));
-    assert.equal(hooks.hooks.PreToolUse[0].hooks[0].command, `${process.platform === "win32" ? "node" : `"${NODE}"`} "${path.join(s.pkgDir, "hook.mjs")}" --agent codex`); // D-C166-WIN-FIRE-2
+    assert.equal(hooks.hooks.PreToolUse[0].hooks[0].command, `"${path.join(s.pkgDir, "hook")}" --agent codex --node "${NODE}"`);
     assert.equal(hooks.hooks.Stop[0].hooks[0].command, "my-own-hook");
     const k = JSON.parse(readFileSync(kiro, "utf8"));
     assert.deepEqual(k.mcpServers.other, { command: "other-server" });
@@ -324,7 +324,7 @@ rl.on("line", (l) => {
       assert.equal(out.split("\r\n").join("").includes("\n"), false, `${f}: every line end is CRLF`);
     }
     const hooks = JSON.parse(readFileSync(codexHooks, "utf8").slice(1));
-    assert.equal(hooks.hooks.PreToolUse[0].hooks[0].command, `${process.platform === "win32" ? "node" : `"${NODE}"`} "${path.join(s.pkgDir, "hook.mjs")}" --agent codex`); // D-C166-WIN-FIRE-2
+    assert.equal(hooks.hooks.PreToolUse[0].hooks[0].command, `"${path.join(s.pkgDir, "hook")}" --agent codex --node "${NODE}"`);
     assert.equal(hooks.hooks.Stop[0].hooks[0].command, "my-own-hook");
     const saved = readdirSync(path.join(res.backupDir, "files")).map((n) => readFileSync(path.join(res.backupDir, "files", n), "utf8"));
     assert.ok(saved.includes(hooksRaw) && saved.includes(tomlRaw), "backup keeps the original bytes");
@@ -1517,13 +1517,13 @@ exit 0`);
     }
   });
 
-  test("[#1376] setup from the npm package dir (outside the Codex plugin cache) still writes absolute server.mjs and hook.mjs paths", async (t) => {
+  test("[#1376] setup from the npm package dir (outside the Codex plugin cache) still writes absolute server.mjs and hook binary paths", async (t) => {
     const s = sandbox(t);
     const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["codex"], runId: "n1" });
     assert.equal(res.agents[0].status, "PASS", JSON.stringify(res.agents[0], null, 2));
     assert.ok(readFileSync(path.join(s.home, ".codex", "config.toml"), "utf8").includes(JSON.stringify(path.join(s.pkgDir, "server.mjs"))));
     const hookText = readFileSync(path.join(s.home, ".codex", "hooks.json"), "utf8");
-    for (const ev of CODEX_CACHE_EVENTS) assert.ok(JSON.parse(hookText).hooks[ev]?.some((m) => m.hooks.some((h) => h.command.includes(path.join(s.pkgDir, "hook.mjs")))), `${ev}\n${hookText}`);
+    for (const ev of CODEX_CACHE_EVENTS) assert.ok(JSON.parse(hookText).hooks[ev]?.some((m) => m.hooks.some((h) => h.command.includes(path.join(s.pkgDir, "hook")))), `${ev}\n${hookText}`);
   });
 
   // D-NI-EXT-DOCTOR-1 (ADR-0023): `qwen extensions install <source>` (Qwen Code 0.26.1) and `gemini extensions install
@@ -1607,7 +1607,7 @@ exit 0`;
     cpSync(path.join(repo, "gemini-extension.json"), path.join(ext, "gemini-extension.json"));
     cpSync(path.join(repo, "hooks", "hooks.json"), path.join(ext, "hooks", "hooks.json"));
     cpSync(path.join(repo, "skills"), path.join(ext, "skills"), { recursive: true });
-    for (const f of ["server.mjs", "hook.mjs"]) cpSync(path.join(s.pkgDir, f), path.join(ext, "plugins", "claude-code", f));
+    for (const f of ["server.mjs", "hook.mjs", "hook"]) cpSync(path.join(s.pkgDir, f), path.join(ext, "plugins", "claude-code", f));
     if (enablement !== undefined) writeFileSync(path.join(s.home, ".gemini", "extensions", "extension-enablement.json"), enablement);
     fakeBin(s.root, "gemini", `echo "$@" >> "${log}"\ncase "$1 $2" in\n  "extensions list") echo '${GEMINI_402}' >&2 ;;\n  "extensions link") exit 7 ;;\nesac\nexit 0`);
     return { ext, log };
@@ -1828,7 +1828,7 @@ exit 0`);
     ["gemini", [".gemini", "settings.json"], { theme: "dark", hooks: { BeforeTool: [{ hooks: [{ type: "command", command: "context-mode hook gemini BeforeTool" }] }], AfterTool: [{ hooks: [{ type: "command", command: "my-own-hook" }] }] } },
       (doc) => { assert.equal(doc.theme, "dark"); assert.equal(JSON.stringify(doc.hooks).includes("context-mode hook gemini"), false); assert.ok(JSON.stringify(doc.hooks).includes("my-own-hook")); }],
     ["copilot-cli", [".copilot", "hooks", "context-mode.json"], { version: 1, hooks: { sessionEnd: [{ type: "command", bash: "my-own-hook" }] } },
-      (doc) => { assert.ok(JSON.stringify(doc.hooks).includes("hook.mjs")); assert.ok(JSON.stringify(doc.hooks).includes("my-own-hook")); }],
+      (doc) => { assert.ok(JSON.stringify(doc.hooks).includes(path.join("pkg", "hook"))); assert.ok(JSON.stringify(doc.hooks).includes("my-own-hook")); }],
   ]) {
     test(`setup: ${id} hook file with a BOM and CRLF parses, is edited, keeps its layout; remove gives the original bytes back (GEM-WIN-1, CP-WIN-4)`, { skip: process.platform === "win32" && "fake agent binaries are sh scripts" }, async (t) => {
       const s = sandbox(t);
@@ -1897,7 +1897,7 @@ exit 0`);
     const doc = JSON.parse(text);
     const start = doc.hooks.sessionStart.map((e) => e.command);
     assert.ok(start.includes("my-own-hook"), "user entry stays");
-    assert.equal(start.filter((c) => c.includes("hook.mjs")).length, 1, "one v2 command, no duplicate: " + JSON.stringify(start));
+    assert.equal(start.filter((c) => c.includes(path.join("pkg", "hook"))).length, 1, "one v2 command, no duplicate: " + JSON.stringify(start));
     assert.equal(doc.hooks.sessionEnd.some((e) => e.command === "my-own-end"), true);
     const rm = await runRemove({ home: s.home, env: s.env, runId: "r1" });
     assert.equal(rm.exitCode, 0, JSON.stringify(rm, null, 2));
@@ -1979,6 +1979,7 @@ createInterface({ input: process.stdin }).on("line", (l) => {
 });
 `);
     writeFileSync(path.join(pkgDir, "hook.mjs"), `let s = ""; process.stdin.on("data", (d) => { s += d; }); process.stdin.on("end", () => { const p = JSON.parse(s); if (!JSON.stringify(p).includes("context-mode-doctor-hook-runs")) return; const t = "deny: run ctx_execute; ctx_search( finds the rest"; process.stderr.write(t + "\\n"); process.stdout.write(JSON.stringify({ decision: "deny", reason: t })); });\n`);
+    writeHookBinary(pkgDir);
     writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify({ name: "context-mode", version: "2.0.0" }));
     generateManifests(pkgDir);
     for (const sub of ["skills", "pi/skills", "claude-code/skills"]) for (const k of ["ctx-doctor", "ctx-stats", "ctx-upgrade"]) cpSync(path.join(REPO, "skills", k), path.join(pkgDir, sub, k), { recursive: true });

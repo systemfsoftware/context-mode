@@ -14,6 +14,7 @@ import { createHash } from "node:crypto";
 import { generateManifests } from "../build/manifests.ts";
 import { renderSkill, SETUP_NODE } from "../src/setup/registry.ts";
 import { askCodexHome, codexHomeFromReply, codexKeyDir, codexTrustEntries } from "../src/setup/codex-trust.ts";
+import { writeHookBinary } from "./_lib/hook-binary.mjs";
 
 describe("ADR-0020 pi gate (D-NI-PI-GATE-1)", () => {
   // serial: tests call process.chdir.
@@ -43,6 +44,7 @@ createInterface({ input: process.stdin }).on("line", (l) => {
 });
 `);
     writeFileSync(path.join(dir, "hook.mjs"), `let s = ""; process.stdin.on("data", (d) => { s += d; }); process.stdin.on("end", () => { const p = JSON.parse(s); if (!JSON.stringify(p).includes("context-mode-doctor-hook-runs")) return; const t = "deny: run ctx_execute; ctx_search( finds the rest"; process.stderr.write(t + "\\n"); process.stdout.write(JSON.stringify({ decision: "deny", reason: t })); });\n`);
+    writeHookBinary(dir);
     writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "context-mode", version: "2.0.0" }));
     const skills = path.join(import.meta.dirname, "..", "skills");
     for (const rel of ["skills", path.join("pi", "skills"), path.join("claude-code", "skills")]) cpSync(skills, path.join(dir, rel), { recursive: true });
@@ -221,6 +223,7 @@ createInterface({ input: process.stdin }).on("line", (l) => {
 });
 `);
       writeFileSync(path.join(dir, "hook.mjs"), `let s = ""; process.stdin.on("data", (d) => { s += d; }); process.stdin.on("end", () => { const p = JSON.parse(s); if (!JSON.stringify(p).includes("context-mode-doctor-hook-runs")) return; const t = "deny: run ctx_execute; ctx_search( finds the rest"; process.stderr.write(t + "\\n"); process.stdout.write(JSON.stringify({ decision: "deny", reason: t })); });\n`);
+      writeHookBinary(dir);
       writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "context-mode", version: "2.0.0" }));
       generateManifests(dir);
       for (const s of SKILLS) cpSync(path.join(REPO, "skills", s), path.join(dir, "skills", s), { recursive: true });
@@ -357,6 +360,7 @@ createInterface({ input: process.stdin }).on("line", (l) => {
 });
 `);
       writeFileSync(path.join(pkgDir, "hook.mjs"), `let s = ""; process.stdin.on("data", (d) => { s += d; }); process.stdin.on("end", () => { const p = JSON.parse(s); if (!JSON.stringify(p).includes("context-mode-doctor-hook-runs")) return; const t = "deny: run ctx_execute; ctx_search( finds the rest"; process.stderr.write(t + "\\n"); process.stdout.write(JSON.stringify({ decision: "deny", reason: t })); });\n`);
+      writeHookBinary(pkgDir);
       writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify({ name: "context-mode", version: "2.0.0" }));
       for (const d of ["skills", path.join("claude-code", "skills")]) cpSync(path.join(REPO, "skills"), path.join(pkgDir, d), { recursive: true });
       const state = path.join(root, "claude.state");
@@ -562,6 +566,7 @@ createInterface({ input: process.stdin }).on("line", (l) => {
 });
 `);
       writeFileSync(path.join(dir, "hook.mjs"), `let s = ""; process.stdin.on("data", (d) => { s += d; }); process.stdin.on("end", () => { const p = JSON.parse(s); if (!JSON.stringify(p).includes("context-mode-doctor-hook-runs")) return; const t = "deny: run ctx_execute; ctx_search( finds the rest"; process.stderr.write(t + "\\n"); process.stdout.write(JSON.stringify({ decision: "deny", reason: t })); });\n`);
+      writeHookBinary(dir);
       writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "context-mode", version: "2.0.0" }));
       generateManifests(dir);
       for (const s of SKILLS) cpSync(path.join(REPO, "skills", s), path.join(dir, "skills", s), { recursive: true });
@@ -939,6 +944,7 @@ createInterface({ input: process.stdin }).on("line", (l) => {
 });
 `);
       writeFileSync(path.join(pkgDir, "hook.mjs"), `let s = ""; process.stdin.on("data", (d) => { s += d; }); process.stdin.on("end", () => { const t = "deny: run ctx_execute; ctx_search( finds the rest"; process.stderr.write(t + "\\n"); process.stdout.write(JSON.stringify({ decision: "deny", reason: t })); });\n`);
+      writeHookBinary(pkgDir);
       writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify({ name: "context-mode", version: "2.0.0" }));
       generateManifests(pkgDir);
       for (const sub of ["skills", "pi/skills", "claude-code/skills"]) {
@@ -974,8 +980,8 @@ createInterface({ input: process.stdin }).on("line", (l) => {
         const text = readFileSync(file, "utf8");
         const own = strings(JSON.parse(text)).filter((s) => isOwnHookCommand(s, agent));
         assert.ok(own.length > 0, "own commands exist");
-        for (const s of own) assert.ok(s.includes(path.join(newDir, "hook.mjs")), "only the new package dir is left: " + s);
-        assert.equal(text.includes(path.join(oldDir, "hook.mjs")), false, "old package dir is gone");
+        for (const s of own) assert.ok(s.includes(path.join(newDir, "hook")), "only the new package dir is left: " + s);
+        assert.equal(text.includes(path.join(oldDir, "hook")), false, "old package dir is gone");
       });
     }
 

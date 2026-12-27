@@ -564,6 +564,8 @@ export const DOCTOR_LABEL: Readonly<Record<(typeof DOCTOR_CHECK_ORDER)[number], 
 export const HOOK_FIXTURE_DIR = "fixtures"; // impl/00 §1 file tree: <bundle>/fixtures/hook-roundtrip.json (D-M5-arch-4)
 export const HOOK_FIXTURE_FILE = "hook-roundtrip.json"; // D5 fixture, one JSON object keyed by agent id
 export const HOOK_ENTRY_FILE = "hook.mjs"; // D5 runs this next to the server bundle (D-M3-arch-3)
+export const HOOK_BINARY_FILE = "hook"; // native Blood hook binary beside hook.mjs
+export const HOOK_NODE_ARG = "--node"; // hook binary flag: absolute node path for the hook.mjs hop
 export const REPORT_HEADER = "| Check | Status | Detail | Fix |"; // impl/07 §4 Output
 export const REPORT_HEADER_RULE = "|---|---|---|---|";
 export const REPORT_COMMAND_PREFIX = "Run in a terminal: "; // ADR-0019 D7: one keyless line after the rows, before env lines

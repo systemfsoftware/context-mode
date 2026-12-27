@@ -13,6 +13,7 @@ import { TOOL_ORDER } from "../src/core/contracts/constants.ts";
 import { vscodeUserDirOf } from "../src/core/project/config-dir.ts";
 import { runDoctor, runSetup } from "../src/setup/index.ts";
 import { vscodeSettingsGate } from "../src/setup/vscode-gate.ts";
+import { writeHookBinary } from "./_lib/hook-binary.mjs";
 
 describe("ADR-0020 VS Code gate (D-NI-VSCODE-GATE-1)", () => {
   // serial: tests call process.chdir.
@@ -41,6 +42,7 @@ createInterface({ input: process.stdin }).on("line", (l) => {
 });
 `);
     writeFileSync(path.join(dir, "hook.mjs"), `let s = ""; process.stdin.on("data", (d) => { s += d; }); process.stdin.on("end", () => { const p = JSON.parse(s); if (!JSON.stringify(p).includes("context-mode-doctor-hook-runs")) return; const t = "deny: run ctx_execute; ctx_search( finds the rest"; process.stderr.write(t + "\\n"); process.stdout.write(JSON.stringify({ decision: "deny", reason: t })); });\n`);
+    writeHookBinary(dir);
     writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "context-mode", version: "2.0.0" }));
     const skills = path.join(import.meta.dirname, "..", "skills");
     for (const rel of ["skills", path.join("pi", "skills"), path.join("claude-code", "skills")]) cpSync(skills, path.join(dir, rel), { recursive: true });
@@ -164,7 +166,7 @@ describe("ADR-0020 Gemini gate (D-NI-GEMINI-GATE-1)", () => {
 
 
   const SKIP_SH = { skip: process.platform === "win32" && "fake agent binaries are sh scripts" };
-  const HOOK_CMD = (dir) => `node "${path.join(dir, "hook.mjs")}" --agent gemini`;
+  const HOOK_CMD = (dir) => `"${path.join(dir, "hook")}" --agent gemini --node "${process.execPath}"`;
 
   function fakePkg(root) {
     const dir = path.join(root, "pkg");
@@ -183,6 +185,7 @@ rl.on("line", (l) => {
 });
 `);
     writeFileSync(path.join(dir, "hook.mjs"), `let s = ""; process.stdin.on("data", (d) => { s += d; }); process.stdin.on("end", () => { const p = JSON.parse(s); if (!JSON.stringify(p).includes("context-mode-doctor-hook-runs")) return; const t = "deny: run ctx_execute; ctx_search( finds the rest"; process.stderr.write(t + "\\n"); process.stdout.write(JSON.stringify({ decision: "deny", reason: t })); });\n`);
+    writeHookBinary(dir);
     writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "context-mode", version: "2.0.0" }));
     const skills = path.join(import.meta.dirname, "..", "skills");
     for (const rel of ["skills", path.join("pi", "skills"), path.join("claude-code", "skills")]) cpSync(skills, path.join(dir, rel), { recursive: true });
@@ -258,7 +261,7 @@ rl.on("line", (l) => {
     put(s.user, { hooksConfig: { disabled: ["my-own-hook", HOOK_CMD(s.pkgDir)] } });
     const a = await doctor(s);
     assert.equal(a.status, "FAIL", JSON.stringify(a, null, 2));
-    assert.ok(regDetail(a).includes("hooksConfig.disabled") && regDetail(a).includes("hook.mjs"), regDetail(a));
+    assert.ok(regDetail(a).includes("hooksConfig.disabled") && regDetail(a).includes("hook"), regDetail(a));
   });
 
   test("[D-NI-GEMINI-GATE-1] doctor: an admin setting that turns extensions off is a FAIL", SKIP_SH, async (t) => {
@@ -367,6 +370,7 @@ rl.on("line", (l) => {
 });
 `);
       writeFileSync(path.join(dir, "hook.mjs"), `let s = ""; process.stdin.on("data", (d) => { s += d; }); process.stdin.on("end", () => { const p = JSON.parse(s); if (!JSON.stringify(p).includes("context-mode-doctor-hook-runs")) return; const t = "deny: run ctx_execute; ctx_search( finds the rest"; process.stderr.write(t + "\\n"); process.exit(2); });\n`);
+      writeHookBinary(dir);
       writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "context-mode", version: "2.0.0" }));
       const skills = path.join(import.meta.dirname, "..", "skills");
       for (const rel of ["skills", path.join("pi", "skills"), path.join("claude-code", "skills")]) cpSync(skills, path.join(dir, rel), { recursive: true });

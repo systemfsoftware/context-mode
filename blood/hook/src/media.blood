@@ -2,6 +2,7 @@ namespace context_mode_hook
 
 pub const READ_MEDIA_SNIFF_BYTES: u64 = 12
 
+@derive(Copy)
 enum MediaType {
     Png,
     Jpeg,
@@ -11,10 +12,10 @@ enum MediaType {
 }
 
 fn media_for_ext(abs: str) -> Option<MediaType> {
-    let ext: str = try {
-        std.path.extension(abs)?
-    } catch {
-        std.NotFound { .. } => "",
+    let result: Result<str, std.NotFound> = try std.path.extension(abs)
+    let ext = match result {
+        .Ok(v) => v,
+        .Err(_) => return .None,
     }
     if std.text.eq_ignore_ascii_case(ext, "png") { return .Some(.Png) }
     if std.text.eq_ignore_ascii_case(ext, "jpg") || std.text.eq_ignore_ascii_case(ext, "jpeg") { return .Some(.Jpeg) }

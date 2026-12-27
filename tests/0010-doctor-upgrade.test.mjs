@@ -40,6 +40,7 @@ import { buildRegistry, hookRunsCheck, runDoctor, runSetup } from "../src/setup/
 import { codexRunDirOf, codexSetupHomeOf } from "../src/core/project/config-dir.ts";
 import { generateManifests } from "../build/manifests.ts";
 import { fakeCodexBin, trustedToml } from "./_lib/codex-fake.mjs";
+import { writeHookBinary } from "./_lib/hook-binary.mjs";
 import { spawnBundle } from "../e2e/harness/mcp-client.mjs";
 
 // D-WIN-RM-RETRY-1 (same rule as D-M3-F-9 and tests 0002, 0007, 0009): retry the temp cleanup, and on win32 only keep a
@@ -88,7 +89,7 @@ describe("ADR-0010 doctor D3, D4, D5b: host config, double fire, v1 leftovers", 
   function codexInstall(home, opts = {}) {
     const codexDir = opts.codexDir ?? path.join(home, ".codex");
     const row = getAdapter("codex");
-    const cmd = opts.cmd ?? "node /opt/cm/hook.mjs --agent codex";
+    const cmd = opts.cmd ?? '"/opt/cm/hook" --agent codex --node "/usr/local/bin/node"';
     const hooks = {};
     for (const [canonical, native] of Object.entries(row.eventMap)) {
       const group = { hooks: [{ type: "command", command: cmd, timeout: opts.timeout ?? 5 }] };
@@ -355,13 +356,13 @@ describe("ADR-0010 doctor D3, D4, D5b: host config, double fire, v1 leftovers", 
     assert.equal(checkHostConfig(row, { HOME: home, USERPROFILE: home }, home).detail, "wrong: MCP entry");
   });
 
-  // W-CODEX-1 (D-VT-DOCTOR-CMD-1): setup writes `"<execPath>" "<dir>/hook.mjs" --agent <id>`; doctor must own it.
-  test("[D-VT-DOCTOR-CMD-1] doctor-config/D3 owns the quoted absolute-path hook command setup writes (Windows, POSIX)", (t) => {
+  // W-CODEX-1 (D-VT-DOCTOR-CMD-1): setup writes `"<pkg>/hook" --agent <id> --node "<execPath>"`; doctor must own it.
+  test("[D-VT-DOCTOR-CMD-1] doctor-config/D3 owns the quoted absolute-path hook binary command setup writes (Windows, POSIX)", (t) => {
     const cmds = [
-      '"C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\a b\\AppData\\ctx\\hook.mjs" --agent codex',
-      '"/usr/local/bin/node" "/opt/my dir/cm/hook.mjs" --agent codex',
-      '"C:\\Program Files\\nodejs\\NODE.EXE" "C:\\ctx\\hook.mjs" --agent codex',
-      'node "/opt/my dir/cm/hook.mjs" --agent codex',
+      '"C:\\Program Files\\context-mode\\hook" --agent codex --node "C:\\Program Files\\nodejs\\node.exe"',
+      '"/opt/my dir/cm/hook" --agent codex --node "/usr/local/bin/node"',
+      '/opt/cm/hook --agent codex',
+      '"/opt/my dir/cm/hook" --agent codex',
     ];
     for (const cmd of cmds) {
       const home = tmp(t);
@@ -371,13 +372,15 @@ describe("ADR-0010 doctor D3, D4, D5b: host config, double fire, v1 leftovers", 
     }
   });
 
-  test("[D-VT-DOCTOR-CMD-1] doctor-config/D3 rejects a hook command whose first token is not node or whose agent differs", (t) => {
+  test("[D-VT-DOCTOR-CMD-1] doctor-config/D3 rejects node hook.mjs, a non-hook program, a wrong agent, or a dangling --node", (t) => {
     const cmds = [
+      'node "/opt/cm/hook.mjs" --agent codex',
+      '"/usr/local/bin/node" "/opt/my dir/cm/hook.mjs" --agent codex',
       '"C:\\tools\\python.exe" "C:\\ctx\\hook.mjs" --agent codex',
-      '"/usr/bin/nodejs-foo" "/opt/cm/hook.mjs" --agent codex',
-      '"/usr/bin/node" "/opt/cm/other.mjs" --agent codex',
-      '"/usr/bin/node" "/opt/cm/hook.mjs" --agent gemini',
-      '"/usr/bin/node "/opt/cm/hook.mjs" --agent codex',
+      '/usr/bin/hook.sh --agent codex',
+      '/opt/cm/other --agent codex',
+      '/opt/cm/hook --agent gemini',
+      '/opt/cm/hook --agent codex --node',
     ];
     for (const cmd of cmds) {
       const home = tmp(t);
@@ -387,9 +390,9 @@ describe("ADR-0010 doctor D3, D4, D5b: host config, double fire, v1 leftovers", 
   });
 
   // Runs on every OS; on win32 process.execPath is the real "C:\Program Files\nodejs\node.exe" form (D-VT-DOCTOR-CMD-1).
-  test("[D-VT-DOCTOR-CMD-1] doctor-config/D3 owns the exact command setup builds from the real process.execPath", async (t) => {
+  test("[D-VT-DOCTOR-CMD-1] doctor-config/D3 owns the exact binary command setup builds from the real process.execPath", async (t) => {
     const { hookCommandString } = await import("../src/setup/registry.ts");
-    const cmd = hookCommandString({ hookCommand: [process.execPath, path.join(tmp(t), "dir with space", "hook.mjs"), "--agent", "codex"] });
+    const cmd = hookCommandString({ hookCommand: [path.join(tmp(t), "dir with space", "hook"), "--agent", "codex", "--node", process.execPath] });
     const home = tmp(t);
     const row = codexInstall(home, { cmd });
     const d3 = checkHostConfig(row, { HOME: home, USERPROFILE: home }, home);
@@ -1393,6 +1396,7 @@ describe("ADR-0010 doctor D5: hook round trip", { concurrency: CONC }, () => {
     t.after(() => rmTempDir(dir));
     writeFileSync(path.join(dir, C.HOOK_ENTRY_FILE),
       `let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const p=JSON.parse(s);process.stderr.write(process.argv.slice(2).join(" "));process.stdout.write((p.tool_name==="Read"&&p.hook_event_name==="PreToolUse")||p.hook_event_name==="Stop"?"":${JSON.stringify(out)});process.exitCode=${exit};});`);
+    writeHookBinary(dir);
     if (fixture !== null) {
       mkdirSync(path.join(dir, C.HOOK_FIXTURE_DIR));
       writeFileSync(path.join(dir, C.HOOK_FIXTURE_DIR, C.HOOK_FIXTURE_FILE), JSON.stringify(fixture));
@@ -2650,6 +2654,7 @@ describe("ADR-0010 doctor: hook-runs check per agent (GP11)", { concurrency: CON
     mkdirSync(home, { recursive: true });
     mkdirSync(pkgDir, { recursive: true });
     writeFileSync(path.join(pkgDir, "hook.mjs"), hookSrc);
+    writeHookBinary(pkgDir);
     const win = process.platform === "win32" ? { SystemRoot: process.env.SystemRoot, ComSpec: process.env.ComSpec } : {};
     const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, ...win };
     return { home, env, reg: buildRegistry({ home, pkgDir, env }) };
@@ -2720,6 +2725,7 @@ createInterface({ input: process.stdin }).on("line", (l) => {
 });
 `);
     writeFileSync(path.join(pkgDir, "hook.mjs"), `let s = ""; process.stdin.on("data", (d) => { s += d; }); process.stdin.on("end", () => { const p = JSON.parse(s); if (!JSON.stringify(p).includes("context-mode-doctor-hook-runs")) return; const t = "deny: run ctx_execute; ctx_search( finds the rest"; process.stderr.write(t + "\\n"); process.stdout.write(JSON.stringify({ decision: "deny", reason: t })); });\n`);
+    writeHookBinary(pkgDir);
     writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify({ name: "context-mode", version: "2.0.0" }));
     generateManifests(pkgDir);
     for (const dir of ["skills", "pi/skills", "claude-code/skills"]) for (const s of SKILLS) cpSync(path.join(REPO, "skills", s), path.join(pkgDir, dir, s), { recursive: true });
@@ -3228,6 +3234,7 @@ describe("ADR-0026 OMP doctor: agent omp, OMP plugin store, OMP verbs, host-limi
     mkdirSync(bin, { recursive: true });
     mkdirSync(pkgDir, { recursive: true });
     for (const f of ["server.mjs", "hook.mjs"]) writeFileSync(path.join(pkgDir, f), "process.exit(0);\n");
+    writeHookBinary(pkgDir);
     writeFileSync(path.join(bin, "omp"), `#!/bin/sh\necho "$@" >> "${log}"\ncase "$1 $2" in "plugin list") echo "context-mode 2.1.10" ;; esac\nexit 0\n`);
     chmodSync(path.join(bin, "omp"), 0o755);
     const env = envOf(home, { PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}` });

@@ -25,12 +25,11 @@ pub fn file_len(p: str) -> Option<u64> needs { std.sys.Fs } {
 }
 
 pub fn file_ext_is(p: str, want: str) -> bool {
-    let ext: str = try {
-        std.path.extension(p)?
-    } catch {
-        std.NotFound { .. } => "",
+    let result: Result<str, std.NotFound> = try std.path.extension(p)
+    match result {
+        .Ok(ext) => std.text.eq_ignore_ascii_case(ext, want),
+        .Err(_) => false,
     }
-    std.text.eq_ignore_ascii_case(ext, want)
 }
 
 /// Node path.resolve(cwd, p) over POSIX paths.
@@ -148,10 +147,6 @@ fn join3(a: str, b: str, c: str) -> str {
     std.path.join(std.path.join(a, b), c)
 }
 
-fn join4(a: str, b: str, c: str, d: str) -> str {
-    std.path.join(join3(a, b, c), d)
-}
-
 fn kiro_dir(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
     let fallback = std.path.join(home, ".kiro")
     match env_nonempty("KIRO_HOME") {
@@ -186,7 +181,7 @@ fn kiro_dir(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
 
 fn vscode_user_dir(home: str) -> str needs { std.sys.Env } {
     if std.os.target() is .MacOs {
-        return join4(home, "Library", "Application Support", "Code/User")
+        return std.path.join(join3(home, "Library", "Application Support"), "Code/User")
     }
     let base = match env_nonempty("XDG_CONFIG_HOME") {
         .Some(v) => v,

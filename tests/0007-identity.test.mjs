@@ -22,6 +22,7 @@ import { isInside, commonRoot } from "../src/core/project/contain.ts";
 import { resolveProject } from "../src/core/project/resolve.ts";
 import { sha256Hex } from "../src/core/project/sha256.ts";
 import { buildRegistry } from "../src/setup/registry.ts";
+import { writeHookBinary } from "./_lib/hook-binary.mjs";
 
 describe("ADR-0007: resolveProject picks the project dir per host", { concurrency: CONC }, () => {
   // Unit tests for src/core/project/resolve.ts (impl/02 §2, DEVIATIONS D-M1-5).
@@ -490,6 +491,7 @@ createInterface({ input: process.stdin }).on("line", (l) => {
 });
 `);
     writeFileSync(path.join(pkgDir, "hook.mjs"), `let s = ""; process.stdin.on("data", (d) => { s += d; }); process.stdin.on("end", () => { const p = JSON.parse(s); if (!JSON.stringify(p).includes("context-mode-doctor-hook-runs")) return; const t = "deny: run ctx_execute; ctx_search( finds the rest"; process.stderr.write(t + "\\n"); process.stdout.write(JSON.stringify({ decision: "deny", reason: t })); });\n`);
+    writeHookBinary(pkgDir);
     writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify({ name: "context-mode", version: "2.0.0" }));
     generateManifests(pkgDir);
     for (const base of ["skills", "pi/skills", "claude-code/skills"]) for (const n of ["ctx-doctor", "ctx-stats", "ctx-upgrade"]) cpSync(path.join(repo, "skills", n), path.join(pkgDir, base, n), { recursive: true });
@@ -687,6 +689,7 @@ createInterface({ input: process.stdin }).on("line", (l) => {
 });
 `);
     writeFileSync(path.join(pkgDir, "hook.mjs"), `let s = ""; process.stdin.on("data", (d) => { s += d; }); process.stdin.on("end", () => { const p = JSON.parse(s); if (!JSON.stringify(p).includes("context-mode-doctor-hook-runs")) return; const t = "deny: run ctx_execute; ctx_search( finds the rest"; process.stderr.write(t + "\\n"); process.stdout.write(JSON.stringify({ decision: "deny", reason: t })); });\n`);
+    writeHookBinary(pkgDir);
     writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify({ name: "context-mode", version: "2.0.0" }));
     generateManifests(pkgDir);
     for (const base of ["skills", "pi/skills", "claude-code/skills"]) for (const n of ["ctx-doctor", "ctx-stats", "ctx-upgrade"]) cpSync(path.join(repo, "skills", n), path.join(pkgDir, base, n), { recursive: true });
@@ -802,6 +805,7 @@ createInterface({ input: process.stdin }).on("line", (l) => {
 });
 `);
     writeFileSync(path.join(pkgDir, "hook.mjs"), `let s = ""; process.stdin.on("data", (d) => { s += d; }); process.stdin.on("end", () => { const p = JSON.parse(s); if (!JSON.stringify(p).includes("context-mode-doctor-hook-runs")) return; const t = "deny: run ctx_execute; ctx_search( finds the rest"; process.stderr.write(t + "\\n"); process.stdout.write(JSON.stringify({ decision: "deny", reason: t })); });\n`);
+    writeHookBinary(pkgDir);
     writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify({ name: "context-mode", version: "2.0.0" }));
     mkdirSync(path.join(pkgDir, "opencode"), { recursive: true });
     writeFileSync(path.join(pkgDir, "opencode", "plugin.js"), "export default {};\n");

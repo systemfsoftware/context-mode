@@ -1,5 +1,6 @@
 namespace context_mode_hook
 
+@derive(Copy)
 pub enum EncodeKind {
     Claude,
     Gemini,
@@ -9,6 +10,7 @@ pub enum EncodeKind {
     Pi,
 }
 
+@derive(Copy)
 pub enum ToolKind {
     Shell,
     Read,
