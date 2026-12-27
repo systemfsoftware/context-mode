@@ -40,30 +40,8 @@ const P_TARGET: [str; 12] = [">", ">>", ">|", "&>", "&>>", ">&", "<", "<>", "<<<
 const P_OUTPUT_CAP: u64 = 16384
 const P_IN_ALIASES: str = "-"
 
-fn pt_contains(arr: Vec<str>, s: str) -> bool {
-    for x in arr {
-        if x == s {
-            return true
-        }
-    }
-    false
-}
-
 fn pt_is_alias(v: str) -> bool {
     v == "-" || v == "/dev/stdout" || v == "/dev/stderr"
-}
-
-fn pt_simple_empty() -> PSimple {
-    PSimple {
-        argv0: "",
-        args: [],
-        raw: "",
-        redirects_to_file: false,
-        ends_in_bounded_sink: false,
-        pipes_out: false,
-        inside_construct: .None,
-        wrapped_by: [],
-    }
 }
 
 pub fn pt_clone_simple(c: PSimple) -> PSimple {
@@ -153,50 +131,6 @@ fn pt_tok_is_op(t: PToken, text: str) -> bool {
 
 fn pt_tok_is_word(t: PToken, text: str) -> bool {
     t.kind is .Word && t.text == text
-}
-
-fn pt_str_contains12(list: [str; 12], s: str) -> bool {
-    let k: u64 = 0
-    while k < list.len() {
-        if list[k] == s {
-            return true
-        }
-        k += 1
-    }
-    false
-}
-
-fn pt_str_contains4(list: [str; 4], s: str) -> bool {
-    let k: u64 = 0
-    while k < list.len() {
-        if list[k] == s {
-            return true
-        }
-        k += 1
-    }
-    false
-}
-
-fn pt_str_contains2(list: [str; 2], s: str) -> bool {
-    let k: u64 = 0
-    while k < list.len() {
-        if list[k] == s {
-            return true
-        }
-        k += 1
-    }
-    false
-}
-
-fn pt_str_contains6(list: [str; 6], s: str) -> bool {
-    let k: u64 = 0
-    while k < list.len() {
-        if list[k] == s {
-            return true
-        }
-        k += 1
-    }
-    false
 }
 
 fn pt_is_word_char_byte(c: u8) -> bool {
@@ -461,18 +395,6 @@ fn pt_carrier_of(p: PCtx, from: u64, to: u64) -> Vec<PSimple> {
     pt_carrier(raw)
 }
 
-fn pt_tag(cmds: Vec<PSimple>, name: str) {
-    for c in cmds {
-        match c.inside_construct {
-            .None => {
-                let cc = c
-                cc.inside_construct = .Some(name.clone())
-            },
-            .Some(_) => {},
-        }
-    }
-}
-
 // Tagging mutates the commands in the caller's vector.
 fn pt_tag_mut(mut cmds: Vec<PSimple>, name: str) {
     let i: u64 = 0
@@ -504,7 +426,7 @@ fn pt_split_io(text: str) -> PSplitIo {
 fn pt_io_redirect(mut p: PCtx) -> bool {
     let io = pt_split_io(p.toks[p.i].text)
     p.i += 1
-    if !pt_str_contains12(P_TARGET, io.op) {
+    if !pt_contains(P_TARGET, io.op) {
         return false
     }
     let target = pp_at(p, 0)
@@ -515,7 +437,7 @@ fn pt_io_redirect(mut p: PCtx) -> bool {
                 return false
             }
             p.i += 1
-            return pt_str_contains6(P_TO_FILE, io.op) && (io.fd == "" || io.fd == "1")
+            return pt_contains(P_TO_FILE, io.op) && (io.fd == "" || io.fd == "1")
                 && !pt_is_alias(pt_dequote(t.text))
         },
     }
@@ -544,7 +466,7 @@ fn pt_trailing_redirects(mut p: PCtx) -> bool {
 fn pt_skip_separators(mut p: PCtx) {
     loop {
         match pp_at(p, 0) {
-            .Some(t) => if t.kind is .Op && pt_str_contains4(P_SEPARATORS, t.text) {
+            .Some(t) => if t.kind is .Op && pt_contains(P_SEPARATORS, t.text) {
                 p.i += 1
                 continue
             } else {
@@ -702,7 +624,7 @@ fn pt_case_body(mut p: PCtx) -> Vec<PSimple> {
     }
     while p.i < p.toks.len() && pt_err_none(p) {
         let t = p.toks[p.i]
-        if pt_body_at(p, p.i) || (t.kind is .Op && (pt_str_contains4(P_SEPARATORS, t.text) || t.text == ";;")) {
+        if pt_body_at(p, p.i) || (t.kind is .Op && (pt_contains(P_SEPARATORS, t.text) || t.text == ";;")) {
             p.i += 1
             continue
         }
@@ -715,7 +637,7 @@ fn pt_case_body(mut p: PCtx) -> Vec<PSimple> {
         }
         while p.i < p.toks.len() && !pt_is_op(p, 0, ")") {
             let pt = p.toks[p.i]
-            if pt.kind is .Op && !pt_str_contains2(P_PIPES, pt.text) {
+            if pt.kind is .Op && !pt_contains(P_PIPES, pt.text) {
                 break
             }
             p.i += 1
@@ -732,9 +654,13 @@ fn pt_case_body(mut p: PCtx) -> Vec<PSimple> {
 }
 
 fn pt_function_body(mut p: PCtx, name: str) -> PEl {
+    if !pt_compound_begin(mut p) {
+        return PEl { cmds: [], simple: .None }
+    }
     pt_skip_separators(mut p)
     let el = pt_element(mut p)
     let cmds = el.cmds
+    p.depth -= 1
     pt_tag_mut(mut cmds, name)
     PEl { cmds, simple: .None }
 }
@@ -942,7 +868,7 @@ fn pt_pipeline(mut p: PCtx) -> Vec<PSimple> {
         let t = pp_at(p, 0)
         let piped = false
         match t {
-            .Some(tv) => if tv.kind is .Op && pt_str_contains2(P_PIPES, tv.text) {
+            .Some(tv) => if tv.kind is .Op && pt_contains(P_PIPES, tv.text) {
                 let k = before
                 while k < all.len() {
                     all[k].pipes_out = true

@@ -16,17 +16,6 @@ fn pt_shells_contains(name: str) -> bool {
     name == "bash" || name == "sh" || name == "zsh"
 }
 
-fn pt_str_vec_contains(arr: Vec<str>, s: str) -> bool {
-    let k: u64 = 0
-    while k < arr.len() {
-        if arr[k] == s {
-            return true
-        }
-        k += 1
-    }
-    false
-}
-
 fn pt_has_any_char(s: str, set: str) -> bool {
     let i: u64 = 0
     while i < set.len() {
@@ -161,7 +150,7 @@ fn pt_wrapper(name: str) -> Option<PWrapper> {
 fn pt_peel(w: PWrapper, args: Vec<str>) -> Option<Vec<str>> {
     let k: u64 = 0
     if w.subcommands.len() > 0 {
-        if args.len() == 0 || !pt_str_vec_contains(w.subcommands, args[0]) {
+        if args.len() == 0 || !pt_contains(w.subcommands, args[0]) {
             return .None
         }
         k = 1
@@ -178,7 +167,7 @@ fn pt_peel(w: PWrapper, args: Vec<str>) -> Option<Vec<str>> {
         }
         if a.starts_with("--") {
             k += 1
-            if pt_str_vec_contains(w.value_longs, a) {
+            if pt_contains(w.value_longs, a) {
                 k += 1
             }
             continue
@@ -247,16 +236,6 @@ fn pt_shell_script(args: Vec<str>) -> Option<str> {
         return .None
     }
     .None
-}
-
-fn pt_clone_strs(items: Vec<str>) -> Vec<str> {
-    let out: Vec<str> = []
-    let k: u64 = 0
-    while k < items.len() {
-        out.push(items[k].clone())
-        k += 1
-    }
-    out
 }
 
 fn pt_inherit(inner: PSimple, from: PSimple) -> PSimple {

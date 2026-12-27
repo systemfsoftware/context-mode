@@ -15,10 +15,6 @@ pub enum PProjectResult {
     Error,
 }
 
-fn pj_own(s: str) -> str {
-    pt_str_slice(s, 0, s.len())
-}
-
 fn pj_first_line(file: str) -> Option<str> needs { std.sys.Fs } {
     match pt_read_text_lossy(file) {
         .None => .None,
@@ -43,8 +39,7 @@ fn pj_git_dir_at(dot_git: str) -> Option<str> needs { std.sys.Fs } {
                 .Some(line) => if line.starts_with("gitdir: ") {
                     let rest = pt_str_slice(line, 8, line.len())
                     let d0 = pt_dirname(dot_git)
-                    let d1 = pt_str_slice(d0, 0, d0.len())
-                    pt_path_resolve(d1, rest)
+                    pt_path_resolve(d0.clone(), rest)
                 } else {
                     return .None
                 },
@@ -52,7 +47,7 @@ fn pj_git_dir_at(dot_git: str) -> Option<str> needs { std.sys.Fs } {
             }
         },
     }
-    if pt_exists(pt_join(git_dir.clone(), "HEAD")) {
+    if pt_exists(std.path.join(git_dir.clone(), "HEAD")) {
         .Some(git_dir)
     } else {
         .None
@@ -85,7 +80,7 @@ pub fn resolve_project(agent: str, ev_cwd: str) -> PProjectResult needs { std.sy
         if !walk {
             return .NoGitDir
         }
-        let up = pj_own(pt_dirname(cur))
+        let up = pt_dirname(cur).clone()
         if up == cur {
             return .NoGitDir
         }
@@ -94,9 +89,9 @@ pub fn resolve_project(agent: str, ev_cwd: str) -> PProjectResult needs { std.sy
     let mut_c = start.clone()
     loop {
         let cur = mut_c.clone()
-        match pj_git_dir_at(pt_join(cur.clone(), ".git")) {
+        match pj_git_dir_at(std.path.join(cur.clone(), ".git")) {
             .Some(git_dir) => {
-                let common = match pj_first_line(pt_join(git_dir.clone(), "commondir")) {
+                let common = match pj_first_line(std.path.join(git_dir.clone(), "commondir")) {
                     .Some(line) => pt_path_resolve(git_dir.clone(), line),
                     .None => git_dir.clone(),
                 }
@@ -108,7 +103,7 @@ pub fn resolve_project(agent: str, ev_cwd: str) -> PProjectResult needs { std.sy
             },
             .None => {},
         }
-        let up = pj_own(pt_dirname(cur))
+        let up = pt_dirname(cur).clone()
         if up == cur {
             return .Ok(PProject { worktree: start.clone(), common_dir: .None })
         }
@@ -146,9 +141,9 @@ fn pj_common_root(paths: Vec<str>) -> Option<str> needs { std.sys.Fs } {
     let q = first
     while pt_components(q).len() > mut_n && pt_dirname(q) != q {
         let d0 = pt_dirname(q)
-        q = pt_str_slice(d0, 0, d0.len())
+        q = d0.clone()
     }
-    .Some(pt_str_slice(q, 0, q.len()))
+    .Some(q.clone())
 }
 
 /// git-free equivalent of containmentRootOf: the common root of the repo parent and every listed worktree.
@@ -157,23 +152,23 @@ pub fn containment_root(project: PProject) -> Option<str> needs { std.sys.Fs } {
         .None => return .Some(project.worktree.clone()),
         .Some(c) => c,
     }
-    let repo_dir = if pt_basename(common) == ".git" { pj_own(pt_dirname(common.clone())) } else { common.clone() }
+    let repo_dir = if pt_basename(common) == ".git" { pt_dirname(common.clone()).clone() } else { common.clone() }
     let paths: Vec<str> = []
-    paths.push(pj_own(pt_dirname(repo_dir.clone())))
+    paths.push(pt_dirname(repo_dir.clone()).clone())
     if pt_basename(common) == ".git" {
         paths.push(repo_dir.clone())
     } else {
         paths.push(common.clone())
     }
-    let wt_root = pt_join(common.clone(), "worktrees")
+    let wt_root = std.path.join(common.clone(), "worktrees")
     match pt_list_names(wt_root.clone()) {
         .Some(names) => {
             let i: u64 = 0
             while i < names.len() {
-                let gd = pt_join(pt_join(wt_root.clone(), names[i].clone()), "gitdir")
+                let gd = std.path.join(std.path.join(wt_root.clone(), names[i].clone()), "gitdir")
                 match pj_first_line(gd) {
                     .Some(line) => {
-                        paths.push(pj_own(pt_dirname(line)))
+                        paths.push(pt_dirname(line).clone())
                     },
                     .None => {},
                 }

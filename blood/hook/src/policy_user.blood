@@ -14,29 +14,25 @@ enum PFileDeny {
     Ok { deny: Vec<str>, ask: Vec<str> }
 }
 
-fn pu_own(s: str) -> str {
-    pt_str_slice(s, 0, s.len())
-}
-
 fn pu_deny_files(project_dir: str, agent: str) -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = []
     if agent != "claude-code" {
         return out
     }
-    out.push(pt_join(pt_join(project_dir, ".claude"), "settings.local.json"))
-    out.push(pt_join(pt_join(project_dir, ".claude"), "settings.json"))
+    out.push(std.path.join(std.path.join(project_dir, ".claude"), "settings.local.json"))
+    out.push(std.path.join(std.path.join(project_dir, ".claude"), "settings.json"))
     let user_dir: Option<str> = .None
     match env_nonempty("CLAUDE_CONFIG_DIR") {
         .Some(v) => {
             user_dir = .Some(v)
         },
         .None => match home_dir() {
-            .Some(h) => user_dir = .Some(pt_join(h, ".claude")),
+            .Some(h) => user_dir = .Some(std.path.join(h, ".claude")),
             .None => {},
         },
     }
     match user_dir {
-        .Some(d) => out.push(pt_join(d, "settings.json")),
+        .Some(d) => out.push(std.path.join(d, "settings.json")),
         .None => {},
     }
     out
@@ -59,7 +55,7 @@ fn pu_rule_list(v: Option<std.json.Cursor>) -> Option<Vec<str>> {
                         break
                     }
                     let s = e.as_str()?
-                    out.push(pu_own(s))
+                    out.push(s.clone())
                 }
             } catch {
                 std.json.Bad { .. } => {

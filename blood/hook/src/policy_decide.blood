@@ -62,15 +62,11 @@ pub fn pd_ask(reason: str) -> PDecision {
     PDecision { kind: .Ask, reason: reason.clone(), rewritten: .None }
 }
 
-fn pd_own_str(s: str) -> str {
-    pt_str_slice(s, 0, s.len())
-}
-
 fn pd_str_field_opt(c: std.json.Cursor, key: str) -> Option<str> {
     match pt_jc_field(c, key) {
         .Some(v) => if pt_jc_is_str(v) {
             match pt_jc_as_str(v) {
-                .Some(s) => .Some(pd_own_str(s)),
+                .Some(s) => .Some(s.clone()),
                 .None => .None,
             }
         } else {
@@ -84,22 +80,6 @@ fn pd_present_field(c: std.json.Cursor, key: str) -> bool {
     match pt_jc_field(c, key) {
         .Some(v) => !pt_jc_is_null(v),
         .None => false,
-    }
-}
-
-pub fn pd_extract(url_override: Option<str>) -> PInput {
-    PInput {
-        command: .None,
-        description: .None,
-        url: "",
-        file: .None,
-        code: .None,
-        language: .None,
-        read_path: .None,
-        read_many: [],
-        offset_present: false,
-        limit_present: false,
-        batch_commands: [],
     }
 }
 
@@ -120,7 +100,7 @@ pub fn pd_extract_from(input: std.json.Cursor) -> PInput {
             .Some(v) => if pt_jc_is_str(v) {
                 match pt_jc_as_str(v) {
                     .Some(s) => if s != "" {
-                        read_path = .Some(pd_own_str(s))
+                        read_path = .Some(s.clone())
                     },
                     .None => {},
                 }
@@ -138,7 +118,7 @@ pub fn pd_extract_from(input: std.json.Cursor) -> PInput {
                     if pt_jc_is_str(e) {
                         let s = e.as_str()?
                         if s != "" {
-                            read_many.push(pd_own_str(s))
+                            read_many.push(s.clone())
                         }
                     }
                 }
@@ -156,7 +136,7 @@ pub fn pd_extract_from(input: std.json.Cursor) -> PInput {
                 while (it.next_elem()?) is .Some(e) {
                     if pt_jc_is_str(e) {
                         let s = e.as_str()?
-                        batch_commands.push(pd_own_str(s))
+                        batch_commands.push(s.clone())
                     }
                 }
             } catch {
@@ -178,32 +158,6 @@ pub fn pd_extract_from(input: std.json.Cursor) -> PInput {
         limit_present: pd_present_field(input, "limit"),
         batch_commands,
     }
-}
-
-fn pd_contains_str(list: [str], v: str) -> bool {
-    let i: u64 = 0
-    while i < list.len() {
-        if list[i] == v {
-            return true
-        }
-        i += 1
-    }
-    false
-}
-
-fn pd_str_contains_list(list: Vec<str>, v: str) -> bool {
-    let i: u64 = 0
-    while i < list.len() {
-        if list[i] == v {
-            return true
-        }
-        i += 1
-    }
-    false
-}
-
-pub fn pd_prefix_for(agent: str) -> str {
-    tool_prefix(agent)
 }
 
 pub fn pd_with_prefix(line: str, agent: str) -> str {
@@ -343,16 +297,14 @@ fn pd_segment_hit(c: PSimple, rules: Vec<str>) -> Option<str> needs { std.sys.En
     if rules.len() == 0 {
         return .None
     }
-    let joined = std.text.concat(c.argv0.clone(), "")
-    let j = std.bytes.Bytes.new()
-    j.push_str(c.argv0)
+    let parts: Vec<str> = []
+    parts.push(c.argv0.clone())
     let i: u64 = 0
     while i < c.args.len() {
-        j.push_byte(' ')
-        j.push_str(c.args[i])
+        parts.push(c.args[i].clone())
         i += 1
     }
-    let argvtext = j.to_str() ?? ""
+    let argvtext = std.text.join(parts, " ")
     match matches_any_deny_pattern(argvtext, rules.clone(), "Bash", .None) {
         .Some(h) => return .Some(h),
         .None => {},

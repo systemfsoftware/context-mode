@@ -230,52 +230,6 @@ pub fn pt_jc_at(c: std.json.Cursor, i: u64) -> Option<std.json.Cursor> {
     r
 }
 
-/// Collect every string element of an array value, in order.
-pub fn pt_jc_array_strings(c: std.json.Cursor) -> Vec<str> {
-    let out: Vec<str> = []
-    if !pt_jc_is_arr(c) {
-        return out
-    }
-    try {
-        let it = c
-        while (it.next_elem()?) is .Some(e) {
-            if pt_jc_is_str(e) {
-                let s = e.as_str()?
-                out.push(s)
-            }
-        }
-    } catch {
-        std.json.Bad { .. } => {}
-    }
-    out
-}
-
-/// JS String(v) for a JSON scalar; objects/arrays get their JS-ish text only for diagnostics.
-pub fn pt_js_string_value(c: std.json.Cursor) -> str {
-    match pt_jc_kind(c) {
-        .None => "",
-        .Some(k) => if k is .Str {
-            pt_jc_as_str(c) ?? ""
-        } else if k is .Number {
-            match pt_jc_as_f64(c) {
-                .Some(n) => pt_f64_to_str(n),
-                .None => "",
-            }
-        } else if k is .Bool {
-            match pt_jc_as_bool(c) {
-                .Some(b) => if b { "true" } else { "false" },
-                .None => "",
-            }
-        } else if k is .Null {
-            "null"
-        } else if k is .Array {
-            "array"
-        } else {
-            "[object Object]"
-        },
-    }
-}
-
 pub fn pt_f64_to_str(n: f64) -> str {
     if n == 0.0 {
         return "0"
@@ -286,14 +240,6 @@ pub fn pt_f64_to_str(n: f64) -> str {
         return std.text.show(i)
     }
     std.text.show(n)
-}
-
-/// JS-like String(field ?? ""): missing or null is "", a string is itself.
-pub fn pt_jc_string_field(c: std.json.Cursor, key: str) -> str {
-    match pt_jc_field(c, key) {
-        .None => "",
-        .Some(v) => if pt_jc_is_null(v) { "" } else { pt_js_string_value(v) },
-    }
 }
 
 pub fn pt_jc_has(c: std.json.Cursor, key: str) -> bool {
@@ -565,31 +511,6 @@ pub fn pt_real_resolve(p: str) -> Option<str> needs { std.sys.Fs } {
     }
 }
 
-/// TS isInside (realpath components prefix).
-pub fn pt_is_inside(root: str, p: str) -> bool needs { std.sys.Fs } {
-    let r = match pt_real_existing(root) {
-        .Some(v) => v,
-        .None => return false,
-    }
-    let q = match pt_real_existing(p) {
-        .Some(v) => v,
-        .None => return false,
-    }
-    let rc = pt_components(r)
-    let qc = pt_components(q)
-    if qc.len() < rc.len() {
-        return false
-    }
-    let i: u64 = 0
-    while i < rc.len() {
-        if rc[i] != qc[i] {
-            return false
-        }
-        i += 1
-    }
-    true
-}
-
 /// TS isInsideAny.
 pub fn pt_is_inside_any(roots: Vec<str>, p: str) -> bool needs { std.sys.Fs } {
     if roots.len() == 0 {
@@ -673,13 +594,6 @@ pub fn pt_host_text(raw: str) -> str {
     std.text.replace(s, "\r\n", "\n")
 }
 
-pub fn pt_is_file(p: str) -> bool needs { std.sys.Fs } {
-    match stat_follow(p) {
-        .Some(st) => st.kind is .File,
-        .None => false,
-    }
-}
-
 /// Stat size for an existing regular file, else 0.
 pub fn pt_file_size(p: str) -> u64 needs { std.sys.Fs } {
     match stat_follow(p) {
@@ -695,25 +609,6 @@ pub fn pt_exists(p: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-pub fn pt_exists_lstat(p: str) -> bool needs { std.sys.Fs } {
-    let r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(p)
-    match r {
-        .Ok(_) => true,
-        .Err(_) => false,
-    }
-}
-
-pub fn pt_first_line(file: str) -> Option<str> needs { std.sys.Fs } {
-    match pt_read_text_lossy(file) {
-        .None => .None,
-        .Some(text) => {
-            let nl = text.find("\n") ?? text.len()
-            let line = text[0..nl].trim()
-            if line == "" { .None } else { .Some(line) }
-        },
-    }
-}
-
 pub fn pt_list_names(dir: str) -> Option<Vec<str>> needs { std.sys.Fs } {
     let r: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir)
     match r {
@@ -726,10 +621,6 @@ pub fn pt_list_names(dir: str) -> Option<Vec<str>> needs { std.sys.Fs } {
         },
         .Err(_) => .None,
     }
-}
-
-pub fn pt_join(a: str, b: str) -> str {
-    std.path.join(a, b)
 }
 
 // ---------- own files / media ----------
@@ -999,24 +890,23 @@ pub fn pt_str_slice(s: str, a: u64, b: u64) -> str {
     out.to_str() ?? ""
 }
 
-pub fn pt_lower(s: str) -> str {
-    std.text.lower(s)
-}
-
-pub fn pt_in_list(list: [str], v: str) -> bool {
-    for x in list {
-        if x == v {
+pub fn pt_contains(list: [str], v: str) -> bool {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i] == v {
             return true
         }
+        i += 1
     }
     false
 }
 
-pub fn pt_in_slice(list: [str], v: str) -> bool {
-    for x in list {
-        if x == v {
-            return true
-        }
+pub fn pt_clone_strs(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < items.len() {
+        out.push(items[i].clone())
+        i += 1
     }
-    false
+    out
 }

@@ -18,7 +18,7 @@ fn psa_claude_dir() -> Option<str> needs { std.sys.Env } {
     match env_nonempty("CLAUDE_CONFIG_DIR") {
         .Some(v) => .Some(v),
         .None => match home_dir() {
-            .Some(h) => .Some(pt_join(h, ".claude")),
+            .Some(h) => .Some(std.path.join(h, ".claude")),
             .None => .None,
         },
     }
@@ -148,7 +148,7 @@ fn psa_safe_type(type: str) -> bool {
 }
 
 fn psa_installed_plugin_agent(claude_dir: str, plugin: str, agent: str) -> Option<PAgentDef> needs { std.sys.Fs } {
-    let file2 = pt_join(pt_join(claude_dir, "plugins"), "installed_plugins.json")
+    let file2 = std.path.join(std.path.join(claude_dir, "plugins"), "installed_plugins.json")
     let bytes = match pt_read_bytes(file2.clone()) {
         .Some(v) => v,
         .None => return .None,
@@ -211,7 +211,7 @@ fn psa_installed_plugin_agent(claude_dir: str, plugin: str, agent: str) -> Optio
                 .Some(d) => if d != "" { d } else { continue },
                 .None => continue,
             }
-            let path2 = pt_join(pt_join(dir, "agents"), std.text.concat(agent.clone(), ".md"))
+            let path2 = std.path.join(std.path.join(dir, "agents"), std.text.concat(agent.clone(), ".md"))
             match psa_read_agent_file(path2) {
                 .Some(def) => return .Some(def),
                 .None => {},
@@ -273,7 +273,7 @@ fn psa_sorted_names(items: Vec<str>) -> Vec<str> {
 }
 
 fn psa_synced_plugin_agent(claude_dir: str, plugin: str, agent: str) -> Option<PAgentDef> needs { std.sys.Fs } {
-    let root = pt_join(pt_join(claude_dir, "plugins"), "synced")
+    let root = std.path.join(std.path.join(claude_dir, "plugins"), "synced")
     let raw_names = match pt_list_names(root.clone()) {
         .Some(v) => v,
         .None => return .None,
@@ -283,8 +283,7 @@ fn psa_synced_plugin_agent(claude_dir: str, plugin: str, agent: str) -> Option<P
     while i < names.len() {
         let id = names[i]
         if !id.starts_with(".") {
-            let p2 = pt_join(pt_join(pt_join(pt_join(pt_join(root.clone(), id), plugin.clone()), "agents"), std.text.concat(agent.clone(), ".md")), "")
-            let p3 = pt_join(pt_join(pt_join(pt_join(root.clone(), id), plugin.clone()), "agents"), std.text.concat(agent.clone(), ".md"))
+            let p3 = std.path.join(std.path.join(std.path.join(std.path.join(root.clone(), id), plugin.clone()), "agents"), std.text.concat(agent.clone(), ".md"))
             match psa_read_agent_file(p3) {
                 .Some(def) => return .Some(def),
                 .None => {},
@@ -317,14 +316,14 @@ fn psa_find_def(type: str, project_dir: str) -> Option<PAgentDef> needs { std.sy
     }
     let plugin = type.contains(":")
     if !plugin {
-        let ppath = pt_join(pt_join(pt_join(project_dir.clone(), ".claude"), "agents"), std.text.concat(type.clone(), ".md"))
+        let ppath = std.path.join(std.path.join(std.path.join(project_dir.clone(), ".claude"), "agents"), std.text.concat(type.clone(), ".md"))
         match psa_read_agent_file(ppath) {
             .Some(d) => return .Some(d),
             .None => {},
         }
         match psa_claude_dir() {
             .Some(cd) => {
-                let upath = pt_join(pt_join(cd, "agents"), std.text.concat(type.clone(), ".md"))
+                let upath = std.path.join(std.path.join(cd, "agents"), std.text.concat(type.clone(), ".md"))
                 match psa_read_agent_file(upath) {
                     .Some(d) => return .Some(d),
                     .None => {},

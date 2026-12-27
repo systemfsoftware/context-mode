@@ -21,10 +21,6 @@ enum PDecoded {
     Err { label: str, message: str }
 }
 
-fn ptu_own(s: str) -> str {
-    pt_str_slice(s, 0, s.len())
-}
-
 fn ptu_has(c: std.json.Cursor, key: str) -> bool {
     pt_jc_has(c, key)
 }
@@ -33,7 +29,7 @@ fn ptu_str_field(c: std.json.Cursor, key: str) -> Option<str> {
     match pt_jc_field(c, key) {
         .Some(v) => if pt_jc_is_str(v) {
             match pt_jc_as_str(v) {
-                .Some(s) => Option.Some(ptu_own(s)),
+                .Some(s) => Option.Some(s.clone()),
                 .None => Option.None,
             }
         } else {
@@ -45,12 +41,19 @@ fn ptu_str_field(c: std.json.Cursor, key: str) -> Option<str> {
 
 /// JS String(value) for a JSON value, including Array.prototype.join semantics.
 fn ptu_js_string(c: std.json.Cursor) -> str {
+    ptu_js_string_depth(c, 0)
+}
+
+fn ptu_js_string_depth(c: std.json.Cursor, depth: u64) -> str {
+    if depth > PT_MAX_NEST_DEPTH {
+        return ""
+    }
     match pt_jc_kind(c) {
         .None => "",
         .Some(k) => {
             if k is .Str {
                 match pt_jc_as_str(c) {
-                    .Some(s) => ptu_own(s),
+                    .Some(s) => s.clone(),
                     .None => "",
                 }
             } else if k is .Number {
@@ -77,7 +80,7 @@ fn ptu_js_string(c: std.json.Cursor) -> str {
                         first = false
                         match pt_jc_kind(e) {
                             .Some(ek) => if !(ek is .Null) {
-                                out.push_str(ptu_js_string(e))
+                                out.push_str(ptu_js_string_depth(e, depth + 1))
                             },
                             .None => {},
                         }
@@ -99,12 +102,6 @@ fn ptu_field_js(c: std.json.Cursor, key: str) -> str {
         .None => "",
         .Some(v) => if pt_jc_is_null(v) { "" } else { ptu_js_string(v) },
     }
-}
-
-fn ptu_empty_input() -> PInput {
-    let b = std.bytes.of_str("{}")
-    let c = std.json.Cursor.new(b.view_of())
-    pd_extract_from(c)
 }
 
 fn ptu_input_object(root: std.json.Cursor, key: str) -> PInput {
@@ -265,7 +262,7 @@ fn ptu_canonical_claude(name: str, own_prefix: str) -> str {
         return pt_str_slice(name, own_prefix.len(), name.len())
     }
     if !name.starts_with("mcp__") {
-        return ptu_own(name)
+        return name.clone()
     }
     let rest = pt_str_slice(name, 5, name.len())
     match pt_find_opt(rest.clone(), "__") {
@@ -277,7 +274,7 @@ fn ptu_canonical_claude(name: str, own_prefix: str) -> str {
             b.push_str(pt_str_slice(rest, sep + 2, rest.len()))
             b.to_str() ?? ""
         },
-        .None => ptu_own(name),
+        .None => name.clone(),
     }
 }
 
@@ -332,7 +329,7 @@ fn ptu_gemini_canonical(name: str, root: std.json.Cursor) -> str needs { std.sys
                         b.push_str(server)
                         b.push_byte(':')
                         b.push_str(tool)
-                        return ptu_own(b.to_str() ?? "")
+                        return b.to_str() ?? ""
                     },
                     .None => {},
                 },
@@ -341,7 +338,7 @@ fn ptu_gemini_canonical(name: str, root: std.json.Cursor) -> str needs { std.sys
         },
         .None => {},
     }
-    ptu_own(name)
+    name.clone()
 }
 
 fn ptu_space(c: u8) -> bool {
@@ -353,6 +350,21 @@ fn ptu_url_trail(c: u8) -> bool {
         || c == ']' || c == '}' || c == '>' || c == '\'' || c == '"'
 }
 
+fn ptu_ci_at(text: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > text.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < needle.len() {
+        let a = text.byte(at + i)
+        let low = if a >= 'A' && a <= 'Z' { a + 32 } else { a }
+        if low != needle.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
 fn ptu_first_url(prompt: str) -> Option<str> {
     let words: Vec<str> = []
     let word = std.bytes.Bytes.new()
@@ -375,26 +387,25 @@ fn ptu_first_url(prompt: str) -> Option<str> {
     let wi: u64 = 0
     while wi < words.len() {
         let w = words[wi]
-        let lower = std.text.lower(w.clone())
-        let h1 = pt_find_opt(lower.clone(), "https://")
-        let h2 = pt_find_opt(lower.clone(), "http://")
-        let at: i64 = match h1 {
-            .Some(a) => match h2 {
-                .Some(b) => if a < b { a.to_i64() } else { b.to_i64() },
-                .None => a.to_i64(),
-            },
-            .None => match h2 {
-                .Some(b) => b.to_i64(),
-                .None => -1,
-            },
-        }
-        if at >= 0 {
-            let url0 = pt_str_slice(w, at.to_u64(), w.len())
-            let mut_end = url0.len()
-            while mut_end > 0 && ptu_url_trail(url0.byte(mut_end - 1)) {
-                mut_end -= 1
+        let mut_at: Option<u64> = Option.None
+        let k: u64 = 0
+        while k < w.len() {
+            if ptu_ci_at(w, k, "https://") || ptu_ci_at(w, k, "http://") {
+                mut_at = Option.Some(k)
+                break
             }
-            return Option.Some(pt_str_slice(url0, 0, mut_end))
+            k += 1
+        }
+        match mut_at {
+            .Some(at) => {
+                let url0 = pt_str_slice(w, at, w.len())
+                let mut_end = url0.len()
+                while mut_end > 0 && ptu_url_trail(url0.byte(mut_end - 1)) {
+                    mut_end -= 1
+                }
+                return Option.Some(pt_str_slice(url0, 0, mut_end))
+            },
+            .None => {},
         }
         wi += 1
     }
@@ -479,12 +490,12 @@ fn ptu_vscode_canonical(name: str) -> str {
                 b.push_str(pt_str_slice(rest.clone(), 0, sep))
                 b.push_byte(':')
                 b.push_str(pt_str_slice(rest, sep + 1, rest.len()))
-                return ptu_own(b.to_str() ?? "")
+                return b.to_str() ?? ""
             },
             .None => {},
         }
     }
-    ptu_own(name)
+    name.clone()
 }
 
 fn ptu_vscode_apply(input: std.json.Cursor, name: str, canonical: str, raw: PInput) -> PInput needs { std.sys.Fs } {
@@ -562,7 +573,7 @@ fn ptu_vscode_apply(input: std.json.Cursor, name: str, canonical: str, raw: PInp
 fn ptu_str_field_of(c: std.json.Cursor) -> Option<str> {
     if pt_jc_is_str(c) {
         match pt_jc_as_str(c) {
-            .Some(s) => Option.Some(ptu_own(s)),
+            .Some(s) => Option.Some(s.clone()),
             .None => Option.None,
         }
     } else {
@@ -617,12 +628,12 @@ fn ptu_kiro_canonical(name: str) -> str {
                 b.push_str(pt_str_slice(rest.clone(), 0, sep))
                 b.push_byte(':')
                 b.push_str(pt_str_slice(rest, sep + 1, rest.len()))
-                return ptu_own(b.to_str() ?? "")
+                return b.to_str() ?? ""
             },
             .None => {},
         }
     }
-    ptu_own(name)
+    name.clone()
 }
 
 fn ptu_decode(agent: str, root: std.json.Cursor) -> PDecoded needs { std.sys.Env, std.sys.Fs } {
@@ -810,7 +821,7 @@ fn ptu_json_string_array(items: Vec<str>) -> str {
     b.to_str() ?? ""
 }
 
-fn ptu_case_b(agent: str, ev: PEvent, d0: PDecision, rules: Option<PUserRules>) -> PDecision needs { std.sys.Process } {
+fn ptu_case_b(agent: str, ev: PEvent, d0: PDecision, rules: Option<PUserRules>) -> PDecision needs { std.sys.Process, std.sys.Fs } {
     if !ptu_is_shell(agent, ev.tool_name.clone(), ev.canonical.clone()) {
         return d0.clone()
     }
@@ -821,10 +832,9 @@ fn ptu_case_b(agent: str, ev: PEvent, d0: PDecision, rules: Option<PUserRules>) 
         .Some(v) => v,
         .None => return d0.clone(),
     }
-    let sibling = binary_sibling("run.mjs")
-    let wrapper_path = match sibling {
-        .Some(p) => p,
-        .None => "",
+    let wrapper_path = match binary_sibling("run.mjs") {
+        .Some(p) => if is_file(p.clone()) { p } else { return pd_allow() },
+        .None => return pd_allow(),
     }
     let wrapper = std.text.concat("\"", std.text.concat(wrapper_path, "\""))
     let deny_json = match rules {
@@ -974,14 +984,14 @@ pub fn ptu_handle(agent: str, root: std.json.Cursor) -> Option<u8> needs { std.s
         .Ok(p) => p,
         .NoProject => {
             let kind = ptu_project_source(agent)
-            let message = std.text.concat(std.text.concat(std.text.concat("Project source ", kind), " is missing. Fix: run ctx_doctor."), "")
-            let line = std.text.concat(std.text.concat("hooks: no project: NO_PROJECT ", message.clone()), "")
+            let message = std.text.concat(std.text.concat("Project source ", kind), " is missing. Fix: run ctx_doctor.")
+            let line = std.text.concat("hooks: no project: NO_PROJECT ", message.clone())
             return Option.Some(ptu_fault(agent, root, "project", "NO_PROJECT", message, line))
         },
         .NoGitDir => {
             let dir = ptu_project_dir(agent, ev.cwd.clone())
-            let message = std.text.concat(std.text.concat(std.text.concat("No git repository at ", dir), ". Fix: run context-mode inside a git repository."), "")
-            let line = std.text.concat(std.text.concat("hooks: no project: NO_GIT_DIR ", message.clone()), "")
+            let message = std.text.concat(std.text.concat("No git repository at ", dir), ". Fix: run context-mode inside a git repository.")
+            let line = std.text.concat("hooks: no project: NO_GIT_DIR ", message.clone())
             return Option.Some(ptu_fault(agent, root, "project", "NO_GIT_DIR", message, line))
         },
         .Error => {

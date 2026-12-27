@@ -80,21 +80,6 @@ fn pt_is_digit_at(s: str, i: u64) -> bool {
     i < s.len() && pt_is_digit(s.byte(i))
 }
 
-fn pt_has_byte(s: str, set: str, i: u64) -> bool {
-    if i >= s.len() {
-        return false
-    }
-    let c = s.byte(i)
-    let k: u64 = 0
-    while k < set.len() {
-        if set.byte(k) == c {
-            return true
-        }
-        k += 1
-    }
-    false
-}
-
 fn pt_at(s: str, i: u64, needle: str) -> bool {
     if i + needle.len() > s.len() {
         return false
@@ -321,6 +306,10 @@ fn pt_io_at(s: str, i: u64) -> Option<PIo> {
 }
 
 fn pt_skip_double(mut st: LexState, i: u64, depth: u64) -> u64 {
+    if depth > PT_MAX_NEST_DEPTH {
+        pt_fail(mut st, .TooDeep)
+        return st.n
+    }
     let j = i + 1
     while j < st.n {
         let c = st.s.byte(j)
@@ -336,7 +325,7 @@ fn pt_skip_double(mut st: LexState, i: u64, depth: u64) -> u64 {
             continue
         }
         if c == '$' && pt_is_byte(st.s, j + 1, '{') {
-            j = pt_skip_brace(mut st, j, depth)
+            j = pt_skip_brace(mut st, j, depth + 1)
             continue
         }
         if c == '`' {
@@ -350,6 +339,10 @@ fn pt_skip_double(mut st: LexState, i: u64, depth: u64) -> u64 {
 }
 
 fn pt_skip_brace(mut st: LexState, i: u64, depth: u64) -> u64 {
+    if depth > PT_MAX_NEST_DEPTH {
+        pt_fail(mut st, .TooDeep)
+        return st.n
+    }
     let j = i + 2
     let open: u64 = 0
     while j < st.n {
@@ -363,7 +356,7 @@ fn pt_skip_brace(mut st: LexState, i: u64, depth: u64) -> u64 {
             continue
         }
         if c == '"' {
-            j = pt_skip_double(mut st, j, depth)
+            j = pt_skip_double(mut st, j, depth + 1)
             continue
         }
         if c == '$' && pt_is_byte(st.s, j + 1, '(') {
