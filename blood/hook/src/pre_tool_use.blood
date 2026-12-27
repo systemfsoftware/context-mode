@@ -1,0 +1,999 @@
+namespace context_mode_hook
+
+// PreToolUse decode -> project -> user rules -> decide -> subagent adjustment -> encode, inside the
+// Blood hook binary for the eight command-hook hosts. Reads only: no store, no journal, no child process.
+
+const PTU_AGENTS: [str; 8] = ["claude-code", "codex", "gemini", "qwen", "copilot-cli", "vscode", "kiro", "zcode"]
+const PTU_RUN_DENY: str = "context-mode: This command sends its body into the conversation.\nRun the command on the line above with Bash instead. It runs the same command in the same folder, indexes the full output and prints only the part that matches your intent, with the same exit code."
+
+struct PEvent {
+    pub agent: str
+    pub cwd: str
+    pub tool_name: str
+    pub canonical: str
+    pub input: PInput
+    pub agent_id: Option<str>
+    pub agent_type: Option<str>
+}
+
+enum PDecoded {
+    Ok(PEvent)
+    Err { label: str, message: str }
+}
+
+fn ptu_own(s: str) -> str {
+    pt_str_slice(s, 0, s.len())
+}
+
+fn ptu_has(c: std.json.Cursor, key: str) -> bool {
+    pt_jc_has(c, key)
+}
+
+fn ptu_str_field(c: std.json.Cursor, key: str) -> Option<str> {
+    match pt_jc_field(c, key) {
+        .Some(v) => if pt_jc_is_str(v) {
+            match pt_jc_as_str(v) {
+                .Some(s) => Option.Some(ptu_own(s)),
+                .None => Option.None,
+            }
+        } else {
+            Option.None
+        },
+        .None => Option.None,
+    }
+}
+
+/// JS String(value) for a JSON value, including Array.prototype.join semantics.
+fn ptu_js_string(c: std.json.Cursor) -> str {
+    match pt_jc_kind(c) {
+        .None => "",
+        .Some(k) => {
+            if k is .Str {
+                match pt_jc_as_str(c) {
+                    .Some(s) => ptu_own(s),
+                    .None => "",
+                }
+            } else if k is .Number {
+                match pt_jc_as_f64(c) {
+                    .Some(n) => pt_f64_to_str(n),
+                    .None => "",
+                }
+            } else if k is .Bool {
+                match pt_jc_as_bool(c) {
+                    .Some(b) => if b { "true" } else { "false" },
+                    .None => "",
+                }
+            } else if k is .Null {
+                "null"
+            } else if k is .Array {
+                let out = std.bytes.Bytes.new()
+                let first = true
+                try {
+                    let it = c
+                    while (it.next_elem()?) is .Some(e) {
+                        if !first {
+                            out.push_byte(',')
+                        }
+                        first = false
+                        match pt_jc_kind(e) {
+                            .Some(ek) => if !(ek is .Null) {
+                                out.push_str(ptu_js_string(e))
+                            },
+                            .None => {},
+                        }
+                    }
+                } catch {
+                    std.json.Bad { .. } => {}
+                }
+                out.to_str() ?? ""
+            } else {
+                "[object Object]"
+            }
+        },
+    }
+}
+
+/// String(c[key] ?? ""): missing and null are "", everything else JS String.
+fn ptu_field_js(c: std.json.Cursor, key: str) -> str {
+    match pt_jc_field(c, key) {
+        .None => "",
+        .Some(v) => if pt_jc_is_null(v) { "" } else { ptu_js_string(v) },
+    }
+}
+
+fn ptu_empty_input() -> PInput {
+    let b = std.bytes.of_str("{}")
+    let c = std.json.Cursor.new(b.view_of())
+    pd_extract_from(c)
+}
+
+fn ptu_input_object(root: std.json.Cursor, key: str) -> PInput {
+    let b = std.bytes.of_str("{}")
+    let c = std.json.Cursor.new(b.view_of())
+    match pt_jc_field(root, key) {
+        .Some(v) => if pt_jc_is_obj(v) { pd_extract_from(v) } else { pd_extract_from(c) },
+        .None => pd_extract_from(c),
+    }
+}
+
+fn ptu_input_claude(root: std.json.Cursor, key: str) -> PInput {
+    let b = std.bytes.of_str("{}")
+    let c = std.json.Cursor.new(b.view_of())
+    match pt_jc_field(root, key) {
+        .Some(v) => if pt_jc_is_obj(v) || pt_jc_is_arr(v) { pd_extract_from(v) } else { pd_extract_from(c) },
+        .None => pd_extract_from(c),
+    }
+}
+
+fn ptu_json_object_bytes(s: str) -> Option<Vec<u8>> {
+    let sb = std.bytes.of_str(s)
+    let c = std.json.Cursor.new(sb.view_of())
+    let ok = try {
+        let scan = c
+        scan.skip_value()?
+        scan.at_end() && pt_jc_is_obj(c)
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if ok { Option.Some(move sb) } else { Option.None }
+}
+
+fn ptu_apply_view_range(input: std.json.Cursor, raw: PInput) -> PInput needs { std.sys.Fs } {
+    let out = raw.clone()
+    match pt_jc_field(input, "view_range") {
+        .Some(vr) => if pt_jc_is_arr(vr) {
+            match pt_jc_at(vr, 0) {
+                .Some(r0) => match pt_jc_as_f64(r0) {
+                    .Some(n0) => {
+                        out.offset_present = true
+                        match pt_jc_at(vr, 1) {
+                            .Some(r1) => match pt_jc_as_f64(r1) {
+                                .Some(n1) => if n1 >= n0 {
+                                    out.limit_present = true
+                                },
+                                .None => {},
+                            },
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+fn ptu_copilot_event(root: std.json.Cursor) -> Option<str> {
+    if ptu_has(root, "hookEventName") {
+        match ptu_str_field(root, "hookEventName") {
+            .Some(v) => return Option.Some(v),
+            .None => {},
+        }
+    }
+    if ptu_has(root, "hook_event_name") {
+        return ptu_str_field(root, "hook_event_name")
+    }
+    if ptu_has(root, "toolResult") {
+        return Option.Some("postToolUse")
+    }
+    if ptu_has(root, "toolName") {
+        return Option.Some("preToolUse")
+    }
+    if ptu_has(root, "prompt") {
+        return Option.Some("userPromptSubmitted")
+    }
+    if ptu_has(root, "source") {
+        return Option.Some("sessionStart")
+    }
+    Option.None
+}
+
+fn ptu_is_pre_event(agent: str, root: std.json.Cursor) -> bool {
+    if agent == "claude-code" || agent == "codex" || agent == "qwen" {
+        return match ptu_str_field(root, "hook_event_name") {
+            .Some(v) => v == "PreToolUse",
+            .None => false,
+        }
+    }
+    if agent == "gemini" {
+        return match ptu_str_field(root, "hook_event_name") {
+            .Some(v) => v == "BeforeTool",
+            .None => false,
+        }
+    }
+    if agent == "zcode" {
+        if ptu_has(root, "hook_event_name") {
+            return match ptu_str_field(root, "hook_event_name") {
+                .Some(v) => v == "PreToolUse",
+                .None => false,
+            }
+        }
+        return match ptu_str_field(root, "hookEventName") {
+            .Some(v) => v == "PreToolUse",
+            .None => false,
+        }
+    }
+    if agent == "copilot-cli" {
+        return match ptu_copilot_event(root) {
+            .Some(v) => v == "preToolUse" || v == "PreToolUse",
+            .None => false,
+        }
+    }
+    if agent == "vscode" {
+        if ptu_has(root, "hookEventName") {
+            return match ptu_str_field(root, "hookEventName") {
+                .Some(v) => v == "preToolUse" || v == "PreToolUse",
+                .None => false,
+            }
+        }
+        if !ptu_has(root, "hook_event_name") {
+            if ptu_has(root, "toolResult") {
+                return false
+            }
+            return ptu_has(root, "toolName")
+        }
+        return match ptu_str_field(root, "hook_event_name") {
+            .Some(v) => v == "PreToolUse",
+            .None => false,
+        }
+    }
+    if agent == "kiro" {
+        return match ptu_str_field(root, "hook_event_name") {
+            .Some(v) => v == "PreToolUse" || v == "preToolUse",
+            .None => false,
+        }
+    }
+    false
+}
+
+fn ptu_supported(agent: str) -> bool {
+    let i: u64 = 0
+    while i < PTU_AGENTS.len() {
+        if PTU_AGENTS[i] == agent {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn ptu_canonical_claude(name: str, own_prefix: str) -> str {
+    if name.starts_with(own_prefix) {
+        return pt_str_slice(name, own_prefix.len(), name.len())
+    }
+    if !name.starts_with("mcp__") {
+        return ptu_own(name)
+    }
+    let rest = pt_str_slice(name, 5, name.len())
+    match pt_find_opt(rest.clone(), "__") {
+        .Some(sep) => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("mcp:")
+            b.push_str(pt_str_slice(rest.clone(), 0, sep))
+            b.push_byte(':')
+            b.push_str(pt_str_slice(rest, sep + 2, rest.len()))
+            b.to_str() ?? ""
+        },
+        .None => ptu_own(name),
+    }
+}
+
+fn ptu_decode_claude_shape(agent: str, root: std.json.Cursor, own_prefix: str, is_claude_code: bool) -> PDecoded needs { std.sys.Env, std.sys.Fs } {
+    if is_claude_code && !ptu_has(root, "tool_name") {
+        return .Err { label: "Error", message: "claude-code: missing required field tool_name" }
+    }
+    let tool_name = ptu_field_js(root, "tool_name")
+    let input = ptu_input_claude(root, "tool_input")
+    let c0 = ptu_canonical_claude(tool_name.clone(), own_prefix)
+    let canonical = if is_claude_code && tool_name == "PowerShell" { "Bash" } else { c0 }
+    let agent_id = ptu_str_field(root, "agent_id")
+    let agent_type: Option<str> = match agent_id {
+        .Some(_) => ptu_str_field(root, "agent_type"),
+        .None => Option.None,
+    }
+    let cwd0 = ptu_field_js(root, "cwd")
+    let cwd = if is_claude_code && cwd0 == "" {
+        match env_nonempty("CLAUDE_PROJECT_DIR") {
+            .Some(v) => v,
+            .None => pt_cwd(),
+        }
+    } else {
+        cwd0
+    }
+    .Ok(PEvent { agent: agent.clone(), cwd, tool_name, canonical, input, agent_id, agent_type })
+}
+
+fn ptu_gemini_canonical(name: str, root: std.json.Cursor) -> str needs { std.sys.Fs } {
+    if name.starts_with("mcp_context-mode_") {
+        return pt_str_slice(name, "mcp_context-mode_".len(), name.len())
+    }
+    if name == "run_shell_command" {
+        return "Bash"
+    }
+    if name == "read_file" {
+        return "Read"
+    }
+    if name == "grep_search" {
+        return "Grep"
+    }
+    if name == "web_fetch" {
+        return "WebFetch"
+    }
+    match pt_jc_field(root, "mcp_context") {
+        .Some(mc) => if pt_jc_is_obj(mc) {
+            match pt_jc_str(mc, "server_name") {
+                .Some(server) => match pt_jc_str(mc, "tool_name") {
+                    .Some(tool) => {
+                        let b = std.bytes.Bytes.new()
+                        b.push_str("mcp:")
+                        b.push_str(server)
+                        b.push_byte(':')
+                        b.push_str(tool)
+                        return ptu_own(b.to_str() ?? "")
+                    },
+                    .None => {},
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    ptu_own(name)
+}
+
+fn ptu_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0b || c == 0x0c
+}
+
+fn ptu_url_trail(c: u8) -> bool {
+    c == '.' || c == ',' || c == ';' || c == ':' || c == '!' || c == '?' || c == ')'
+        || c == ']' || c == '}' || c == '>' || c == '\'' || c == '"'
+}
+
+fn ptu_first_url(prompt: str) -> Option<str> {
+    let words: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < prompt.len() {
+        let c = prompt.byte(i)
+        if ptu_space(c) {
+            if word.len() > 0 {
+                words.push(word.to_str() ?? "")
+                word = std.bytes.Bytes.new()
+            }
+        } else {
+            word.push_byte(c)
+        }
+        i += 1
+    }
+    if word.len() > 0 {
+        words.push(word.to_str() ?? "")
+    }
+    let wi: u64 = 0
+    while wi < words.len() {
+        let w = words[wi]
+        let lower = std.text.lower(w.clone())
+        let h1 = pt_find_opt(lower.clone(), "https://")
+        let h2 = pt_find_opt(lower.clone(), "http://")
+        let at: i64 = match h1 {
+            .Some(a) => match h2 {
+                .Some(b) => if a < b { a.to_i64() } else { b.to_i64() },
+                .None => a.to_i64(),
+            },
+            .None => match h2 {
+                .Some(b) => b.to_i64(),
+                .None => -1,
+            },
+        }
+        if at >= 0 {
+            let url0 = pt_str_slice(w, at.to_u64(), w.len())
+            let mut_end = url0.len()
+            while mut_end > 0 && ptu_url_trail(url0.byte(mut_end - 1)) {
+                mut_end -= 1
+            }
+            return Option.Some(pt_str_slice(url0, 0, mut_end))
+        }
+        wi += 1
+    }
+    Option.None
+}
+
+fn ptu_gemini_input(root: std.json.Cursor, name: str) -> PInput needs { std.sys.Fs } {
+    if name != "web_fetch" {
+        return ptu_input_object(root, "tool_input")
+    }
+    let b = std.bytes.of_str("{}")
+    let empty = std.json.Cursor.new(b.view_of())
+    let inp = match pt_jc_field(root, "tool_input") {
+        .Some(v) => if pt_jc_is_obj(v) { v } else { empty },
+        .None => empty,
+    }
+    let raw = pd_extract_from(inp)
+    if ptu_has(inp, "url") {
+        return raw
+    }
+    match ptu_str_field(inp, "prompt") {
+        .Some(prompt) => match ptu_first_url(prompt) {
+            .Some(u) => {
+                let out = raw.clone()
+                out.url = u
+                return out
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    raw
+}
+
+fn ptu_read_args_with_view(root: std.json.Cursor, name: str, args_key: str, apply_view: bool) -> PInput needs { std.sys.Fs } {
+    let b = std.bytes.of_str("{}")
+    let empty = std.json.Cursor.new(b.view_of())
+    match pt_jc_field(root, args_key) {
+        .None => pd_extract_from(empty),
+        .Some(v) => {
+            if pt_jc_is_obj(v) {
+                let raw = pd_extract_from(v)
+                if apply_view && name == "view" { ptu_apply_view_range(v, raw) } else { raw }
+            } else if pt_jc_is_str(v) {
+                match pt_jc_as_str(v) {
+                    .Some(s) => match ptu_json_object_bytes(s) {
+                        .Some(pb) => {
+                            let p = std.json.Cursor.new(pb.view_of())
+                            let raw = pd_extract_from(p)
+                            if apply_view && name == "view" { ptu_apply_view_range(p, raw) } else { raw }
+                        },
+                        .None => pd_extract_from(empty),
+                    },
+                    .None => pd_extract_from(empty),
+                }
+            } else {
+                pd_extract_from(empty)
+            }
+        },
+    }
+}
+
+fn ptu_vscode_canonical(name: str) -> str {
+    if name.starts_with("mcp_context-mode_") {
+        return pt_str_slice(name, "mcp_context-mode_".len(), name.len())
+    }
+    if name == "run_in_terminal" || name == "runTerminalCommand" || name == "bash" || name == "powershell" {
+        return "Bash"
+    }
+    if name == "read_file" || name == "view" {
+        return "Read"
+    }
+    if name == "fetch_webpage" || name == "web_fetch" {
+        return "WebFetch"
+    }
+    if name.starts_with("mcp_") {
+        let rest = pt_str_slice(name, 4, name.len())
+        match pt_find_opt(rest.clone(), "_") {
+            .Some(sep) => if sep > 0 && sep < rest.len() - 1 {
+                let b = std.bytes.Bytes.new()
+                b.push_str("mcp:")
+                b.push_str(pt_str_slice(rest.clone(), 0, sep))
+                b.push_byte(':')
+                b.push_str(pt_str_slice(rest, sep + 1, rest.len()))
+                return ptu_own(b.to_str() ?? "")
+            },
+            .None => {},
+        }
+    }
+    ptu_own(name)
+}
+
+fn ptu_vscode_apply(input: std.json.Cursor, name: str, canonical: str, raw: PInput) -> PInput needs { std.sys.Fs } {
+    let out = raw.clone()
+    if canonical == "Read" && (name == "read_file" || name == "view") {
+        if name == "read_file" {
+            match ptu_str_field(input, "filePath") {
+                .Some(fp) => {
+                    if fp != "" {
+                        out.read_path = Option.Some(fp)
+                    } else {
+                        let rp: Option<str> = Option.None
+                        match ptu_str_field(input, "absolute_path") {
+                            .Some(v) => if v != "" {
+                                rp = Option.Some(v)
+                            },
+                            .None => {},
+                        }
+                        match rp {
+                            .None => match ptu_str_field(input, "path") {
+                                .Some(v) => if v != "" {
+                                    rp = Option.Some(v)
+                                },
+                                .None => {},
+                            },
+                            .Some(_) => {},
+                        }
+                        out.read_path = rp
+                    }
+                },
+                .None => {},
+            }
+            match pt_jc_field(input, "startLine") {
+                .Some(v) => match pt_jc_as_f64(v) {
+                    .Some(sl) => {
+                        out.offset_present = true
+                        match pt_jc_field(input, "endLine") {
+                            .Some(ev) => match pt_jc_as_f64(ev) {
+                                .Some(el) => if el >= sl {
+                                    out.limit_present = true
+                                },
+                                .None => {},
+                            },
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                },
+                .None => {},
+            }
+        } else {
+            let stepped = ptu_apply_view_range(input, out)
+            let out2 = stepped.clone()
+            return out2
+        }
+    } else if canonical == "WebFetch" && name == "fetch_webpage" {
+        match pt_jc_field(input, "urls") {
+            .Some(us) => if pt_jc_is_arr(us) {
+                match pt_jc_at(us, 0) {
+                    .Some(u) => match ptu_str_field_of(u) {
+                        .Some(s) => {
+                            out.url = s
+                        },
+                        .None => {},
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+fn ptu_str_field_of(c: std.json.Cursor) -> Option<str> {
+    if pt_jc_is_str(c) {
+        match pt_jc_as_str(c) {
+            .Some(s) => Option.Some(ptu_own(s)),
+            .None => Option.None,
+        }
+    } else {
+        Option.None
+    }
+}
+
+fn ptu_vscode_args(root: std.json.Cursor, name: str, canonical: str, args_key: str) -> PInput needs { std.sys.Fs } {
+    let b = std.bytes.of_str("{}")
+    let empty = std.json.Cursor.new(b.view_of())
+    match pt_jc_field(root, args_key) {
+        .None => pd_extract_from(empty),
+        .Some(v) => {
+            if pt_jc_is_obj(v) {
+                let raw = pd_extract_from(v)
+                return ptu_vscode_apply(v, name, canonical, raw)
+            }
+            if pt_jc_is_str(v) {
+                match pt_jc_as_str(v) {
+                    .Some(s) => match ptu_json_object_bytes(s) {
+                        .Some(pb) => {
+                            let p = std.json.Cursor.new(pb.view_of())
+                            let raw = pd_extract_from(p)
+                            return ptu_vscode_apply(p, name, canonical, raw)
+                        },
+                        .None => {},
+                    },
+                    .None => {},
+                }
+            }
+            pd_extract_from(empty)
+        },
+    }
+}
+
+fn ptu_kiro_canonical(name: str) -> str {
+    if name.starts_with("mcp_context_mode_") {
+        return pt_str_slice(name, "mcp_context_mode_".len(), name.len())
+    }
+    if name.starts_with("mcp_context-mode_") {
+        return pt_str_slice(name, "mcp_context-mode_".len(), name.len())
+    }
+    if name == "execute_bash" || name == "execute_pwsh" || name == "shell" {
+        return "Bash"
+    }
+    if name.starts_with("mcp_") {
+        let rest = pt_str_slice(name, 4, name.len())
+        match pt_find_opt(rest.clone(), "_") {
+            .Some(sep) => if sep > 0 && sep < rest.len() - 1 {
+                let b = std.bytes.Bytes.new()
+                b.push_str("mcp:")
+                b.push_str(pt_str_slice(rest.clone(), 0, sep))
+                b.push_byte(':')
+                b.push_str(pt_str_slice(rest, sep + 1, rest.len()))
+                return ptu_own(b.to_str() ?? "")
+            },
+            .None => {},
+        }
+    }
+    ptu_own(name)
+}
+
+fn ptu_decode(agent: str, root: std.json.Cursor) -> PDecoded needs { std.sys.Env, std.sys.Fs } {
+    if agent == "claude-code" {
+        return ptu_decode_claude_shape("claude-code", root, "mcp__plugin_context-mode_context-mode__", true)
+    }
+    if agent == "codex" {
+        return ptu_decode_claude_shape("codex", root, "mcp__context_mode__", false)
+    }
+    if agent == "qwen" {
+        let d = ptu_decode_claude_shape("qwen", root, "mcp__context-mode__", false)
+        match d {
+            .Ok(ev) => {
+                let canonical = if ev.tool_name == "run_shell_command" || ev.tool_name == "Shell" {
+                    "Bash"
+                } else if ev.tool_name == "read_file" {
+                    "Read"
+                } else if ev.tool_name == "grep_search" {
+                    "Grep"
+                } else if ev.tool_name == "web_fetch" {
+                    "WebFetch"
+                } else {
+                    ev.canonical.clone()
+                }
+                return .Ok(PEvent {
+                    agent: ev.agent.clone(),
+                    cwd: ev.cwd.clone(),
+                    tool_name: ev.tool_name.clone(),
+                    canonical,
+                    input: ev.input.clone(),
+                    agent_id: ev.agent_id.clone(),
+                    agent_type: ev.agent_type.clone(),
+                })
+            },
+            .Err { label, message } => return .Err { label, message },
+        }
+    }
+    if agent == "zcode" {
+        let tn = ptu_field_js(root, "tool_name")
+        let prefix = if tn.starts_with("mcp__plugin_context-mode_context-mode__") {
+            "mcp__plugin_context-mode_context-mode__"
+        } else {
+            "mcp__context-mode__"
+        }
+        return ptu_decode_claude_shape("zcode", root, prefix, false)
+    }
+    if agent == "gemini" {
+        let name = ptu_field_js(root, "tool_name")
+        let canonical = ptu_gemini_canonical(name.clone(), root)
+        let input = ptu_gemini_input(root, name.clone())
+        return .Ok(PEvent {
+            agent: "gemini",
+            cwd: ptu_field_js(root, "cwd"),
+            tool_name: name,
+            canonical,
+            input,
+            agent_id: Option.None,
+            agent_type: Option.None,
+        })
+    }
+    if agent == "copilot-cli" {
+        let evname = match ptu_copilot_event(root) {
+            .Some(v) => v,
+            .None => "",
+        }
+        let snake = evname == "PreToolUse"
+        let tool_name = if snake {
+            ptu_field_js(root, "tool_name")
+        } else {
+            ptu_field_js(root, "toolName")
+        }
+        let args_key = if snake { "tool_input" } else { "toolArgs" }
+        let canonical = if tool_name.starts_with("context-mode-") {
+            pt_str_slice(tool_name.clone(), "context-mode-".len(), tool_name.len())
+        } else if tool_name == "bash" || tool_name == "powershell" {
+            "Bash"
+        } else {
+            tool_name.clone()
+        }
+        let input = ptu_read_args_with_view(root, tool_name.clone(), args_key, true)
+        return .Ok(PEvent {
+            agent: "copilot-cli",
+            cwd: ptu_field_js(root, "cwd"),
+            tool_name,
+            canonical,
+            input,
+            agent_id: Option.None,
+            agent_type: Option.None,
+        })
+    }
+    if agent == "vscode" {
+        let snake = !ptu_has(root, "hookEventName") && ptu_has(root, "hook_event_name")
+        if snake {
+            let tn = ptu_field_js(root, "tool_name")
+            let canonical = ptu_vscode_canonical(tn.clone())
+            let input = ptu_vscode_args(root, tn.clone(), canonical.clone(), "tool_input")
+            return .Ok(PEvent {
+                agent: "vscode",
+                cwd: ptu_field_js(root, "cwd"),
+                tool_name: tn,
+                canonical,
+                input,
+                agent_id: Option.None,
+                agent_type: Option.None,
+            })
+        }
+        let tn = ptu_field_js(root, "toolName")
+        let canonical = ptu_vscode_canonical(tn.clone())
+        let input = ptu_vscode_args(root, tn.clone(), canonical.clone(), "toolArgs")
+        return .Ok(PEvent {
+            agent: "vscode",
+            cwd: ptu_field_js(root, "cwd"),
+            tool_name: tn,
+            canonical,
+            input,
+            agent_id: Option.None,
+            agent_type: Option.None,
+        })
+    }
+    if agent == "kiro" {
+        let name = ptu_field_js(root, "tool_name")
+        let canonical = ptu_kiro_canonical(name.clone())
+        let input = ptu_input_object(root, "tool_input")
+        return .Ok(PEvent {
+            agent: "kiro",
+            cwd: ptu_field_js(root, "cwd"),
+            tool_name: name,
+            canonical,
+            input,
+            agent_id: Option.None,
+            agent_type: Option.None,
+        })
+    }
+    .Err { label: "Error", message: "unknown agent" }
+}
+
+fn ptu_native_shell_has(agent: str, name: str) -> bool {
+    if agent == "claude-code" {
+        return name == "Bash" || name == "PowerShell"
+    }
+    if agent == "codex" {
+        return name == "Bash"
+    }
+    if agent == "gemini" {
+        return name == "run_shell_command"
+    }
+    if agent == "qwen" {
+        return name == "run_shell_command" || name == "Shell"
+    }
+    if agent == "copilot-cli" {
+        return name == "bash" || name == "powershell"
+    }
+    if agent == "vscode" {
+        return name == "run_in_terminal" || name == "runTerminalCommand" || name == "bash" || name == "powershell"
+    }
+    if agent == "kiro" {
+        return name == "execute_bash" || name == "execute_pwsh" || name == "shell"
+    }
+    if agent == "zcode" {
+        return name == "Bash"
+    }
+    false
+}
+
+fn ptu_is_shell(agent: str, tool_name: str, canonical: str) -> bool {
+    canonical == "Bash" || ptu_native_shell_has(agent, tool_name)
+}
+
+fn ptu_has_replace(agent: str) -> bool {
+    agent == "claude-code" || agent == "gemini" || agent == "copilot-cli" || agent == "pi" || agent == "opencode" || agent == "omp"
+}
+
+fn ptu_json_string_array(items: Vec<str>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('[')
+    let i: u64 = 0
+    while i < items.len() {
+        if i > 0 {
+            b.push_byte(',')
+        }
+        b.push_str(pt_js_quote(items[i].clone()))
+        i += 1
+    }
+    b.push_byte(']')
+    b.to_str() ?? ""
+}
+
+fn ptu_case_b(agent: str, ev: PEvent, d0: PDecision, rules: Option<PUserRules>) -> PDecision needs { std.sys.Process } {
+    if !ptu_is_shell(agent, ev.tool_name.clone(), ev.canonical.clone()) {
+        return d0.clone()
+    }
+    if pd_is_user_policy_deny(d0.reason.clone(), agent) {
+        return d0.clone()
+    }
+    let command = match ev.input.command {
+        .Some(v) => v,
+        .None => return d0.clone(),
+    }
+    let sibling = binary_sibling("run.mjs")
+    let wrapper_path = match sibling {
+        .Some(p) => p,
+        .None => "",
+    }
+    let wrapper = std.text.concat("\"", std.text.concat(wrapper_path, "\""))
+    let deny_json = match rules {
+        .Some(r) => ptu_json_string_array(r.deny.clone()),
+        .None => "[]",
+    }
+    let desc = match ev.input.description {
+        .Some(v) => v,
+        .None => "",
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("node ")
+    b.push_str(wrapper)
+    b.push_byte(' ')
+    b.push_str(pt_b64url(command))
+    b.push_byte(' ')
+    b.push_str(pt_b64url(deny_json))
+    b.push_byte(' ')
+    b.push_str(pt_b64url(desc))
+    PDecision { kind: .Deny, reason: PTU_RUN_DENY, rewritten: Option.Some(b.to_str() ?? "") }
+}
+
+fn ptu_adjust_subagent(agent: str, ev: PEvent, project: PProject, decision0: PDecision, rules: Option<PUserRules>) -> PDecision needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if decision0.kind is .Deny && pd_is_subagent_call(ev.agent_id.clone()) && !pd_is_user_policy_deny(decision0.reason.clone(), agent) {
+        let set = tool_set_for_agent_type(agent, project.worktree.clone(), ev.agent_id.clone(), ev.agent_type.clone())
+        let subcase = pick_subagent_case(agent, set.clone())
+        let has_set = match set {
+            .Some(_) => true,
+            .None => false,
+        }
+        let runs = has_set || match ev.agent_type {
+            .Some(t) => t != "" && ptu_has_replace(agent),
+            .None => false,
+        }
+        if subcase is .B && ptu_is_shell(agent, ev.tool_name.clone(), ev.canonical.clone()) {
+            return ptu_case_b(agent, ev, decision0, rules)
+        }
+        if !(subcase is .A) && runs {
+            return pd_allow()
+        }
+    }
+    decision0.clone()
+}
+
+fn ptu_allow() -> Answer {
+    Answer { stdout: "", stderr: "", exit_code: 0u8 }
+}
+
+fn ptu_reason_final(d: PDecision) -> str {
+    match d.rewritten {
+        .Some(w) => std.text.concat(std.text.concat(w, "\n"), d.reason.clone()),
+        .None => d.reason.clone(),
+    }
+}
+
+fn ptu_encode(agent: str, d: PDecision) -> Answer {
+    let kind = encode_kind(agent)
+    if kind is .Kiro {
+        if d.kind is .Deny {
+            return Answer { stdout: "", stderr: ptu_reason_final(d), exit_code: 2u8 }
+        }
+        return ptu_allow()
+    }
+    if d.kind is .Allow {
+        return ptu_allow()
+    }
+    let reason = if d.kind is .Ask { d.reason.clone() } else { ptu_reason_final(d) }
+    if kind is .Gemini {
+        if d.kind is .Ask {
+            return ptu_allow()
+        }
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"decision\":\"deny\",\"reason\":")
+        b.push_str(pt_js_quote(reason))
+        b.push_byte('}')
+        return Answer { stdout: b.to_str() ?? "", stderr: "", exit_code: 0u8 }
+    }
+    if kind is .Copilot {
+        if d.kind is .Ask {
+            return ptu_allow()
+        }
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"permissionDecision\":\"deny\",\"permissionDecisionReason\":")
+        b.push_str(pt_js_quote(reason))
+        b.push_byte('}')
+        return Answer { stdout: b.to_str() ?? "", stderr: "", exit_code: 0u8 }
+    }
+    // Claude-shape rows: claude-code, codex, qwen, vscode, zcode.
+    let word = if d.kind is .Ask { "ask" } else { "deny" }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"")
+    b.push_str(word)
+    b.push_str("\",\"permissionDecisionReason\":")
+    b.push_str(pt_js_quote(reason))
+    b.push_str("}}")
+    Answer { stdout: b.to_str() ?? "", stderr: "", exit_code: 0u8 }
+}
+
+fn ptu_project_source(agent: str) -> str {
+    if agent == "claude-code" {
+        return "env:CLAUDE_PROJECT_DIR"
+    }
+    if agent == "codex" || agent == "copilot-cli" || agent == "kiro" {
+        return "arg:--agent+cwd"
+    }
+    if agent == "vscode" {
+        return "arg:workspaceFolder"
+    }
+    "spawn-cwd"
+}
+
+fn ptu_project_dir(agent: str, ev_cwd: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if agent == "claude-code" {
+        match env_nonempty("CLAUDE_PROJECT_DIR") {
+            .Some(v) => return v,
+            .None => if ev_cwd != "" { return ev_cwd.clone() } else { return pt_cwd() },
+        }
+    }
+    ev_cwd.clone()
+}
+
+fn ptu_fault(agent: str, root: std.json.Cursor, stage: str, label: str, message: str, line: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let _logged = log_hook_error(HookLog { agent: agent.clone(), stage: stage.clone(), label: label.clone(), message: message.clone() })
+    std.sys.Stdio.eprintln(line)
+    let raw_opt: Option<std.json.Cursor> = Option.Some(root)
+    let ans = failure_answer(agent, raw_opt, label)
+    emit_answer(ans)
+    ans.exit_code
+}
+
+pub fn ptu_handle(agent: str, root: std.json.Cursor) -> Option<u8> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !ptu_supported(agent) {
+        return Option.None
+    }
+    if !ptu_is_pre_event(agent, root) {
+        return Option.None
+    }
+    let decoded = ptu_decode(agent, root)
+    let ev = match decoded {
+        .Ok(v) => v,
+        .Err { label, message } => {
+            let line = std.text.concat("hooks: decode failed: ", message.clone())
+            return Option.Some(ptu_fault(agent, root, "decode", label, message, line))
+        },
+    }
+    let project = match resolve_project(agent, ev.cwd.clone()) {
+        .Ok(p) => p,
+        .NoProject => {
+            let kind = ptu_project_source(agent)
+            let message = std.text.concat(std.text.concat(std.text.concat("Project source ", kind), " is missing. Fix: run ctx_doctor."), "")
+            let line = std.text.concat(std.text.concat("hooks: no project: NO_PROJECT ", message.clone()), "")
+            return Option.Some(ptu_fault(agent, root, "project", "NO_PROJECT", message, line))
+        },
+        .NoGitDir => {
+            let dir = ptu_project_dir(agent, ev.cwd.clone())
+            let message = std.text.concat(std.text.concat(std.text.concat("No git repository at ", dir), ". Fix: run context-mode inside a git repository."), "")
+            let line = std.text.concat(std.text.concat("hooks: no project: NO_GIT_DIR ", message.clone()), "")
+            return Option.Some(ptu_fault(agent, root, "project", "NO_GIT_DIR", message, line))
+        },
+        .Error => {
+            let message = "project resolution failed"
+            let line = std.text.concat("hooks: no project: ERROR ", message)
+            return Option.Some(ptu_fault(agent, root, "project", "Error", message, line))
+        },
+    }
+    let rules = read_user_rules(project.worktree.clone(), agent)
+    let decision0 = pd_decide(agent, ev.cwd.clone(), ev.canonical.clone(), ev.input.clone(), rules, project.clone(), ev.agent_id.clone())
+    let decision = ptu_adjust_subagent(agent, ev, project, decision0, rules)
+    let ans = ptu_encode(agent, decision)
+    emit_answer(ans)
+    Option.Some(ans.exit_code)
+}

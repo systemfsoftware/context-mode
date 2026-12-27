@@ -1,6 +1,6 @@
 namespace context_mode_hook
 
-fn hook_beside_binary() -> Option<str> needs { std.sys.Process } {
+pub fn binary_sibling(file_name: str) -> Option<str> needs { std.sys.Process } {
     let r: Result<str, std.sys.IoError> = try std.sys.Process.self_path()
     let selfp = match r {
         .Ok(p) => p,
@@ -11,7 +11,11 @@ fn hook_beside_binary() -> Option<str> needs { std.sys.Process } {
     } catch {
         std.NotFound { .. } => return .None,
     }
-    .Some(std.path.join(parent, "hook.mjs"))
+    Option.Some(std.path.join(parent, file_name))
+}
+
+fn hook_beside_binary() -> Option<str> needs { std.sys.Process } {
+    binary_sibling("hook.mjs")
 }
 
 fn error_message(rc: i32) -> str needs { Shim } {
@@ -52,6 +56,13 @@ pub fn stdin_failure(agent: str, message: str) -> u8
 
 pub fn forward(args: Args, bytes: [u8], raw: Option<std.json.Cursor>) -> u8
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Shim } {
+    match raw {
+        .Some(root) => match ptu_handle(args.agent.clone(), root) {
+            .Some(code) => return code,
+            .None => {},
+        },
+        .None => {},
+    }
     let hook_path = match hook_beside_binary() {
         .Some(p) => p,
         .None => return fail_forward(args.agent, raw, "cannot locate hook.mjs beside the hook binary"),

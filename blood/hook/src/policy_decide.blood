@@ -1,0 +1,916 @@
+namespace context_mode_hook
+
+// PreToolUse decision: user rules, WebFetch, shell/PS dumps, Read and size guesses.
+// Port of src/core/policy/decide.ts.
+
+@derive(Copy, Eq)
+pub enum PDecisionKind {
+    Allow,
+    Ask,
+    Deny,
+}
+
+pub struct PDecision {
+    pub kind: PDecisionKind
+    pub reason: str
+    pub rewritten: Option<str>
+}
+
+pub struct PInput {
+    pub command: Option<str>
+    pub description: Option<str>
+    pub url: str
+    pub file: Option<str>
+    pub code: Option<str>
+    pub language: Option<str>
+    pub read_path: Option<str>
+    pub read_many: Vec<str>
+    pub offset_present: bool
+    pub limit_present: bool
+    pub batch_commands: Vec<str>
+}
+
+const PD_USER_DENY_REASON_PREFIX: str = "Blocked by security policy: matches deny pattern "
+const PD_USER_ASK_REASON_PREFIX: str = "context-mode: this call matches your ask rule "
+const PD_POLICY_UNREADABLE_LINE: str = "context-mode: your deny rules could not be read. Fix: run ctx_doctor."
+const PD_POLICY_UNREADABLE_WARNING: str = "context-mode: your deny rules could not be read, so they are not applied. Fix: run ctx_doctor."
+const PD_PARSE_ERROR_DENY_LINE: str = "context-mode: could not parse this command; it may be blocked by your own rules. Run it through ctx_execute instead."
+const PD_REQUIRE_SECURITY_ENV: str = "CONTEXT_MODE_REQUIRE_SECURITY"
+const PD_COMMAND_STARTS: str = ";&|(`\n\r"
+const PD_DENY_PREFIX: str = "context-mode: "
+const PD_DENY_WHAT_CURL: str = "This curl/wget call"
+const PD_DENY_WHAT_HTTP: str = "This inline HTTP call"
+const PD_DENY_WHAT_BUILD: str = "This build command"
+const PD_DENY_WHAT_WEBFETCH: str = "WebFetch"
+const PD_DENY_WHAT_SUFFIX: str = " sends its body into the conversation."
+const PD_DENY_RUN_HERE_LINE: str = "Run it here instead; the full output is indexed and only the part that matches your intent comes back."
+const PD_DENY_TOOL_LABEL: str = "Tool: "
+const PD_DENY_INTENT_DEFAULT: str = "state what you need"
+const PD_DENY_WEBFETCH_JOIN: str = ", then "
+const PD_READ_DENY_TEMPLATE: str = "context-mode: {size}-byte file, over the one-read limit. Run ctx_execute(language, code, file=\"{path}\") and print only the answer."
+const PD_READ_DENY_RANGE_TEMPLATE: str = "context-mode: {size}-byte file, over the one-read limit. Read \"{path}\" in parts with offset and limit, or sed -n '1,200p'."
+
+pub fn pd_allow() -> PDecision {
+    PDecision { kind: .Allow, reason: "", rewritten: .None }
+}
+
+pub fn pd_deny(reason: str) -> PDecision {
+    PDecision { kind: .Deny, reason: reason.clone(), rewritten: .None }
+}
+
+pub fn pd_ask(reason: str) -> PDecision {
+    PDecision { kind: .Ask, reason: reason.clone(), rewritten: .None }
+}
+
+fn pd_own_str(s: str) -> str {
+    pt_str_slice(s, 0, s.len())
+}
+
+fn pd_str_field_opt(c: std.json.Cursor, key: str) -> Option<str> {
+    match pt_jc_field(c, key) {
+        .Some(v) => if pt_jc_is_str(v) {
+            match pt_jc_as_str(v) {
+                .Some(s) => .Some(pd_own_str(s)),
+                .None => .None,
+            }
+        } else {
+            .None
+        },
+        .None => .None,
+    }
+}
+
+fn pd_present_field(c: std.json.Cursor, key: str) -> bool {
+    match pt_jc_field(c, key) {
+        .Some(v) => !pt_jc_is_null(v),
+        .None => false,
+    }
+}
+
+pub fn pd_extract(url_override: Option<str>) -> PInput {
+    PInput {
+        command: .None,
+        description: .None,
+        url: "",
+        file: .None,
+        code: .None,
+        language: .None,
+        read_path: .None,
+        read_many: [],
+        offset_present: false,
+        limit_present: false,
+        batch_commands: [],
+    }
+}
+
+pub fn pd_extract_from(input: std.json.Cursor) -> PInput {
+    let command = pd_str_field_opt(input, "command")
+    let description = pd_str_field_opt(input, "description")
+    let url = match pd_str_field_opt(input, "url") {
+        .Some(v) => v,
+        .None => "",
+    }
+    let file = pd_str_field_opt(input, "file")
+    let code = pd_str_field_opt(input, "code")
+    let language = pd_str_field_opt(input, "language")
+    let read_path: Option<str> = .None
+    let pi: u64 = 0
+    while pi < PT_READ_PATH_KEYS.len() && read_path == .None {
+        match pt_jc_field(input, PT_READ_PATH_KEYS[pi]) {
+            .Some(v) => if pt_jc_is_str(v) {
+                match pt_jc_as_str(v) {
+                    .Some(s) => if s != "" {
+                        read_path = .Some(pd_own_str(s))
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        pi += 1
+    }
+    let read_many: Vec<str> = []
+    match pt_jc_field(input, "filePaths") {
+        .Some(v) => if pt_jc_is_arr(v) {
+            try {
+                let it = v
+                while (it.next_elem()?) is .Some(e) {
+                    if pt_jc_is_str(e) {
+                        let s = e.as_str()?
+                        if s != "" {
+                            read_many.push(pd_own_str(s))
+                        }
+                    }
+                }
+            } catch {
+                std.json.Bad { .. } => {}
+            }
+        },
+        .None => {},
+    }
+    let batch_commands: Vec<str> = []
+    match pt_jc_field(input, "commands") {
+        .Some(v) => if pt_jc_is_arr(v) {
+            try {
+                let it = v
+                while (it.next_elem()?) is .Some(e) {
+                    if pt_jc_is_str(e) {
+                        let s = e.as_str()?
+                        batch_commands.push(pd_own_str(s))
+                    }
+                }
+            } catch {
+                std.json.Bad { .. } => {}
+            }
+        },
+        .None => {},
+    }
+    PInput {
+        command,
+        description,
+        url,
+        file,
+        code,
+        language,
+        read_path,
+        read_many,
+        offset_present: pd_present_field(input, "offset"),
+        limit_present: pd_present_field(input, "limit"),
+        batch_commands,
+    }
+}
+
+fn pd_contains_str(list: [str], v: str) -> bool {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i] == v {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn pd_str_contains_list(list: Vec<str>, v: str) -> bool {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i] == v {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn pd_prefix_for(agent: str) -> str {
+    tool_prefix(agent)
+}
+
+pub fn pd_with_prefix(line: str, agent: str) -> str {
+    prefix_tool_names(line.clone(), tool_prefix(agent))
+}
+
+pub fn pd_is_user_policy_deny(reason: str, agent: str) -> bool {
+    if reason.starts_with(PD_USER_DENY_REASON_PREFIX) {
+        return true
+    }
+    if reason == pd_with_prefix(PD_POLICY_UNREADABLE_LINE, agent) {
+        return true
+    }
+    reason == pd_with_prefix(PD_PARSE_ERROR_DENY_LINE, agent)
+}
+
+fn pd_is_shell_language(lang: Option<str>) -> bool {
+    let language = match lang {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let name0 = std.text.lower(language)
+    let mut_slash: i64 = -1
+    match pt_rfind_opt(name0.clone(), "/") {
+        .Some(v) => if v.to_i64() > mut_slash {
+            mut_slash = v.to_i64()
+        },
+        .None => {},
+    }
+    match pt_rfind_opt(name0.clone(), "\\") {
+        .Some(v) => if v.to_i64() > mut_slash {
+            mut_slash = v.to_i64()
+        },
+        .None => {},
+    }
+    let name1 = if mut_slash >= 0 {
+        pt_str_slice(name0, mut_slash.to_u64() + 1, name0.len())
+    } else {
+        name0
+    }
+    let name = if name1.ends_with(".exe") {
+        pt_str_slice(name1, 0, name1.len() - 4)
+    } else {
+        name1
+    }
+    name == "shell" || name == "sh" || name == "bash" || name == "zsh" || name == "dash" || name == "ksh" || name == "fish"
+}
+
+fn pd_user_deny_hit(canonical: str, input: PInput, cwd: str, rules: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if rules.len() == 0 {
+        return .None
+    }
+    if canonical == "Bash" {
+        return match input.command {
+            .Some(cmd) => matches_any_deny_pattern(cmd, rules, "Bash", .None),
+            .None => .None,
+        }
+    }
+    if canonical == "Read" {
+        match input.read_path {
+            .Some(p) => {
+                let abs = pt_path_resolve(cwd, p)
+                match matches_any_deny_pattern(abs, rules, "Read", .Some(cwd.clone())) {
+                    .Some(h) => return .Some(h),
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        let i: u64 = 0
+        while i < input.read_many.len() {
+            let abs = pt_path_resolve(cwd, input.read_many[i])
+            match matches_any_deny_pattern(abs, rules, "Read", .Some(cwd.clone())) {
+                .Some(h) => return .Some(h),
+                .None => {},
+            }
+            i += 1
+        }
+        return .None
+    }
+    if canonical == "ctx_execute" {
+        match input.file {
+            .Some(f) => if f != "" {
+                let abs = pt_path_resolve(cwd, f)
+                match matches_any_deny_pattern(abs, rules, "Read", .Some(cwd.clone())) {
+                    .Some(h) => return .Some(h),
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        match input.code {
+            .Some(code) => if pd_is_shell_language(input.language.clone()) {
+                return pd_shell_hit(code, rules)
+            } else {
+                return matches_any_deny_pattern(code, rules, "Bash", .None)
+            },
+            .None => return .None,
+        }
+    }
+    if canonical == "ctx_batch" {
+        let i: u64 = 0
+        while i < input.batch_commands.len() {
+            match pd_shell_hit(input.batch_commands[i], rules) {
+                .Some(h) => return .Some(h),
+                .None => {},
+            }
+            i += 1
+        }
+        return .None
+    }
+    .None
+}
+
+fn pd_shell_hit(cmd: str, rules: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    match matches_any_deny_pattern(cmd.clone(), rules.clone(), "Bash", .None) {
+        .Some(h) => return .Some(h),
+        .None => {},
+    }
+    let parsed = pt_parse_shell(cmd)
+    if !parsed.ok {
+        return pd_could_match_rule(cmd, rules)
+    }
+    let cmds = pt_unwrap(parsed.commands)
+    let i: u64 = 0
+    while i < cmds.len() {
+        match pd_segment_hit(cmds[i], rules.clone()) {
+            .Some(h) => return .Some(h),
+            .None => {},
+        }
+        i += 1
+    }
+    .None
+}
+
+fn pd_segment_hit(c: PSimple, rules: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if rules.len() == 0 {
+        return .None
+    }
+    let joined = std.text.concat(c.argv0.clone(), "")
+    let j = std.bytes.Bytes.new()
+    j.push_str(c.argv0)
+    let i: u64 = 0
+    while i < c.args.len() {
+        j.push_byte(' ')
+        j.push_str(c.args[i])
+        i += 1
+    }
+    let argvtext = j.to_str() ?? ""
+    match matches_any_deny_pattern(argvtext, rules.clone(), "Bash", .None) {
+        .Some(h) => return .Some(h),
+        .None => {},
+    }
+    matches_any_deny_pattern(c.raw, rules, "Bash", .None)
+}
+
+fn pd_starts_has_char(set: str, c: u8) -> bool {
+    let i: u64 = 0
+    while i < set.len() {
+        if set.byte(i) == c {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn pd_is_js_ws_byte(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0b || c == 0x0c
+}
+
+fn pd_could_match_rule(text: str, rules: Vec<str>) -> Option<str> {
+    if rules.len() == 0 {
+        return .None
+    }
+    let from: Vec<u8> = []
+    let z: u64 = 0
+    while z <= text.len() {
+        from.push(0)
+        z += 1
+    }
+    let pending = false
+    let k: u64 = 0
+    while k <= text.len() {
+        if k == 0 || pd_starts_has_char(PD_COMMAND_STARTS, text.byte(k - 1)) {
+            pending = true
+        }
+        if pending && (k == text.len() || !pd_is_js_ws_byte(text.byte(k))) {
+            from[k] = 1
+            pending = false
+        }
+        k += 1
+    }
+    deny_pattern_from_any(text, rules, from)
+}
+
+fn pd_could_match(text: str, rules: Vec<str>) -> bool {
+    match pd_could_match_rule(text, rules) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+fn pd_web_fetch(input: PInput, agent: str) -> PDecision {
+    let url = input.url
+    if pt_never_denied(url.clone()) {
+        pd_allow()
+    } else {
+        pd_deny(pd_deny_message("webfetch", url, agent, .None))
+    }
+}
+
+pub fn pd_deny_message(kind: str, match_text: str, agent: str, intent: Option<str>) -> str {
+    let prefix = tool_prefix(agent)
+    let web = kind == "webfetch"
+    let tool = if web {
+        std.text.concat(std.text.concat(std.text.concat(prefix.clone(), "ctx_index"), PD_DENY_WEBFETCH_JOIN), std.text.concat(prefix, "ctx_search"))
+    } else {
+        std.text.concat(prefix, "ctx_execute")
+    }
+    let what = if kind == "webfetch" {
+        PD_DENY_WHAT_WEBFETCH
+    } else if kind == "curl" {
+        PD_DENY_WHAT_CURL
+    } else if kind == "http" {
+        PD_DENY_WHAT_HTTP
+    } else {
+        PD_DENY_WHAT_BUILD
+    }
+    let call = if web {
+        std.text.concat("{\"url\":", std.text.concat(pt_js_quote(match_text), "}"))
+    } else {
+        let it = match intent {
+            .Some(v) => v,
+            .None => PD_DENY_INTENT_DEFAULT,
+        }
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"language\":\"shell\",\"code\":")
+        b.push_str(pt_js_quote(match_text))
+        b.push_str(",\"intent\":")
+        b.push_str(pt_js_quote(it))
+        b.push_byte('}')
+        b.to_str() ?? ""
+    }
+    let first = std.text.concat(std.text.concat(PD_DENY_PREFIX, what), PD_DENY_WHAT_SUFFIX)
+    let tool_line = std.text.concat(PD_DENY_TOOL_LABEL, tool)
+    let b = std.bytes.Bytes.new()
+    b.push_str(first)
+    b.push_byte('\n')
+    b.push_str(PD_DENY_RUN_HERE_LINE)
+    b.push_byte('\n')
+    b.push_str(tool_line)
+    b.push_byte('\n')
+    b.push_str(call)
+    b.to_str() ?? ""
+}
+
+fn pd_read_deny_message(path: str, size: u64, prefix: str) -> str {
+    let t0 = prefix_tool_names(PD_READ_DENY_TEMPLATE, prefix)
+    let t1 = std.text.replace(t0, "{size}", std.text.show(size))
+    std.text.replace(t1, "{path}", path)
+}
+
+fn pd_read_deny_range_message(path: str, size: u64) -> str {
+    let t1 = std.text.replace(PD_READ_DENY_RANGE_TEMPLATE, "{size}", std.text.show(size))
+    std.text.replace(t1, "{path}", path)
+}
+
+fn pd_find_char_from_local(s: str, ch: u8, from: u64) -> Option<u64> {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == ch {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn pd_find_from_local(s: str, needle: str, from: u64) -> Option<u64> {
+    let r: Option<u64> = try {
+        .Some(s.find_from(needle, from)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    r
+}
+
+fn pd_all_digits(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if !(c >= '0' && c <= '9') {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn pd_count_flag(a: str) -> i64 {
+    if a == "-n" || a == "-c" || a == "--lines" || a == "--bytes" {
+        return 1
+    }
+    if a.starts_with("--lines=") || a.starts_with("--bytes=") {
+        return 0
+    }
+    if a.starts_with("-n") || a.starts_with("-c") {
+        return 0
+    }
+    if a.starts_with("-") && pd_all_digits(pt_str_slice(a, 1, a.len())) {
+        return 0
+    }
+    -1
+}
+
+/// 1 = range, 2 = all, 0 = not a sed dump.
+fn pd_sed_script(script: str) -> i32 {
+    if script == "p" {
+        return 2
+    }
+    if !script.ends_with("p") {
+        return 0
+    }
+    let body = pt_str_slice(script, 0, script.len() - 1)
+    match pt_find_opt(body, ",") {
+        .None => if pd_all_digits(body) { 1 } else { 0 },
+        .Some(comma) => {
+            let left = pt_str_slice(body, 0, comma)
+            let right = pt_str_slice(body, comma + 1, body.len())
+            if pd_all_digits(left) && pd_all_digits(right) { 1 } else { 0 }
+        },
+    }
+}
+
+struct PDumpTarget {
+    file: str
+    bounded: bool
+}
+
+fn pd_dump_target(name: str, args: Vec<str>) -> Option<PDumpTarget> {
+    let files: Vec<str> = []
+    let bounded = false
+    let quiet_sed = false
+    let script_set = false
+    let script = ""
+    let k: u64 = 0
+    while k < args.len() {
+        let a = args[k]
+        if name == "head" || name == "tail" {
+            let skip = pd_count_flag(a)
+            if skip >= 0 {
+                bounded = true
+                k += skip.to_u64() + 1
+                continue
+            }
+        }
+        if name == "sed" && (a == "-n" || a == "--quiet" || a == "--silent") {
+            quiet_sed = true
+            k += 1
+            continue
+        }
+        if name == "sed" && (a == "-e" || a == "--expression") {
+            if k + 1 < args.len() {
+                script = args[k + 1].clone()
+                script_set = true
+            }
+            k += 2
+            continue
+        }
+        if a.starts_with("-") && a != "-" {
+            k += 1
+            continue
+        }
+        files.push(a.clone())
+        k += 1
+    }
+    let skip_files: u64 = 0
+    if name == "sed" {
+        if !quiet_sed {
+            return .None
+        }
+        if !script_set {
+            if files.len() == 0 {
+                return .None
+            }
+            script = files[0].clone()
+            skip_files = 1
+        }
+        let kind = pd_sed_script(script)
+        if kind == 0 {
+            return .None
+        }
+        bounded = kind == 1
+    }
+    let mut_skip = skip_files
+    if name == "jq" {
+        if files.len() == 0 {
+            return .None
+        }
+        if files[0] != "." {
+            return .None
+        }
+        mut_skip = 1
+    }
+    if files.len() - mut_skip == 1 && files[mut_skip] != "-" {
+        return .Some(PDumpTarget { file: files[mut_skip].clone(), bounded })
+    }
+    .None
+}
+
+fn pd_has_replace(agent: str) -> bool {
+    agent == "claude-code" || agent == "gemini" || agent == "copilot-cli" || agent == "pi" || agent == "opencode" || agent == "omp"
+}
+
+fn pd_dump_runs_then_replaces(agent: str) -> bool {
+    (agent == "claude-code" || agent == "copilot-cli" || agent == "pi" || agent == "omp") && pd_has_replace(agent)
+}
+
+fn pd_has_native_read(agent: str) -> bool {
+    agent == "claude-code" || agent == "gemini" || agent == "qwen" || agent == "vscode" || agent == "zcode"
+}
+
+pub fn pd_is_subagent_call(agent_id: Option<str>) -> bool {
+    match agent_id {
+        .Some(v) => v != "",
+        .None => false,
+    }
+}
+
+fn pd_big_deny(agent: str, cwd: str, p: str, size: u64, project: PProject) -> Option<PDecision> needs { std.sys.Env, std.sys.Fs } {
+    if size <= PT_OUTPUT_CAP || pt_is_own_file(agent, cwd, p) {
+        return .None
+    }
+    let abs = pt_path_resolve(cwd, p)
+    let prefix = tool_prefix(agent)
+    if execute_can_open(project, abs.clone()) {
+        return .Some(pd_deny(pd_read_deny_message(abs, size, prefix)))
+    }
+    .Some(pd_deny(pd_read_deny_range_message(abs, size)))
+}
+
+fn pd_read(agent: str, cwd: str, input: PInput, project: PProject) -> PDecision needs { std.sys.Env, std.sys.Fs } {
+    if !input.offset_present && !input.limit_present {
+        match input.read_path {
+            .Some(p) => {
+                let abs = pt_path_resolve(cwd, p.clone())
+                let size = pt_file_size(abs.clone())
+                if size > PT_OUTPUT_CAP && !is_media_read(agent, abs) {
+                    match pd_big_deny(agent, cwd, p, size, project.clone()) {
+                        .Some(d) => return d,
+                        .None => {},
+                    }
+                }
+            },
+            .None => {},
+        }
+        let i: u64 = 0
+        while i < input.read_many.len() {
+            let p = input.read_many[i]
+            let abs = pt_path_resolve(cwd, p.clone())
+            let size = pt_file_size(abs.clone())
+            if size > PT_OUTPUT_CAP && !is_media_read(agent, abs) {
+                match pd_big_deny(agent, cwd, p.clone(), size, project.clone()) {
+                    .Some(d) => return d,
+                    .None => {},
+                }
+            }
+            i += 1
+        }
+    }
+    pd_allow()
+}
+
+fn pd_shell_dump(agent: str, cwd: str, cmds: Vec<PSimple>, project: PProject) -> Option<PDecision> needs { std.sys.Env, std.sys.Fs } {
+    if pd_has_native_read(agent) && pd_dump_runs_then_replaces(agent) {
+        return .None
+    }
+    let dir = cwd.clone()
+    let verdict: Option<PDecision> = .None
+    let i: u64 = 0
+    while i < cmds.len() {
+        let c = cmds[i]
+        let name = std.text.lower(c.argv0)
+        if name == "cd" && c.args.len() == 1 {
+            match c.inside_construct {
+                .None => {
+                    dir = pt_path_resolve(dir, c.args[0])
+                },
+                .Some(_) => {},
+            }
+        }
+        let mut_skip = c.redirects_to_file || c.ends_in_bounded_sink || c.pipes_out
+        match c.inside_construct {
+            .Some(_) => mut_skip = true,
+            .None => {},
+        }
+        if !mut_skip && (name == "cat" || name == "head" || name == "tail" || name == "sed" || name == "less" || name == "jq" || name == "bat" || name == "more") {
+            match pd_dump_target(name, c.args) {
+                .Some(d) => {
+                    if d.bounded {
+                        verdict = .Some(pd_allow())
+                    } else {
+                        let abs = pt_path_resolve(dir, d.file.clone())
+                        let size = pt_file_size(abs)
+                        match pd_big_deny(agent, dir, d.file, size, project.clone()) {
+                            .Some(big) => return .Some(big),
+                            .None => {},
+                        }
+                    }
+                },
+                .None => {},
+            }
+        }
+        i += 1
+    }
+    verdict
+}
+
+fn pd_ps_shell_dump(agent: str, cmd: str, cwd: str, project: PProject) -> Option<PDecision> needs { std.sys.Env, std.sys.Fs } {
+    if pd_has_native_read(agent) && pd_dump_runs_then_replaces(agent) {
+        return .None
+    }
+    let abs_paths = ps_dump_files(cmd, cwd.clone())
+    let i: u64 = 0
+    while i < abs_paths.len() {
+        let abs = abs_paths[i]
+        let size = pt_file_size(abs.clone())
+        match pd_big_deny(agent, cwd, abs, size, project.clone()) {
+            .Some(d) => return .Some(d),
+            .None => {},
+        }
+        i += 1
+    }
+    .None
+}
+
+fn pd_quiet(name: str, args: Vec<str>) -> bool {
+    let short = if name == "curl" { "s" } else { "q" }
+    let long = if name == "curl" { "--silent" } else { "--quiet" }
+    let silent = false
+    let k: u64 = 0
+    while k < args.len() {
+        let a = args[k]
+        if a == "--" {
+            break
+        }
+        if a == "-v" || a == "--verbose" || a == "--trace" || a == "--trace-ascii" {
+            return false
+        }
+        if a == "-D" && k + 1 < args.len() && args[k + 1] == "-" {
+            return false
+        }
+        if a == long || (a.starts_with("-") && !a.starts_with("--") && pd_find_char_from_local(a, short.byte(0), 1) != .None) {
+            silent = true
+        }
+        k += 1
+    }
+    silent
+}
+
+fn pd_body_reaches_output(name: str, c: PSimple) -> bool {
+    if c.redirects_to_file {
+        return !pd_quiet(name, c.args)
+    }
+    !c.ends_in_bounded_sink
+}
+
+fn pd_inline_http(raw: str) -> bool {
+    let low = std.text.lower(raw)
+    if low.contains("requests.get(") || low.contains("requests.post(") || low.contains("requests.put(")
+        || low.contains("http.get(") || low.contains("http.request(") {
+        return true
+    }
+    let needle = "fetch("
+    let mut_i: i64 = 0
+    match pd_find_from_local(low.clone(), needle, 0) {
+        .Some(v) => mut_i = v.to_i64(),
+        .None => return false,
+    }
+    while mut_i >= 0 {
+        let i = mut_i.to_u64()
+        let qpos = i + needle.len()
+        let q = if qpos < low.len() { low.byte(qpos) } else { 0 }
+        if q != 0 && (q == '\'' || q == '"' || q == '`') {
+            if pd_starts_with_at_byte(low.clone(), qpos + 1, "http") {
+                return true
+            }
+        }
+        match pd_find_from_local(low.clone(), needle, i + 1) {
+            .Some(v) => mut_i = v.to_i64(),
+            .None => mut_i = -1,
+        }
+    }
+    false
+}
+
+fn pd_starts_with_at_byte(s: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > s.len() {
+        return false
+    }
+    std.text.matches_at(s, at, needle)
+}
+
+fn pd_deny_kind(c: PSimple) -> Option<str> {
+    let name = std.text.lower(c.argv0)
+    if (name == "curl" || name == "wget") && pd_body_reaches_output(name.clone(), c.clone()) {
+        return .Some("curl")
+    }
+    if pd_inline_http(c.raw.clone()) {
+        return .Some("http")
+    }
+    if name == "gradlew" || name == "gradle" || name == "mvnw" || name == "mvn" || name == "sbt" {
+        return .Some("build")
+    }
+    .None
+}
+
+fn pd_bash(agent: str, cwd: str, input: PInput, rules: Vec<str>, project: PProject, agent_id: Option<str>) -> PDecision needs { std.sys.Env, std.sys.Fs } {
+    let cmd = match input.command {
+        .Some(v) => v,
+        .None => "",
+    }
+    let parsed = pt_parse_shell(cmd)
+    if !parsed.ok {
+        if pd_could_match(cmd, rules) {
+            return pd_deny(pd_with_prefix(PD_PARSE_ERROR_DENY_LINE, agent))
+        }
+        match pd_ps_shell_dump(agent, cmd, cwd, project) {
+            .Some(d) => return d,
+            .None => return pd_allow(),
+        }
+    }
+    let cmds = pt_unwrap(parsed.commands)
+    let i: u64 = 0
+    while i < cmds.len() {
+        match pd_segment_hit(cmds[i], rules.clone()) {
+            .Some(h) => return pd_deny(std.text.concat(PD_USER_DENY_REASON_PREFIX, h)),
+            .None => {},
+        }
+        i += 1
+    }
+    if !pd_has_replace(agent) || pd_is_subagent_call(agent_id) {
+        let j: u64 = 0
+        while j < cmds.len() {
+            match pd_deny_kind(cmds[j]) {
+                .Some(kind) => return pd_deny(pd_deny_message(kind, cmd, agent, input.description.clone())),
+                .None => {},
+            }
+            j += 1
+        }
+    }
+    match pd_shell_dump(agent, cwd.clone(), cmds, project.clone()) {
+        .Some(d) => return d,
+        .None => {},
+    }
+    match pd_ps_shell_dump(agent, cmd, cwd, project) {
+        .Some(d) => return d,
+        .None => {},
+    }
+    pd_allow()
+}
+
+pub fn pd_decide(agent: str, cwd: str, canonical: str, input: PInput, rules_opt: Option<PUserRules>, project: PProject, agent_id: Option<str>) -> PDecision needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let rules_deny: Vec<str> = []
+    let rules_ask: Vec<str> = []
+    match rules_opt {
+        .Some(r) => {
+            let i: u64 = 0
+            while i < r.deny.len() {
+                rules_deny.push(r.deny[i].clone())
+                i += 1
+            }
+            let j: u64 = 0
+            while j < r.ask.len() {
+                rules_ask.push(r.ask[j].clone())
+                j += 1
+            }
+        },
+        .None => {
+            if env_nonempty(PD_REQUIRE_SECURITY_ENV) == .Some("1") {
+                return pd_deny(pd_with_prefix(PD_POLICY_UNREADABLE_LINE, agent))
+            }
+            std.sys.Stdio.eprintln(PD_POLICY_UNREADABLE_WARNING)
+        },
+    }
+    match pd_user_deny_hit(canonical.clone(), input.clone(), cwd.clone(), rules_deny) {
+        .Some(hit) => return pd_deny(std.text.concat(PD_USER_DENY_REASON_PREFIX, hit)),
+        .None => {},
+    }
+    if canonical == "ctx_execute" || canonical == "ctx_batch" {
+        match pd_user_deny_hit(canonical.clone(), input.clone(), cwd.clone(), rules_ask) {
+            .Some(hit) => return pd_ask(std.text.concat(PD_USER_ASK_REASON_PREFIX, hit)),
+            .None => {},
+        }
+    }
+    if canonical == "WebFetch" {
+        return pd_web_fetch(input, agent)
+    }
+    if canonical == "Bash" {
+        return pd_bash(agent, cwd, input, rules_deny, project, agent_id)
+    }
+    if canonical == "Read" {
+        return pd_read(agent, cwd, input, project)
+    }
+    pd_allow()
+}
