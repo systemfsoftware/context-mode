@@ -1,0 +1,459 @@
+namespace context_mode_hook
+
+// User deny/ask rules: Claude settings files and the hand-written glob matcher.
+// Port of src/core/policy/user-deny.ts.
+
+pub struct PUserRules {
+    pub deny: Vec<str>
+    pub ask: Vec<str>
+}
+
+enum PFileDeny {
+    Absent,
+    Bad,
+    Ok { deny: Vec<str>, ask: Vec<str> }
+}
+
+fn pu_own(s: str) -> str {
+    pt_str_slice(s, 0, s.len())
+}
+
+fn pu_deny_files(project_dir: str, agent: str) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    if agent != "claude-code" {
+        return out
+    }
+    out.push(pt_join(pt_join(project_dir, ".claude"), "settings.local.json"))
+    out.push(pt_join(pt_join(project_dir, ".claude"), "settings.json"))
+    let user_dir: Option<str> = .None
+    match env_nonempty("CLAUDE_CONFIG_DIR") {
+        .Some(v) => {
+            user_dir = .Some(v)
+        },
+        .None => match home_dir() {
+            .Some(h) => user_dir = .Some(pt_join(h, ".claude")),
+            .None => {},
+        },
+    }
+    match user_dir {
+        .Some(d) => out.push(pt_join(d, "settings.json")),
+        .None => {},
+    }
+    out
+}
+
+fn pu_rule_list(v: Option<std.json.Cursor>) -> Option<Vec<str>> {
+    match v {
+        .None => .Some([]),
+        .Some(c) => {
+            if !pt_jc_is_arr(c) {
+                return .None
+            }
+            let out: Vec<str> = []
+            let ok = true
+            try {
+                let it = c
+                while (it.next_elem()?) is .Some(e) {
+                    if !pt_jc_is_str(e) {
+                        ok = false
+                        break
+                    }
+                    let s = e.as_str()?
+                    out.push(pu_own(s))
+                }
+            } catch {
+                std.json.Bad { .. } => {
+                    ok = false
+                }
+            }
+            if ok { .Some(out) } else { .None }
+        },
+    }
+}
+
+fn pu_read_one(file: str) -> PFileDeny needs { std.sys.Fs } {
+    if !pt_exists(file) {
+        return .Absent
+    }
+    let raw = match pt_read_text_lossy(file) {
+        .Some(v) => v,
+        .None => return .Bad,
+    }
+    let text = pt_host_text(raw)
+    let bs = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bs.view_of())
+    let parsed = true
+    try {
+        let scan = root
+        scan.skip_value()?
+        if !scan.at_end() {
+            parsed = false
+        }
+    } catch {
+        std.json.Bad { .. } => {
+            parsed = false
+        }
+    }
+    if !parsed || !pt_jc_is_obj(root) {
+        return .Bad
+    }
+    let perms = match pt_jc_field(root, "permissions") {
+        .None => return .Ok { deny: [], ask: [] },
+        .Some(p) => p,
+    }
+    if !pt_jc_is_obj(perms) {
+        return .Bad
+    }
+    let deny_opt = pu_rule_list(pt_jc_field(perms, "deny"))
+    let ask_opt = pu_rule_list(pt_jc_field(perms, "ask"))
+    match deny_opt {
+        .None => return .Bad,
+        .Some(deny) => match ask_opt {
+            .None => .Bad,
+            .Some(ask) => .Ok { deny, ask },
+        },
+    }
+}
+
+pub fn read_user_rules(project_dir: str, agent: str) -> Option<PUserRules> needs { std.sys.Fs, std.sys.Env } {
+    let files = pu_deny_files(project_dir, agent)
+    let deny: Vec<str> = []
+    let ask: Vec<str> = []
+    let i: u64 = 0
+    while i < files.len() {
+        let r = pu_read_one(files[i])
+        match r {
+            .Bad => return .None,
+            .Ok { deny: d, ask: a } => {
+                let di: u64 = 0
+                while di < d.len() {
+                    deny.push(d[di].clone())
+                    di += 1
+                }
+                let ai: u64 = 0
+                while ai < a.len() {
+                    ask.push(a[ai].clone())
+                    ai += 1
+                }
+            },
+            .Absent => {},
+        }
+        i += 1
+    }
+    .Some(PUserRules { deny, ask })
+}
+
+// ---- glob matcher (no regex) ----
+
+@derive(Copy, Eq)
+enum GlobKind {
+    Lit,
+    Any1,
+    Star,
+    Globstar,
+    GlobstarDir,
+}
+
+@derive(Copy)
+struct GlobTok {
+    kind: GlobKind
+    c: u8
+}
+
+struct PPattern {
+    tool: str
+    glob: str
+}
+
+fn pu_tokenize(glob: str, path: bool) -> Vec<GlobTok> {
+    let toks: Vec<GlobTok> = []
+    let i: u64 = 0
+    while i < glob.len() {
+        let c = glob.byte(i)
+        if c == '*' && path && i + 1 < glob.len() && glob.byte(i + 1) == '*' {
+            let dir = i + 2 < glob.len() && glob.byte(i + 2) == '/'
+            toks.push(GlobTok { kind: if dir { .GlobstarDir } else { .Globstar }, c: 0 })
+            i += if dir { 3 } else { 2 }
+            continue
+        }
+        if c == '*' {
+            let last_star = false
+            if toks.len() > 0 {
+                let last = toks[toks.len() - 1]
+                last_star = last.kind is .Star
+            }
+            if !last_star {
+                toks.push(GlobTok { kind: .Star, c: 0 })
+            }
+        } else if c == '?' {
+            toks.push(GlobTok { kind: .Any1, c: 0 })
+        } else {
+            toks.push(GlobTok { kind: .Lit, c })
+        }
+        i += 1
+    }
+    toks
+}
+
+fn pu_match_starts(toks: Vec<GlobTok>, text: str, path: bool, ends: Vec<u8>) -> Vec<u8> {
+    let n = text.len()
+    let next: Vec<u8> = []
+    let j0: u64 = 0
+    while j0 <= n {
+        if j0 < ends.len() {
+            next.push(ends[j0])
+        } else {
+            next.push(0)
+        }
+        j0 += 1
+    }
+    let cur: Vec<u8> = []
+    let z: u64 = 0
+    while z <= n {
+        cur.push(0)
+        z += 1
+    }
+    let ti: i64 = toks.len().to_i64() - 1
+    let mt_i = ti
+    while mt_i >= 0 {
+        let tok = toks[mt_i.to_u64()]
+        let acc = false
+        let jj: i64 = n.to_i64()
+        let mt_j = jj
+        while mt_j >= 0 {
+            let j = mt_j.to_u64()
+            let has = j < n
+            let ch = if has { text.byte(j) } else { 0 }
+            let val = false
+            match tok.kind {
+                .Lit => val = has && ch == tok.c && next[j + 1] == 1,
+                .Any1 => val = has && !(path && ch == '/') && next[j + 1] == 1,
+                .Star => {
+                    if next[j] == 1 {
+                        val = true
+                    } else if has && !(path && ch == '/') {
+                        val = cur[j + 1] == 1
+                    }
+                },
+                .Globstar => {
+                    if next[j] == 1 {
+                        val = true
+                    } else if has {
+                        val = cur[j + 1] == 1
+                    }
+                },
+                .GlobstarDir => {
+                    if has && ch == '/' && next[j + 1] == 1 {
+                        acc = true
+                    }
+                    val = next[j] == 1 || acc
+                },
+            }
+            cur[j] = if val { 1 } else { 0 }
+            mt_j -= 1
+        }
+        // swap cur and next
+        let tmp = next
+        next = cur
+        cur = tmp
+        mt_i -= 1
+    }
+    next
+}
+
+fn pu_glob_match(glob: str, text: str, path: bool) -> bool {
+    let toks = pu_tokenize(glob, path)
+    if toks.len() > 0 {
+        let first = toks[0]
+        let t0: u8 = if text.len() > 0 { text.byte(0) } else { 0 }
+        if first.kind is .Lit && t0 != first.c {
+            return false
+        }
+    }
+    let ends: Vec<u8> = []
+    let z: u64 = 0
+    while z < text.len() {
+        ends.push(0)
+        z += 1
+    }
+    ends.push(1)
+    pu_match_starts(toks, text, path, ends)[0] == 1
+}
+
+fn pu_parse_pattern(pattern: str) -> Option<PPattern> {
+    let open = pt_find_opt(pattern, "(")
+    if open == .None || pattern.len() == 0 || !pattern.ends_with(")") {
+        return .None
+    }
+    let open_pos = match open {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if open_pos < 1 {
+        return .None
+    }
+    let glob = pt_str_slice(pattern, open_pos + 1, pattern.len() - 1)
+    if glob == "" {
+        return .None
+    }
+    .Some(PPattern { tool: pt_str_slice(pattern, 0, open_pos), glob })
+}
+
+fn pu_command_starts(glob: str, text: str) -> Vec<u8> {
+    let n = text.len()
+    let ends: Vec<u8> = []
+    let z: u64 = 0
+    while z < n {
+        ends.push(0)
+        z += 1
+    }
+    ends.push(1)
+    if !glob.ends_with(":*") {
+        return pu_match_starts(pu_tokenize(glob, false), text, false, ends)
+    }
+    let k: u64 = 0
+    while k < n {
+        let c = text.byte(k)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            ends[k] = 1
+        }
+        k += 1
+    }
+    let body = pt_str_slice(glob, 0, glob.len() - 2)
+    pu_match_starts(pu_tokenize(body, false), text, false, ends)
+}
+
+fn pu_literals_present(glob: str, text: str) -> bool {
+    let body = if glob.ends_with(":*") {
+        pt_str_slice(glob, 0, glob.len() - 2)
+    } else {
+        glob.clone()
+    }
+    let run = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i <= body.len() {
+        let c: u8 = if i < body.len() { body.byte(i) } else { '*' }
+        if c != '*' && c != '?' {
+            run.push_byte(c)
+        } else {
+            let r = run.to_str() ?? ""
+            if r.len() > 0 && !text.contains(r) {
+                return false
+            }
+            run = std.bytes.Bytes.new()
+        }
+        i += 1
+    }
+    true
+}
+
+fn pu_match_command(glob: str, text: str) -> bool {
+    pu_literals_present(glob, text) && pu_command_starts(glob, text)[0] == 1
+}
+
+pub fn deny_pattern_from_any(text: str, patterns: Vec<str>, from: Vec<u8>) -> Option<str> {
+    let pi: u64 = 0
+    while pi < patterns.len() {
+        let pat = patterns[pi]
+        match pu_parse_pattern(pat) {
+            .Some(p) => {
+                if p.tool == "Bash" {
+                    let starts = pu_command_starts(p.glob, text)
+                    let j: u64 = 0
+                    while j <= text.len() {
+                        if j < from.len() && from[j] == 1 && j < starts.len() && starts[j] == 1 {
+                            return .Some(pat.clone())
+                        }
+                        j += 1
+                    }
+                }
+            },
+            .None => {},
+        }
+        pi += 1
+    }
+    .None
+}
+
+fn pu_to_slash(p: str) -> str {
+    p.clone()
+}
+
+fn pu_relative(base: str, target: str) -> str needs { std.sys.Fs } {
+    let b = pt_path_resolve("", base)
+    let t = pt_path_resolve("", target)
+    let bc = pt_components(b)
+    let tc = pt_components(t)
+    let kk: u64 = 0
+    while kk < bc.len() && kk < tc.len() && bc[kk] == tc[kk] {
+        kk += 1
+    }
+    let out = std.bytes.Bytes.new()
+    let first_flag = true
+    let i = kk
+    while i < bc.len() {
+        if !first_flag { out.push_byte('/') }
+        out.push_str("..")
+        first_flag = false
+        i += 1
+    }
+    let j = kk
+    while j < tc.len() {
+        if !first_flag { out.push_byte('/') }
+        out.push_str(tc[j])
+        first_flag = false
+        j += 1
+    }
+    out.to_str() ?? ""
+}
+
+fn pu_match_path(glob: str, abs_path: str, project_dir: Option<str>) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if glob.starts_with("./") {
+        let pd = match project_dir {
+            .Some(v) => v,
+            .None => return false,
+        }
+        let rel = pu_relative(pd, abs_path)
+        if rel == "" || rel == ".." || rel.starts_with("../") || pt_is_abs(rel) {
+            return false
+        }
+        return pu_glob_match(pt_str_slice(glob, 2, glob.len()), pu_to_slash(rel), true)
+    }
+    let target = pu_to_slash(abs_path)
+    if glob.starts_with("//") {
+        let g = pu_to_slash(pt_str_slice(glob, 1, glob.len()))
+        return pu_glob_match(g, target, true)
+    }
+    if glob.starts_with("~/") {
+        match home_dir() {
+            .Some(home) => {
+                let pat = std.text.concat(pu_to_slash(home), pt_str_slice(glob, 1, glob.len()))
+                return pu_glob_match(pat, target, true)
+            },
+            .None => return false,
+        }
+    }
+    pu_glob_match(pu_to_slash(glob), target, true)
+}
+
+pub fn matches_any_deny_pattern(text: str, patterns: Vec<str>, tool: str, project_dir: Option<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let i: u64 = 0
+    while i < patterns.len() {
+        let pat = patterns[i]
+        match pu_parse_pattern(pat) {
+            .Some(p) => if p.tool == tool {
+                let hit = if tool == "Read" {
+                    pu_match_path(p.glob, text, project_dir.clone())
+                } else {
+                    pu_match_command(p.glob, text)
+                }
+                if hit {
+                    return .Some(pat.clone())
+                }
+            },
+            .None => {},
+        }
+        i += 1
+    }
+    .None
+}

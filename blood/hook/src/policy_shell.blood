@@ -1,0 +1,768 @@
+namespace context_mode_hook
+
+// Keyboard-compatible shell lexer, a direct port of src/core/policy/lexer.ts.
+// Byte scans stop only at ASCII delimiters, so UTF-8 text inside a word stays intact.
+
+@derive(Copy, Eq)
+pub enum PTokKind {
+    Word,
+    Op,
+    Io,
+    Unhandled,
+}
+
+pub struct PToken {
+    pub kind: PTokKind
+    pub text: str
+    pub start: u64
+    pub end: u64
+}
+
+@derive(Copy, Eq)
+pub enum LexEnd {
+    Complete,
+    UnterminatedQuote,
+    UnterminatedHeredoc,
+    TooDeep,
+}
+
+pub struct PScan {
+    pub tokens: Vec<PToken>
+    pub heredoc_bodies: Vec<u64>
+    pub end: LexEnd
+}
+
+pub struct PSubstitution {
+    pub wrapper: str
+    pub body: str
+}
+
+const PT_OPS: [str; 9] = ["&&", "||", ";;", "|&", ";", "|", "&", "(", ")"]
+const PT_IO_BOTH: [str; 2] = ["&>>", "&>"]
+const PT_IO_AFTER_FD: [str; 10] = [">>", ">|", ">&", ">", "<<<", "<<-", "<<", "<&", "<>", "<"]
+const PT_BOUNDARY: str = " \t\n\r;&|()<>"
+const PT_BLANK: str = " \t\n\r"
+const PT_DQ_ESCAPABLE: str = "$`\"\\\n"
+
+struct LexState {
+    s: str
+    n: u64
+    end: LexEnd
+}
+
+struct Heredoc {
+    tag: str
+    strip: bool
+}
+
+struct LexOut {
+    collect: bool
+    tokens: Vec<PToken>
+    bodies: Vec<u64>
+}
+
+fn pt_byte(s: str, i: u64) -> u8 {
+    if i < s.len() { s.byte(i) } else { 0 }
+}
+
+fn pt_has_byte(s: str, set: str, i: u64) -> bool {
+    if i >= s.len() {
+        return false
+    }
+    let c = s.byte(i)
+    let k: u64 = 0
+    while k < set.len() {
+        if set.byte(k) == c {
+            return true
+        }
+        k += 1
+    }
+    false
+}
+
+fn pt_at(s: str, i: u64, needle: str) -> bool {
+    if i + needle.len() > s.len() {
+        return false
+    }
+    std.text.matches_at(s, i, needle)
+}
+
+fn pt_find_from(s: str, needle: str, from: u64) -> Option<u64> {
+    if from > s.len() {
+        return .None
+    }
+    let r: Option<u64> = try {
+        .Some(s.find_from(needle, from)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    r
+}
+
+fn pt_fail(mut st: LexState, end: LexEnd) {
+    if st.end is .Complete {
+        st.end = end
+    }
+}
+
+fn pt_is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+fn pt_is_alpha(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+fn pt_is_boundary(c: u8) -> bool {
+    if c == 0 {
+        return true
+    }
+    bit_in(PT_BOUNDARY, c)
+}
+
+fn pt_is_blank(c: u8) -> bool {
+    c != 0 && bit_in(PT_BLANK, c)
+}
+
+fn bit_in(set: str, c: u8) -> bool {
+    let k: u64 = 0
+    while k < set.len() {
+        if set.byte(k) == c {
+            return true
+        }
+        k += 1
+    }
+    false
+}
+
+fn pt_push_tok(mut out: LexOut, kind: PTokKind, text: str, start: u64, end: u64) {
+    if out.collect {
+        out.tokens.push(PToken { kind, text: text.clone(), start, end })
+    }
+}
+
+fn pt_skip_single(mut st: LexState, i: u64) -> u64 {
+    match pt_find_from(st.s, "'", i + 1) {
+        .Some(j) => j + 1,
+        .None => {
+            pt_fail(mut st, .UnterminatedQuote)
+            st.n
+        },
+    }
+}
+
+fn pt_skip_ansi(mut st: LexState, i: u64) -> u64 {
+    let j = i + 2
+    while j < st.n {
+        let c = pt_byte(st.s, j)
+        if c == '\\' {
+            j += 2
+            continue
+        }
+        if c == '\'' {
+            return j + 1
+        }
+        j += 1
+    }
+    pt_fail(mut st, .UnterminatedQuote)
+    st.n
+}
+
+fn pt_skip_backtick(mut st: LexState, i: u64) -> u64 {
+    let j = i + 1
+    while j < st.n {
+        let c = pt_byte(st.s, j)
+        if c == '\\' {
+            j += 2
+            continue
+        }
+        if c == '`' {
+            return j + 1
+        }
+        j += 1
+    }
+    return st.n
+}
+
+fn pt_arith_end(s: str, i: u64) -> i64 {
+    let open: u64 = 0
+    let j = i + 2
+    while j < s.len() {
+        let c = pt_byte(s, j)
+        if c == '(' {
+            open += 1
+        }
+        if c == ')' {
+            if open == 0 {
+                if pt_at(s, j, "))") {
+                    return (j + 2).to_i64()
+                }
+                return -1
+            }
+            open -= 1
+        }
+        j += 1
+    }
+    -1
+}
+
+fn pt_skip_dollar_paren(mut st: LexState, i: u64, depth: u64) -> u64 {
+    let open = i + 1
+    if pt_at(st.s, open, "((") {
+        let e = pt_arith_end(st.s, open)
+        if e > 0 {
+            return e.to_u64()
+        }
+    }
+    let scratch = LexOut { collect: false, tokens: [], bodies: [] }
+    lex_span(mut st, open + 1, true, depth + 1, mut scratch)
+}
+
+fn pt_cond_end(mut st: LexState, i: u64, depth: u64) -> i64 {
+    let j = i + 2
+    let open: u64 = 0
+    while j < st.n {
+        let c = pt_byte(st.s, j)
+        let next = pt_byte(st.s, j + 1)
+        if c == '\\' {
+            j += 2
+            continue
+        }
+        if c == '\'' {
+            j = pt_skip_single(mut st, j)
+            continue
+        }
+        if c == '"' {
+            j = pt_skip_double(mut st, j, depth)
+            continue
+        }
+        if c == '$' && next == '(' {
+            j = pt_skip_dollar_paren(mut st, j, depth)
+            continue
+        }
+        if c == '$' && next == '{' {
+            j = pt_skip_brace(mut st, j, depth)
+            continue
+        }
+        if c == '`' {
+            j = pt_skip_backtick(mut st, j)
+            continue
+        }
+        let blank_before = pt_is_blank(pt_byte(st.s, j - 1))
+        if blank_before && pt_at(st.s, j, "]]") && pt_is_boundary(pt_byte(st.s, j + 2)) {
+            if open == 0 {
+                return (j + 2).to_i64()
+            }
+            open -= 1
+            j += 2
+            continue
+        }
+        if blank_before && pt_at(st.s, j, "[[") && pt_is_blank(pt_byte(st.s, j + 2)) {
+            open += 1
+            j += 2
+            continue
+        }
+        j += 1
+    }
+    -1
+}
+
+struct PIo {
+    end: u64
+    op: str
+}
+
+fn pt_io_at(s: str, i: u64) -> Option<PIo> {
+    let j = i
+    while pt_is_digit(pt_byte(s, j)) {
+        j += 1
+    }
+    if j == i {
+        let k: u64 = 0
+        while k < PT_IO_BOTH.len() {
+            let op = PT_IO_BOTH[k]
+            if pt_at(s, i, op) {
+                return .Some(PIo { end: i + op.len(), op })
+            }
+            k += 1
+        }
+    }
+    let k: u64 = 0
+    while k < PT_IO_AFTER_FD.len() {
+        let op = PT_IO_AFTER_FD[k]
+        if pt_at(s, j, op) {
+            let e = j + op.len()
+            let dup = op.ends_with("&")
+            if dup {
+                if pt_byte(s, e) == '-' {
+                    e += 1
+                } else {
+                    while pt_is_digit(pt_byte(s, e)) {
+                        e += 1
+                    }
+                }
+            }
+            return .Some(PIo { end: e, op })
+        }
+        k += 1
+    }
+    .None
+}
+
+fn pt_skip_double(mut st: LexState, i: u64, depth: u64) -> u64 {
+    let j = i + 1
+    while j < st.n {
+        let c = pt_byte(st.s, j)
+        let next = pt_byte(st.s, j + 1)
+        if c == '\\' {
+            j += 2
+            continue
+        }
+        if c == '"' {
+            return j + 1
+        }
+        if c == '$' && next == '(' {
+            j = pt_skip_dollar_paren(mut st, j, depth)
+            continue
+        }
+        if c == '$' && next == '{' {
+            j = pt_skip_brace(mut st, j, depth)
+            continue
+        }
+        if c == '`' {
+            j = pt_skip_backtick(mut st, j)
+            continue
+        }
+        j += 1
+    }
+    pt_fail(mut st, .UnterminatedQuote)
+    st.n
+}
+
+fn pt_skip_brace(mut st: LexState, i: u64, depth: u64) -> u64 {
+    let j = i + 2
+    let open: u64 = 0
+    while j < st.n {
+        let c = pt_byte(st.s, j)
+        let next = pt_byte(st.s, j + 1)
+        if c == '\\' {
+            j += 2
+            continue
+        }
+        if c == '\'' {
+            j = pt_skip_single(mut st, j)
+            continue
+        }
+        if c == '"' {
+            j = pt_skip_double(mut st, j, depth)
+            continue
+        }
+        if c == '$' && next == '(' {
+            j = pt_skip_dollar_paren(mut st, j, depth)
+            continue
+        }
+        if c == '`' {
+            j = pt_skip_backtick(mut st, j)
+            continue
+        }
+        if c == '{' {
+            open += 1
+        }
+        if c == '}' {
+            if open == 0 {
+                return j + 1
+            }
+            open -= 1
+        }
+        j += 1
+    }
+    return st.n
+}
+
+fn pt_read_word(mut st: LexState, i: u64, depth: u64) -> u64 {
+    let j = i
+    while j < st.n {
+        let c = pt_byte(st.s, j)
+        let next = pt_byte(st.s, j + 1)
+        if pt_is_boundary(c) {
+            break
+        }
+        if c == '\\' {
+            j += 2
+            continue
+        }
+        if c == '\'' {
+            j = pt_skip_single(mut st, j)
+            continue
+        }
+        if c == '"' {
+            j = pt_skip_double(mut st, j, depth)
+            continue
+        }
+        if c == '$' && next == '\'' {
+            j = pt_skip_ansi(mut st, j)
+            continue
+        }
+        if c == '$' && next == '(' {
+            j = pt_skip_dollar_paren(mut st, j, depth)
+            continue
+        }
+        if c == '$' && next == '{' {
+            j = pt_skip_brace(mut st, j, depth)
+            continue
+        }
+        if c == '`' {
+            j = pt_skip_backtick(mut st, j)
+            continue
+        }
+        j += 1
+    }
+    if j > st.n { st.n } else { j }
+}
+
+fn pt_read_bodies(mut st: LexState, i: u64, mut pending: Vec<Heredoc>, mut out: LexOut) -> u64 {
+    let at = i
+    let pi: u64 = 0
+    while pi < pending.len() {
+        let tag = pending[pi].tag.clone()
+        let strip = pending[pi].strip
+        let start = at
+        let found = false
+        while at < st.n {
+            let nl = pt_find_from(st.s, "\n", at)
+            let line_end = match nl {
+                .Some(v) => v,
+                .None => st.n,
+            }
+            let line: str = pt_str_slice(st.s, at, line_end)
+            if line.ends_with("\r") {
+                line = pt_str_slice(line, 0, line.len() - 1)
+            }
+            at = match nl {
+                .Some(v) => v + 1,
+                .None => st.n,
+            }
+            let test_line = if strip { line.trim() } else { line }
+            if test_line == tag {
+                found = true
+                break
+            }
+        }
+        if out.collect {
+            out.bodies.push(out.tokens.len())
+        }
+        let body: str = pt_str_slice(st.s, start, at)
+        pt_push_tok(mut out, .Unhandled, body, start, at)
+        if !found {
+            pt_fail(mut st, .UnterminatedHeredoc)
+            pi = pending.len()
+            pending.clear()
+            return st.n
+        }
+        pi += 1
+    }
+    pending.clear()
+    at
+}
+
+fn lex_span(mut st: LexState, from: u64, in_paren: bool, depth: u64, mut out: LexOut) -> u64 {
+    if depth > PT_MAX_NEST_DEPTH {
+        pt_fail(mut st, .TooDeep)
+        return st.n
+    }
+    let s = st.s
+    let i = from
+    let parens: u64 = 0
+    let cases: u64 = 0
+    let tag_strip: i64 = -1
+    let pending: Vec<Heredoc> = []
+    while i < st.n {
+        let c = pt_byte(s, i)
+        let next = pt_byte(s, i + 1)
+        if c == ' ' || c == '\t' {
+            i += 1
+            continue
+        }
+        if pt_at(s, i, "\\\n") {
+            i += 2
+            continue
+        }
+        if pt_at(s, i, "\\\r\n") {
+            i += 3
+            continue
+        }
+        if c == '\n' || c == '\r' {
+            let start = i
+            if pt_at(s, i, "\r\n") {
+                i += 2
+            } else {
+                i += 1
+            }
+            pt_push_tok(mut out, .Op, ";", start, i)
+            tag_strip = -1
+            if pending.len() > 0 {
+                let pend2 = pending.clone()
+                i = pt_read_bodies(mut st, i, mut pend2, mut out)
+                pending.clear()
+            }
+            continue
+        }
+        if c == '#' {
+            while i < st.n && pt_byte(s, i) != '\n' && pt_byte(s, i) != '\r' {
+                i += 1
+            }
+            continue
+        }
+        if pt_at(s, i, "<(") || pt_at(s, i, ">(") {
+            let scratch = LexOut { collect: false, tokens: [], bodies: [] }
+            let e = lex_span(mut st, i + 2, true, depth + 1, mut scratch)
+            let txt = pt_str_slice(s, i, e)
+            pt_push_tok(mut out, .Unhandled, txt, i, e)
+            i = e
+            tag_strip = -1
+            continue
+        }
+        match pt_io_at(s, i) {
+            .Some(io) => {
+                let txt = pt_str_slice(s, i, io.end)
+                pt_push_tok(mut out, .Io, txt, i, io.end)
+                tag_strip = if io.op == "<<" {
+                    0
+                } else if io.op == "<<-" {
+                    1
+                } else {
+                    -1
+                }
+                i = io.end
+                continue
+            },
+            .None => {}
+        }
+        if pt_at(s, i, "[[") && pt_is_blank(pt_byte(s, i + 2)) {
+            let e = pt_cond_end(mut st, i, depth)
+            if e > 0 {
+                let eu = e.to_u64()
+                let txt = pt_str_slice(s, i, eu)
+                pt_push_tok(mut out, .Unhandled, txt, i, eu)
+                i = eu
+                tag_strip = -1
+                continue
+            }
+        }
+        if pt_at(s, i, "((") {
+            let e = pt_arith_end(s, i)
+            if e > 0 {
+                let eu = e.to_u64()
+                let txt = pt_str_slice(s, i, eu)
+                pt_push_tok(mut out, .Unhandled, txt, i, eu)
+                i = eu
+                tag_strip = -1
+                continue
+            }
+        }
+        let op_found = false
+        let oi: u64 = 0
+        while oi < PT_OPS.len() {
+            let op = PT_OPS[oi]
+            if pt_at(s, i, op) {
+                if in_paren && op == "(" {
+                    parens += 1
+                }
+                if in_paren && op == ")" {
+                    if parens > 0 {
+                        parens -= 1
+                    } else if cases == 0 {
+                        return i + 1
+                    }
+                }
+                pt_push_tok(mut out, .Op, op, i, i + op.len())
+                i += op.len()
+                tag_strip = -1
+                op_found = true
+                break
+            }
+            oi += 1
+        }
+        if op_found {
+            continue
+        }
+        if (c == '$' && next == '(') || c == '`' {
+            let e = if c == '`' { pt_skip_backtick(mut st, i) } else { pt_skip_dollar_paren(mut st, i, depth) }
+            if pt_is_boundary(pt_byte(s, e)) {
+                let txt = pt_str_slice(s, i, e)
+                pt_push_tok(mut out, .Unhandled, txt, i, e)
+                i = e
+                tag_strip = -1
+                continue
+            }
+        }
+        let start = i
+        i = pt_read_word(mut st, i, depth)
+        let text = pt_str_slice(s, start, i)
+        pt_push_tok(mut out, .Word, text.clone(), start, i)
+        if tag_strip >= 0 {
+            pending.push(Heredoc { tag: pt_dequote(text), strip: tag_strip == 1 })
+            tag_strip = -1
+        }
+        if in_paren && text == "case" {
+            cases += 1
+        }
+        if in_paren && text == "esac" && cases > 0 {
+            cases -= 1
+        }
+    }
+    if pending.len() > 0 {
+        pt_fail(mut st, .UnterminatedHeredoc)
+    }
+    return st.n
+}
+
+pub fn scan(cmd: str) -> PScan {
+    let st = LexState { s: cmd.clone(), n: cmd.len(), end: .Complete }
+    let out = LexOut { collect: true, tokens: [], bodies: [] }
+    lex_span(mut st, 0, false, 0, mut out)
+    PScan { tokens: out.tokens, heredoc_bodies: out.bodies, end: st.end }
+}
+
+pub fn pt_dequote(word: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = word.len()
+    let i: u64 = 0
+    while i < n {
+        let c = pt_byte(word, i)
+        if c == '\\' {
+            if i + 1 < n {
+                out.push_byte(pt_byte(word, i + 1))
+            }
+            i += 2
+            continue
+        }
+        if c == '\'' {
+            let j = match pt_find_from(word, "'", i + 1) {
+                .Some(v) => v,
+                .None => n,
+            }
+            let k = i + 1
+            while k < j {
+                out.push_byte(pt_byte(word, k))
+                k += 1
+            }
+            i = j + 1
+            continue
+        }
+        if c == '$' && pt_byte(word, i + 1) == '\'' {
+            let j = i + 2
+            while j < n && pt_byte(word, j) != '\'' {
+                if pt_byte(word, j) == '\\' {
+                    if j + 1 < n {
+                        out.push_byte(pt_byte(word, j + 1))
+                    }
+                    j += 2
+                    continue
+                }
+                out.push_byte(pt_byte(word, j))
+                j += 1
+            }
+            i = j + 1
+            continue
+        }
+        if c == '"' {
+            let j = i + 1
+            while j < n && pt_byte(word, j) != '"' {
+                let e = pt_byte(word, j + 1)
+                if pt_byte(word, j) == '\\' && e != 0 && bit_in(PT_DQ_ESCAPABLE, e) {
+                    out.push_byte(e)
+                    j += 2
+                    continue
+                }
+                out.push_byte(pt_byte(word, j))
+                j += 1
+            }
+            i = j + 1
+            continue
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn substitutions(text: str) -> Vec<PSubstitution> {
+    let st = LexState { s: text.clone(), n: text.len(), end: .Complete }
+    let found: Vec<PSubstitution> = []
+    let in_double = false
+    let i: u64 = 0
+    while i < st.n {
+        let c = pt_byte(text, i)
+        let next = pt_byte(text, i + 1)
+        if c == '\\' {
+            i += 2
+            continue
+        }
+        if !in_double && c == '\'' {
+            i = pt_skip_single(mut st, i)
+            continue
+        }
+        if !in_double && c == '$' && next == '\'' {
+            i = pt_skip_ansi(mut st, i)
+            continue
+        }
+        if c == '"' {
+            in_double = !in_double
+            i += 1
+            continue
+        }
+        if c == '$' && next == '{' {
+            i += 2
+            continue
+        }
+        let proc_in = pt_at(text, i, "<(")
+        if (c == '$' && next == '(') || (!in_double && (proc_in || pt_at(text, i, ">("))) {
+            let open = i + 1
+            if c == '$' && pt_at(text, open, "((") {
+                if pt_arith_end(text, open) > 0 {
+                    i = open + 2
+                    continue
+                }
+            }
+            let scratch = LexOut { collect: false, tokens: [], bodies: [] }
+            let e = lex_span(mut st, open + 1, true, 1, mut scratch)
+            let body_end = if e > open + 1 && pt_byte(text, e - 1) == ')' { e - 1 } else { e }
+            let wrapper = if c == '$' { "$()" } else if proc_in { "<()" } else { ">()" }
+            found.push(PSubstitution { wrapper, body: pt_str_slice(text, open + 1, body_end) })
+            i = e
+            continue
+        }
+        if c == '`' {
+            let e = pt_skip_backtick(mut st, i)
+            let body_end = if e > i + 1 && pt_byte(text, e - 1) == '`' { e - 1 } else { e }
+            found.push(PSubstitution { wrapper: "`", body: pt_str_slice(text, i + 1, body_end) })
+            i = e
+            continue
+        }
+        i += 1
+    }
+    found
+}
+
+pub fn is_assignment(word: str) -> bool {
+    let first = pt_byte(word, 0)
+    if !(pt_is_alpha(first) || first == '_') {
+        return false
+    }
+    let i: u64 = 1
+    while i < word.len() {
+        let c = pt_byte(word, i)
+        if c == '=' {
+            return true
+        }
+        if c == '+' && pt_byte(word, i + 1) == '=' {
+            return true
+        }
+        if !(pt_is_alpha(c) || pt_is_digit(c) || c == '_') {
+            return false
+        }
+        i += 1
+    }
+    false
+}

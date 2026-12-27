@@ -1,0 +1,1025 @@
+namespace context_mode_hook
+
+// Shell parser: token stream to simple commands, a port of src/core/policy/parse.ts.
+
+pub struct PSimple {
+    pub argv0: str
+    pub args: Vec<str>
+    pub raw: str
+    pub redirects_to_file: bool
+    pub ends_in_bounded_sink: bool
+    pub pipes_out: bool
+    pub inside_construct: Option<str>
+    pub wrapped_by: Vec<str>
+}
+
+pub struct PParse {
+    pub ok: bool
+    pub construct: str
+    pub commands: Vec<PSimple>
+}
+
+struct PCtx {
+    toks: Vec<PToken>
+    src: str
+    bodies: Vec<u64>
+    i: u64
+    depth: u64
+    err: Option<str>
+}
+
+struct PEl {
+    cmds: Vec<PSimple>
+    simple: Option<PSimple>
+}
+
+const P_SEPARATORS: [str; 4] = [";", "&", "&&", "||"]
+const P_PIPES: [str; 2] = ["|", "|&"]
+const P_TO_FILE: [str; 6] = [">", ">>", ">|", "&>", "&>>", ">&"]
+const P_TARGET: [str; 12] = [">", ">>", ">|", "&>", "&>>", ">&", "<", "<>", "<<<", "<<", "<<-", "<"]
+const P_OUTPUT_CAP: u64 = 16384
+const P_IN_ALIASES: str = "-"
+
+fn pt_contains(arr: Vec<str>, s: str) -> bool {
+    for x in arr {
+        if x == s {
+            return true
+        }
+    }
+    false
+}
+
+fn pt_is_alias(v: str) -> bool {
+    v == "-" || v == "/dev/stdout" || v == "/dev/stderr"
+}
+
+fn pt_simple_empty() -> PSimple {
+    PSimple {
+        argv0: "",
+        args: [],
+        raw: "",
+        redirects_to_file: false,
+        ends_in_bounded_sink: false,
+        pipes_out: false,
+        inside_construct: .None,
+        wrapped_by: [],
+    }
+}
+
+pub fn pt_clone_simple(c: PSimple) -> PSimple {
+    let args: Vec<str> = []
+    for a in c.args {
+        args.push(a.clone())
+    }
+    let wb: Vec<str> = []
+    for w in c.wrapped_by {
+        wb.push(w.clone())
+    }
+    let ic: Option<str> = match c.inside_construct {
+        .Some(v) => .Some(v.clone()),
+        .None => .None,
+    }
+    PSimple {
+        argv0: c.argv0.clone(),
+        args,
+        raw: c.raw.clone(),
+        redirects_to_file: c.redirects_to_file,
+        ends_in_bounded_sink: c.ends_in_bounded_sink,
+        pipes_out: c.pipes_out,
+        inside_construct: ic,
+        wrapped_by: wb,
+    }
+}
+
+fn pt_clone_opt_simple(c: Option<PSimple>) -> Option<PSimple> {
+    match c {
+        .Some(v) => .Some(pt_clone_simple(v)),
+        .None => .None,
+    }
+}
+
+fn pt_clone_tok(t: PToken) -> PToken {
+    PToken { kind: t.kind, text: t.text.clone(), start: t.start, end: t.end }
+}
+
+fn pt_clone_cmds(items: Vec<PSimple>) -> Vec<PSimple> {
+    let out: Vec<PSimple> = []
+    let k: u64 = 0
+    while k < items.len() {
+        out.push(pt_clone_simple(items[k]))
+        k += 1
+    }
+    out
+}
+
+fn pt_append(mut out: Vec<PSimple>, items: Vec<PSimple>) {
+    let k: u64 = 0
+    while k < items.len() {
+        out.push(pt_clone_simple(items[k]))
+        k += 1
+    }
+}
+
+fn pp_at(p: PCtx, k: u64) -> Option<PToken> {
+    let idx = p.i + k
+    if idx < p.toks.len() {
+        .Some(pt_clone_tok(p.toks[idx]))
+    } else {
+        .None
+    }
+}
+
+fn pt_is_op(p: PCtx, k: u64, text: str) -> bool {
+    let idx = p.i + k
+    if idx >= p.toks.len() {
+        return false
+    }
+    let t = p.toks[idx]
+    t.kind is .Op && t.text == text
+}
+
+fn pt_is_word(p: PCtx, k: u64, text: str) -> bool {
+    let idx = p.i + k
+    if idx >= p.toks.len() {
+        return false
+    }
+    let t = p.toks[idx]
+    t.kind is .Word && t.text == text
+}
+
+fn pt_tok_is_op(t: PToken, text: str) -> bool {
+    t.kind is .Op && t.text == text
+}
+
+fn pt_tok_is_word(t: PToken, text: str) -> bool {
+    t.kind is .Word && t.text == text
+}
+
+fn pt_str_contains12(list: [str; 12], s: str) -> bool {
+    let k: u64 = 0
+    while k < list.len() {
+        if list[k] == s {
+            return true
+        }
+        k += 1
+    }
+    false
+}
+
+fn pt_str_contains4(list: [str; 4], s: str) -> bool {
+    let k: u64 = 0
+    while k < list.len() {
+        if list[k] == s {
+            return true
+        }
+        k += 1
+    }
+    false
+}
+
+fn pt_str_contains2(list: [str; 2], s: str) -> bool {
+    let k: u64 = 0
+    while k < list.len() {
+        if list[k] == s {
+            return true
+        }
+        k += 1
+    }
+    false
+}
+
+fn pt_str_contains6(list: [str; 6], s: str) -> bool {
+    let k: u64 = 0
+    while k < list.len() {
+        if list[k] == s {
+            return true
+        }
+        k += 1
+    }
+    false
+}
+
+fn pt_is_word_char_byte(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+pub fn pt_base_name(word: str) -> str {
+    match pt_rfind_opt(word, "/") {
+        .Some(k) => if k < word.len() - 1 {
+            pt_str_slice(word, k + 1, word.len())
+        } else {
+            word.clone()
+        },
+        .None => word.clone(),
+    }
+}
+
+pub fn pt_writes_file(argv0: str, args: Vec<str>) -> bool {
+    let name = std.text.lower(argv0)
+    let short = ""
+    let long = ""
+    if name == "curl" {
+        short = "o"
+        long = "--output"
+    } else if name == "wget" {
+        short = "O"
+        long = "--output-document"
+    } else {
+        return false
+    }
+    let k: u64 = 0
+    while k < args.len() {
+        let a = args[k]
+        if a == "--" {
+            break
+        }
+        let has_value = false
+        let value = ""
+        if a == long {
+            if k + 1 < args.len() {
+                has_value = true
+                value = args[k + 1].clone()
+            }
+        } else if a.starts_with(long) && a.len() > long.len() && a.byte(long.len()) == '=' {
+            has_value = true
+            value = pt_str_slice(a, long.len() + 1, a.len())
+        } else if a.starts_with("-") && !a.starts_with("--") {
+            match pt_find_char_from(a, short, 1) {
+                .Some(pos) => {
+                    has_value = true
+                    if pos + short.len() < a.len() {
+                        value = pt_str_slice(a, pos + short.len(), a.len())
+                    } else if k + 1 < args.len() {
+                        value = args[k + 1].clone()
+                    } else {
+                        has_value = false
+                    }
+                },
+                .None => {},
+            }
+        }
+        if has_value && !pt_is_alias(value.clone()) {
+            return true
+        }
+        k += 1
+    }
+    false
+}
+
+fn pt_find_char_from(s: str, ch: str, from: u64) -> Option<u64> {
+    if ch.len() == 0 {
+        return .None
+    }
+    let target = ch.byte(0)
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn pt_all_digits(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if !(c >= '0' && c <= '9') {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn pt_digits_le_cap(s: str) -> bool {
+    let i: u64 = 0
+    let value: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        let d = (c - '0').to_u64()
+        value = value * 10 + d
+        if value > P_OUTPUT_CAP {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn pt_head_bounded(args: Vec<str>) -> bool {
+    let k: u64 = 0
+    while k < args.len() {
+        let a = args[k]
+        let has_n = false
+        let n = ""
+        if a == "-c" || a == "--bytes" {
+            if k + 1 < args.len() {
+                has_n = true
+                n = args[k + 1].clone()
+            }
+        } else if a.starts_with("--bytes=") {
+            has_n = true
+            n = pt_str_slice(a, 8, a.len())
+        } else if a.starts_with("-c") && !a.starts_with("--") {
+            has_n = true
+            n = pt_str_slice(a, 2, a.len())
+        }
+        if has_n {
+            return pt_all_digits(n) && pt_digits_le_cap(n)
+        }
+        k += 1
+    }
+    false
+}
+
+fn pt_grep_counts(args: Vec<str>) -> bool {
+    for a in args {
+        if a == "--" {
+            return false
+        }
+        if a == "--count" {
+            return true
+        }
+        if a.starts_with("-") && !a.starts_with("--") {
+            match pt_find_char_from(a, "c", 1) {
+                .Some(_) => return true,
+                .None => {},
+            }
+        }
+    }
+    false
+}
+
+fn pt_jq_path(s: str) -> bool {
+    if !s.starts_with(".") {
+        return false
+    }
+    let rest = pt_str_slice(s, 1, s.len())
+    let seg_start: u64 = 0
+    loop {
+        let dot: Option<u64> = .None
+        let i = seg_start
+        while i < rest.len() {
+            if rest.byte(i) == '.' {
+                dot = .Some(i)
+                break
+            }
+            i += 1
+        }
+        let seg_end = match dot {
+            .Some(v) => v,
+            .None => rest.len(),
+        }
+        if seg_end == seg_start {
+            return false
+        }
+        let j = seg_start
+        while j < seg_end {
+            if !pt_is_word_char_byte(rest.byte(j)) {
+                return false
+            }
+            j += 1
+        }
+        match dot {
+            .Some(v) => {
+                seg_start = v + 1
+            },
+            .None => break,
+        }
+    }
+    true
+}
+
+pub fn pt_jq_whitelisted(filter: str) -> bool {
+    let s = filter.trim()
+    if s == "." || s == "length" {
+        return true
+    }
+    match pt_find_char_from(s, "|", 0) {
+        .None => pt_jq_path(s),
+        .Some(bar) => {
+            let left = pt_str_slice(s, 0, bar).trim()
+            let right_raw = pt_str_slice(s, bar + 1, s.len())
+            let right = right_raw.trim()
+            return (left == "." || pt_jq_path(left)) && right == "length"
+        },
+    }
+}
+
+fn pt_is_bounded_sink(c: PSimple) -> bool {
+    let name = std.text.lower(c.argv0)
+    if name == "wc" {
+        return true
+    }
+    if name == "head" {
+        return pt_head_bounded(c.args)
+    }
+    if name == "grep" {
+        return pt_grep_counts(c.args)
+    }
+    if name == "jq" {
+        let positional: Vec<str> = []
+        for a in c.args {
+            if !a.starts_with("-") {
+                positional.push(a.clone())
+            }
+        }
+        if positional.len() == 1 {
+            return pt_jq_whitelisted(positional[0])
+        }
+    }
+    false
+}
+
+fn pt_carrier(raw: str) -> Vec<PSimple> {
+    if substitutions(raw).len() == 0 {
+        return []
+    }
+    let cc = PSimple {
+        argv0: "",
+        args: [],
+        raw: raw.clone(),
+        redirects_to_file: false,
+        ends_in_bounded_sink: false,
+        pipes_out: false,
+        inside_construct: .None,
+        wrapped_by: [],
+    }
+    [cc]
+}
+
+fn pt_carrier_of(p: PCtx, from: u64, to: u64) -> Vec<PSimple> {
+    if to <= from {
+        return []
+    }
+    let raw = pt_str_slice(p.src, p.toks[from].start, p.toks[to - 1].end)
+    pt_carrier(raw)
+}
+
+fn pt_tag(cmds: Vec<PSimple>, name: str) {
+    for c in cmds {
+        match c.inside_construct {
+            .None => {
+                let cc = c
+                cc.inside_construct = .Some(name.clone())
+            },
+            .Some(_) => {},
+        }
+    }
+}
+
+// Tagging mutates the commands in the caller's vector.
+fn pt_tag_mut(mut cmds: Vec<PSimple>, name: str) {
+    let i: u64 = 0
+    while i < cmds.len() {
+        let has = match cmds[i].inside_construct {
+            .None => false,
+            .Some(_) => true,
+        }
+        if !has {
+            cmds[i].inside_construct = .Some(name.clone())
+        }
+        i += 1
+    }
+}
+
+struct PSplitIo {
+    fd: str
+    op: str
+}
+
+fn pt_split_io(text: str) -> PSplitIo {
+    let k: u64 = 0
+    while k < text.len() && text.byte(k) >= '0' && text.byte(k) <= '9' {
+        k += 1
+    }
+    PSplitIo { fd: pt_str_slice(text, 0, k), op: pt_str_slice(text, k, text.len()) }
+}
+
+fn pt_io_redirect(mut p: PCtx) -> bool {
+    let io = pt_split_io(p.toks[p.i].text)
+    p.i += 1
+    if !pt_str_contains12(P_TARGET, io.op) {
+        return false
+    }
+    let target = pp_at(p, 0)
+    match target {
+        .None => return false,
+        .Some(t) => {
+            if t.kind is .Op || t.kind is .Io {
+                return false
+            }
+            p.i += 1
+            return pt_str_contains6(P_TO_FILE, io.op) && (io.fd == "" || io.fd == "1")
+                && !pt_is_alias(pt_dequote(t.text))
+        },
+    }
+}
+
+fn pt_trailing_redirects(mut p: PCtx) -> bool {
+    let to_file = false
+    loop {
+        match pp_at(p, 0) {
+            .Some(t) => {
+                if t.kind is .Io {
+                    let r = pt_io_redirect(mut p)
+                    if r {
+                        to_file = true
+                    }
+                    continue
+                }
+                break
+            },
+            .None => break,
+        }
+    }
+    to_file
+}
+
+fn pt_skip_separators(mut p: PCtx) {
+    loop {
+        match pp_at(p, 0) {
+            .Some(t) => if t.kind is .Op && pt_str_contains4(P_SEPARATORS, t.text) {
+                p.i += 1
+                continue
+            } else {
+                break
+            },
+            .None => break,
+        }
+    }
+}
+
+fn pt_compound_begin(mut p: PCtx) -> bool {
+    p.depth += 1
+    if p.depth > PT_MAX_NEST_DEPTH {
+        p.err = .Some("nesting-too-deep")
+        return false
+    }
+    true
+}
+
+fn pt_compound_end(mut p: PCtx, cmds0: Vec<PSimple>) -> PEl {
+    let cmds = pt_clone_cmds(cmds0)
+    p.depth -= 1
+    let r = pt_trailing_redirects(mut p)
+    if r {
+        let k: u64 = 0
+        while k < cmds.len() {
+            cmds[k].redirects_to_file = true
+            k += 1
+        }
+    }
+    PEl { cmds, simple: .None }
+}
+
+fn pt_do_block(mut p: PCtx) -> Vec<PSimple> {
+    pt_skip_separators(mut p)
+    if !pt_is_word(p, 0, "do") {
+        return []
+    }
+    p.i += 1
+    let body = pt_list(mut p, ["done"])
+    if pt_is_word(p, 0, "done") {
+        p.i += 1
+    }
+    body
+}
+
+fn pt_if_body(mut p: PCtx) -> Vec<PSimple> {
+    p.i += 1
+    let out: Vec<PSimple> = []
+    let item = pt_list(mut p, ["then"])
+    pt_append(mut out, item)
+    while pt_err_none(p) {
+        let t = pp_at(p, 0)
+        match t {
+            .Some(tv) => {
+                if pt_tok_is_word(tv, "then") || pt_tok_is_word(tv, "else") {
+                    p.i += 1
+                    let got = pt_list(mut p, ["elif", "else", "fi"])
+                    pt_append(mut out, got)
+                    continue
+                }
+                if pt_tok_is_word(tv, "elif") {
+                    p.i += 1
+                    let got = pt_list(mut p, ["then"])
+                    pt_append(mut out, got)
+                    continue
+                }
+                if pt_tok_is_word(tv, "fi") {
+                    p.i += 1
+                }
+                break
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+fn pt_err_none(p: PCtx) -> bool {
+    match p.err {
+        .None => true,
+        .Some(_) => false,
+    }
+}
+
+fn pt_loop_body(mut p: PCtx) -> Vec<PSimple> {
+    p.i += 1
+    let out = pt_list(mut p, ["do"])
+    let got = pt_do_block(mut p)
+    pt_append(mut out, got)
+    out
+}
+
+fn pt_for_body(mut p: PCtx) -> Vec<PSimple> {
+    p.i += 1
+    let out: Vec<PSimple> = []
+    let t = pp_at(p, 0)
+    match t {
+        .Some(tv) => {
+            if tv.kind is .Unhandled {
+                p.i += 1
+            } else {
+                if tv.kind is .Word {
+                    p.i += 1
+                }
+                if pt_is_word(p, 0, "in") {
+                    p.i += 1
+                    let from = p.i
+                    while p.i < p.toks.len() {
+                        let cur = p.toks[p.i]
+                        let is_w = cur.kind is .Word || cur.kind is .Unhandled
+                        if !is_w || pt_tok_is_word(cur, "do") {
+                            break
+                        }
+                        p.i += 1
+                    }
+                    let got = pt_carrier_of(p, from, p.i)
+                    pt_append(mut out, got)
+                }
+            }
+        },
+        .None => {},
+    }
+    let got = pt_do_block(mut p)
+    pt_append(mut out, got)
+    out
+}
+
+fn pt_body_at(p: PCtx, idx: u64) -> bool {
+    let k: u64 = 0
+    while k < p.bodies.len() {
+        if p.bodies[k] == idx {
+            return true
+        }
+        k += 1
+    }
+    false
+}
+
+fn pt_case_body(mut p: PCtx) -> Vec<PSimple> {
+    p.i += 1
+    let out: Vec<PSimple> = []
+    match pp_at(p, 0) {
+        .Some(subject) => {
+            if !(subject.kind is .Op) && !(subject.kind is .Io) {
+                p.i += 1
+                let got = pt_carrier_of(p, p.i - 1, p.i)
+                pt_append(mut out, got)
+            }
+        },
+        .None => {},
+    }
+    if pt_is_word(p, 0, "in") {
+        p.i += 1
+    }
+    while p.i < p.toks.len() && pt_err_none(p) {
+        let t = p.toks[p.i]
+        if pt_body_at(p, p.i) || (t.kind is .Op && (pt_str_contains4(P_SEPARATORS, t.text) || t.text == ";;")) {
+            p.i += 1
+            continue
+        }
+        if pt_tok_is_word(t, "esac") {
+            p.i += 1
+            break
+        }
+        if pt_tok_is_op(t, "(") {
+            p.i += 1
+        }
+        while p.i < p.toks.len() && !pt_is_op(p, 0, ")") {
+            let pt = p.toks[p.i]
+            if pt.kind is .Op && !pt_str_contains2(P_PIPES, pt.text) {
+                break
+            }
+            p.i += 1
+        }
+        if !pt_is_op(p, 0, ")") {
+            break
+        }
+        p.i += 1
+        let body = pt_list(mut p, ["esac"])
+        pt_tag_mut(mut body, "case")
+        pt_append(mut out, body)
+    }
+    out
+}
+
+fn pt_function_body(mut p: PCtx, name: str) -> PEl {
+    pt_skip_separators(mut p)
+    let el = pt_element(mut p)
+    let cmds = el.cmds
+    pt_tag_mut(mut cmds, name)
+    PEl { cmds, simple: .None }
+}
+
+fn pt_has_func_parens(p: PCtx, from: u64) -> bool {
+    if from + 1 >= p.toks.len() {
+        return false
+    }
+    let a = p.toks[from]
+    let b = p.toks[from + 1]
+    pt_tok_is_op(a, "(") && pt_tok_is_op(b, ")")
+}
+
+fn pt_simple(mut p: PCtx) -> PEl {
+    let first = p.i
+    let words: Vec<PToken> = []
+    let to_file = false
+    while p.i < p.toks.len() {
+        let t = pt_clone_tok(p.toks[p.i])
+        if t.kind is .Op {
+            break
+        }
+        if t.kind is .Io {
+            let r = pt_io_redirect(mut p)
+            if r {
+                to_file = true
+            }
+            continue
+        }
+        if words.len() == 0 && t.kind is .Word && is_assignment(t.text) {
+            p.i += 1
+            let open = pp_at(p, 0)
+            match open {
+                .Some(o) => {
+                    if t.text.ends_with("=") && (o.kind is .Op) && o.text == "(" && o.start == t.end {
+                        let parens: i64 = 0
+                        while p.i < p.toks.len() {
+                            let a = pt_clone_tok(p.toks[p.i])
+                            p.i += 1
+                            if a.kind is .Op && a.text == "(" {
+                                parens += 1
+                            }
+                            if a.kind is .Op && a.text == ")" {
+                                parens -= 1
+                                if parens == 0 {
+                                    break
+                                }
+                            }
+                        }
+                    }
+                },
+                .None => {},
+            }
+            continue
+        }
+        words.push(t)
+        p.i += 1
+    }
+    if p.i == first {
+        return PEl { cmds: [], simple: .None }
+    }
+    let raw = pt_str_slice(p.src, p.toks[first].start, p.toks[p.i - 1].end)
+    if words.len() == 0 {
+        return PEl { cmds: pt_carrier(raw), simple: .None }
+    }
+    let w0 = words[0]
+    let argv0 = pt_base_name(pt_tok_arg_text(w0))
+    let args: Vec<str> = []
+    let wi: u64 = 1
+    while wi < words.len() {
+        args.push(pt_tok_arg_text(words[wi]))
+        wi += 1
+    }
+    let redirects = to_file || pt_writes_file(argv0, args)
+    let cmd = PSimple {
+        argv0,
+        args,
+        raw,
+        redirects_to_file: redirects,
+        ends_in_bounded_sink: false,
+        pipes_out: false,
+        inside_construct: .None,
+        wrapped_by: [],
+    }
+    let cloned = pt_clone_simple(cmd)
+    PEl { cmds: [cmd], simple: .Some(cloned) }
+}
+
+fn pt_tok_arg_text(t: PToken) -> str {
+    if t.kind is .Word {
+        pt_dequote(t.text)
+    } else {
+        t.text.clone()
+    }
+}
+
+fn pt_element(mut p: PCtx) -> PEl {
+    let t = pp_at(p, 0)
+    match t {
+        .None => PEl { cmds: [], simple: .None },
+        .Some(tv) => {
+            if tv.kind is .Op {
+                if tv.text != "(" {
+                    return PEl { cmds: [], simple: .None }
+                }
+                if !pt_compound_begin(mut p) {
+                    return PEl { cmds: [], simple: .None }
+                }
+                p.i += 1
+                let body = pt_list(mut p, [])
+                if pt_is_op(p, 0, ")") {
+                    p.i += 1
+                }
+                return pt_compound_end(mut p, body)
+            }
+            if tv.kind is .Unhandled && (tv.text.starts_with("[[") || tv.text.starts_with("((")) {
+                p.i += 1
+                pt_trailing_redirects(mut p)
+                return PEl { cmds: pt_carrier(tv.text), simple: .None }
+            }
+            if tv.kind is .Word {
+                if tv.text == "{" {
+                    if !pt_compound_begin(mut p) {
+                        return PEl { cmds: [], simple: .None }
+                    }
+                    p.i += 1
+                    let body = pt_list(mut p, ["}"])
+                    if pt_is_word(p, 0, "}") {
+                        p.i += 1
+                    }
+                    return pt_compound_end(mut p, body)
+                }
+                if tv.text == "if" {
+                    if !pt_compound_begin(mut p) {
+                        return PEl { cmds: [], simple: .None }
+                    }
+                    let body = pt_if_body(mut p)
+                    return pt_compound_end(mut p, body)
+                }
+                if tv.text == "while" || tv.text == "until" {
+                    if !pt_compound_begin(mut p) {
+                        return PEl { cmds: [], simple: .None }
+                    }
+                    let body = pt_loop_body(mut p)
+                    return pt_compound_end(mut p, body)
+                }
+                if tv.text == "for" {
+                    if !pt_compound_begin(mut p) {
+                        return PEl { cmds: [], simple: .None }
+                    }
+                    let body = pt_for_body(mut p)
+                    return pt_compound_end(mut p, body)
+                }
+                if tv.text == "case" {
+                    if !pt_compound_begin(mut p) {
+                        return PEl { cmds: [], simple: .None }
+                    }
+                    let body = pt_case_body(mut p)
+                    return pt_compound_end(mut p, body)
+                }
+                if tv.text == "coproc" {
+                    p.err = .Some("coproc")
+                    return PEl { cmds: [], simple: .None }
+                }
+                if tv.text == "select" {
+                    p.err = .Some("select")
+                    return PEl { cmds: [], simple: .None }
+                }
+                if tv.text == "function" {
+                    p.i += 1
+                    let fname = ""
+                    match pp_at(p, 0) {
+                        .Some(nt) => if nt.kind is .Word {
+                            fname = pt_dequote(nt.text)
+                            p.i += 1
+                        },
+                        .None => {},
+                    }
+                    if pt_has_func_parens(p, p.i) {
+                        p.i += 2
+                    }
+                    return pt_function_body(mut p, fname)
+                }
+                if pt_has_func_parens(p, p.i + 1) {
+                    p.i += 3
+                    return pt_function_body(mut p, pt_dequote(tv.text))
+                }
+            }
+            pt_simple(mut p)
+        },
+    }
+}
+
+fn pt_pipeline(mut p: PCtx) -> Vec<PSimple> {
+    if pt_is_word(p, 0, "!") {
+        p.i += 1
+    }
+    let all: Vec<PSimple> = []
+    let last_simple: Option<PSimple> = .None
+    while pt_err_none(p) {
+        let before = all.len()
+        let el = pt_element(mut p)
+        let el_simple = pt_clone_opt_simple(el.simple)
+        pt_append(mut all, el.cmds)
+        let t = pp_at(p, 0)
+        let piped = false
+        match t {
+            .Some(tv) => if tv.kind is .Op && pt_str_contains2(P_PIPES, tv.text) {
+                let k = before
+                while k < all.len() {
+                    all[k].pipes_out = true
+                    k += 1
+                }
+                p.i += 1
+                piped = true
+            },
+            .None => {},
+        }
+        last_simple = el_simple
+        if !piped {
+            break
+        }
+    }
+    match last_simple {
+        .Some(s) => if pt_is_bounded_sink(s) {
+            let k: u64 = 0
+            while k < all.len() {
+                all[k].ends_in_bounded_sink = true
+                k += 1
+            }
+        },
+        .None => {},
+    }
+    all
+}
+
+fn pt_list(mut p: PCtx, stop: Vec<str>) -> Vec<PSimple> {
+    let out: Vec<PSimple> = []
+    while p.i < p.toks.len() && pt_err_none(p) {
+        let t = p.toks[p.i]
+        if pt_body_at(p, p.i) {
+            p.i += 1
+            continue
+        }
+        if t.kind is .Op {
+            if t.text == ")" || t.text == ";;" {
+                return out
+            }
+            if t.text != "(" {
+                p.i += 1
+                continue
+            }
+        }
+        if t.kind is .Word && pt_contains(stop, t.text) {
+            return out
+        }
+        let before = p.i
+        let got = pt_pipeline(mut p)
+        pt_append(mut out, got)
+        if p.i == before && pt_err_none(p) {
+            p.i += 1
+        }
+    }
+    out
+}
+
+pub fn pt_parse_shell(cmd: str) -> PParse {
+    let s = scan(cmd)
+    match s.end {
+        .UnterminatedQuote => return PParse { ok: false, construct: "unterminated-quote", commands: [] },
+        .UnterminatedHeredoc => return PParse { ok: false, construct: "unterminated-heredoc", commands: [] },
+        .TooDeep => return PParse { ok: false, construct: "nesting-too-deep", commands: [] },
+        .Complete => {},
+    }
+    let p = PCtx { toks: s.tokens, src: cmd.clone(), bodies: s.heredoc_bodies, i: 0, depth: 0, err: .None }
+    let commands: Vec<PSimple> = []
+    while p.i < p.toks.len() && pt_err_none(p) {
+        let part = pt_list(mut p, [])
+        pt_append(mut commands, part)
+        if p.i < p.toks.len() {
+            p.i += 1
+        }
+    }
+    match p.err {
+        .Some(e) => PParse { ok: false, construct: e, commands: [] },
+        .None => PParse { ok: true, construct: "", commands },
+    }
+}
