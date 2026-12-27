@@ -526,6 +526,7 @@ process.stdout.write(JSON.stringify({ loaded, out }));
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
   const REPO_ROOT = path.resolve(__dirname, "..", "..");
   const HOOK_BUNDLE = path.join(REPO_ROOT, "release-out", "hook.mjs");
+  const HOOK_BIN = path.join(REPO_ROOT, "release-out", "hook");
 
   const HOOK_CPU_OVER_NODE_MS = 20; // GS6, DECISIONS-r9 V14
   const RUNS = 15;
@@ -576,23 +577,46 @@ process.on("exit", () => {
   });
 
   test("[M7] GP3/hook-perf-posttool-async: a plain ls PreToolUse spawns nothing and stays within the CPU budget (#1261)", (t) => {
-    const f = fixture(t);
-    const hookCpu = [];
-    const bareCpu = [];
-    for (let i = 0; i < RUNS; i++) {
-      const r = f.hook(lsCall(f.repo, "perf-pre", "PreToolUse"));
+    const root = mkdtempSync(path.join(tmpdir(), "cm-gp3-perf-pre-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const repo = path.join(root, "repo");
+    execFileSync("git", ["init", "-q", repo]);
+    const env = { PATH: process.env.PATH, HOME: root, USERPROFILE: root, CLAUDE_PROJECT_DIR: repo };
+    const payload = JSON.stringify(lsCall(repo, "perf-pre", "PreToolUse"));
+    // Two separate runs: process calls under strace -f, then user plus system CPU without strace.
+    const straceProbe = spawnSync("strace", ["-V"], { encoding: "utf8" });
+    const haveStrace = !straceProbe.error && straceProbe.status === 0;
+    if (process.platform === "linux") assert.ok(haveStrace, "strace is required on Linux to verify the hook starts no child process");
+    if (haveStrace) {
+      const traceFile = path.join(root, "trace.log");
+      const r = spawnSync("strace", ["-f", "-e", "trace=clone,clone3,fork,vfork,execve,execveat", "-o", traceFile, HOOK_BIN, "--agent", "claude-code"], { input: payload, cwd: repo, env, encoding: "utf8" });
       assert.equal(r.status, 0, r.stderr);
-      // D-M7-RR-2 (DECISIONS-r10 (2)): no PreToolUse hint, so every call is the native empty allow.
       assert.equal(r.stdout, "", "a plain ls is allowed with the native empty answer");
-      assert.deepEqual(r.calls, [], "PreToolUse for ls starts no child process");
-      hookCpu.push(r.cpuMs);
-      bareCpu.push(f.bareRun().cpuMs);
+      const trace = readFileSync(traceFile, "utf8");
+      const lines = trace.split("\n").filter((line) => line.trim() !== "");
+      const execs = lines.filter((line) => /\bexecve(at)?\(/.test(line));
+      assert.equal(execs.length, 1, "the hook binary must not exec a second program:\n" + trace);
+      for (const line of lines) {
+        if (/\b(fork|vfork)\(/.test(line)) assert.fail("PreToolUse for ls started a child process: " + line);
+        if (/\bclone3?\(/.test(line) && !line.includes("CLONE_THREAD")) assert.fail("PreToolUse for ls started a child process: " + line);
+      }
+    }
+    const hookCpu = [];
+    for (let i = 0; i < RUNS; i++) {
+      const timeFile = path.join(root, `time-${i}.txt`);
+      const r = spawnSync("bash", ["-c", "TIMEFORMAT='%U %S'; { time \"$@\"; } 2>\"$GP3_TIME_FILE\"", "gp3", HOOK_BIN, "--agent", "claude-code"], { input: payload, cwd: repo, env: { ...env, GP3_TIME_FILE: timeFile }, encoding: "utf8" });
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stdout, "", "a plain ls is allowed with the native empty answer");
+      const timing = readFileSync(timeFile, "utf8").trim().split(/\s+/);
+      assert.equal(timing.length, 2, "unexpected time output: " + timing.join(" "));
+      hookCpu.push((Number(timing[0]) + Number(timing[1])) * 1000);
     }
     // impl/09 §5.3, P4: PreToolUse never writes the journal. With no hint (D-M7-RR-2) it has no throttle
     // marker either, so it may not open the DB at all; when a DB exists, it holds no event row.
-    const keys = existsSync(f.projectsDir) ? readdirSync(f.projectsDir) : [];
+    const projectsDir = path.join(root, ".context-mode", "projects");
+    const keys = existsSync(projectsDir) ? readdirSync(projectsDir) : [];
     for (const k of keys) {
-      const dbPath = path.join(f.projectsDir, k, "context.db");
+      const dbPath = path.join(projectsDir, k, "context.db");
       if (!existsSync(dbPath)) continue;
       const h = new DatabaseSync(dbPath, { readOnly: true });
       try {
@@ -601,8 +625,8 @@ process.on("exit", () => {
         h.close();
       }
     }
-    const over = p95(hookCpu) - p95(bareCpu);
-    assert.ok(over <= HOOK_CPU_OVER_NODE_MS, `hook CPU p95 ${p95(hookCpu).toFixed(1)} ms is ${over.toFixed(1)} ms over bare Node ${p95(bareCpu).toFixed(1)} ms; budget ${HOOK_CPU_OVER_NODE_MS} ms`);
+    const cpu = p95(hookCpu);
+    assert.ok(cpu <= HOOK_CPU_OVER_NODE_MS, `hook CPU p95 ${cpu.toFixed(1)} ms exceeds the ${HOOK_CPU_OVER_NODE_MS} ms absolute budget`);
   });
 
   test("[M7] GP3/hook-perf-posttool-async: PostToolUse answers at once, spawns nothing, and its journal write is append-only (#1261)", (t) => {
