@@ -790,10 +790,12 @@ fn pd_inline_http(raw: str) -> bool {
     while mut_i >= 0 {
         let i = mut_i.to_u64()
         let qpos = i + needle.len()
-        let q = if qpos < low.len() { low.byte(qpos) } else { 0 }
-        if q != 0 && (q == '\'' || q == '"' || q == '`') {
-            if pd_starts_with_at_byte(low.clone(), qpos + 1, "http") {
-                return true
+        if qpos < low.len() {
+            let q = low.byte(qpos)
+            if q == '\'' || q == '"' || q == '`' {
+                if pd_starts_with_at_byte(low.clone(), qpos + 1, "http") {
+                    return true
+                }
             }
         }
         match pd_find_from_local(low.clone(), needle, i + 1) {

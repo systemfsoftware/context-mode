@@ -61,8 +61,23 @@ struct LexOut {
     bodies: Vec<u64>
 }
 
-fn pt_byte(s: str, i: u64) -> u8 {
-    if i < s.len() { s.byte(i) } else { 0 }
+fn pt_is_byte(s: str, i: u64, c: u8) -> bool {
+    i < s.len() && s.byte(i) == c
+}
+
+fn pt_is_boundary_at(s: str, i: u64) -> bool {
+    if i >= s.len() {
+        return true
+    }
+    pt_is_boundary(s.byte(i))
+}
+
+fn pt_is_blank_at(s: str, i: u64) -> bool {
+    i < s.len() && pt_is_blank(s.byte(i))
+}
+
+fn pt_is_digit_at(s: str, i: u64) -> bool {
+    i < s.len() && pt_is_digit(s.byte(i))
 }
 
 fn pt_has_byte(s: str, set: str, i: u64) -> bool {
@@ -114,14 +129,11 @@ fn pt_is_alpha(c: u8) -> bool {
 }
 
 fn pt_is_boundary(c: u8) -> bool {
-    if c == 0 {
-        return true
-    }
     bit_in(PT_BOUNDARY, c)
 }
 
 fn pt_is_blank(c: u8) -> bool {
-    c != 0 && bit_in(PT_BLANK, c)
+    bit_in(PT_BLANK, c)
 }
 
 fn bit_in(set: str, c: u8) -> bool {
@@ -154,7 +166,7 @@ fn pt_skip_single(mut st: LexState, i: u64) -> u64 {
 fn pt_skip_ansi(mut st: LexState, i: u64) -> u64 {
     let j = i + 2
     while j < st.n {
-        let c = pt_byte(st.s, j)
+        let c = st.s.byte(j)
         if c == '\\' {
             j += 2
             continue
@@ -171,7 +183,7 @@ fn pt_skip_ansi(mut st: LexState, i: u64) -> u64 {
 fn pt_skip_backtick(mut st: LexState, i: u64) -> u64 {
     let j = i + 1
     while j < st.n {
-        let c = pt_byte(st.s, j)
+        let c = st.s.byte(j)
         if c == '\\' {
             j += 2
             continue
@@ -188,7 +200,7 @@ fn pt_arith_end(s: str, i: u64) -> i64 {
     let open: u64 = 0
     let j = i + 2
     while j < s.len() {
-        let c = pt_byte(s, j)
+        let c = s.byte(j)
         if c == '(' {
             open += 1
         }
@@ -222,8 +234,7 @@ fn pt_cond_end(mut st: LexState, i: u64, depth: u64) -> i64 {
     let j = i + 2
     let open: u64 = 0
     while j < st.n {
-        let c = pt_byte(st.s, j)
-        let next = pt_byte(st.s, j + 1)
+        let c = st.s.byte(j)
         if c == '\\' {
             j += 2
             continue
@@ -236,11 +247,11 @@ fn pt_cond_end(mut st: LexState, i: u64, depth: u64) -> i64 {
             j = pt_skip_double(mut st, j, depth)
             continue
         }
-        if c == '$' && next == '(' {
+        if c == '$' && pt_is_byte(st.s, j + 1, '(') {
             j = pt_skip_dollar_paren(mut st, j, depth)
             continue
         }
-        if c == '$' && next == '{' {
+        if c == '$' && pt_is_byte(st.s, j + 1, '{') {
             j = pt_skip_brace(mut st, j, depth)
             continue
         }
@@ -248,8 +259,8 @@ fn pt_cond_end(mut st: LexState, i: u64, depth: u64) -> i64 {
             j = pt_skip_backtick(mut st, j)
             continue
         }
-        let blank_before = pt_is_blank(pt_byte(st.s, j - 1))
-        if blank_before && pt_at(st.s, j, "]]") && pt_is_boundary(pt_byte(st.s, j + 2)) {
+        let blank_before = pt_is_blank(st.s.byte(j - 1))
+        if blank_before && pt_at(st.s, j, "]]") && pt_is_boundary_at(st.s, j + 2) {
             if open == 0 {
                 return (j + 2).to_i64()
             }
@@ -257,7 +268,7 @@ fn pt_cond_end(mut st: LexState, i: u64, depth: u64) -> i64 {
             j += 2
             continue
         }
-        if blank_before && pt_at(st.s, j, "[[") && pt_is_blank(pt_byte(st.s, j + 2)) {
+        if blank_before && pt_at(st.s, j, "[[") && pt_is_blank_at(st.s, j + 2) {
             open += 1
             j += 2
             continue
@@ -274,7 +285,7 @@ struct PIo {
 
 fn pt_io_at(s: str, i: u64) -> Option<PIo> {
     let j = i
-    while pt_is_digit(pt_byte(s, j)) {
+    while pt_is_digit_at(s, j) {
         j += 1
     }
     if j == i {
@@ -294,10 +305,10 @@ fn pt_io_at(s: str, i: u64) -> Option<PIo> {
             let e = j + op.len()
             let dup = op.ends_with("&")
             if dup {
-                if pt_byte(s, e) == '-' {
+                if pt_is_byte(s, e, '-') {
                     e += 1
                 } else {
-                    while pt_is_digit(pt_byte(s, e)) {
+                    while pt_is_digit_at(s, e) {
                         e += 1
                     }
                 }
@@ -312,8 +323,7 @@ fn pt_io_at(s: str, i: u64) -> Option<PIo> {
 fn pt_skip_double(mut st: LexState, i: u64, depth: u64) -> u64 {
     let j = i + 1
     while j < st.n {
-        let c = pt_byte(st.s, j)
-        let next = pt_byte(st.s, j + 1)
+        let c = st.s.byte(j)
         if c == '\\' {
             j += 2
             continue
@@ -321,11 +331,11 @@ fn pt_skip_double(mut st: LexState, i: u64, depth: u64) -> u64 {
         if c == '"' {
             return j + 1
         }
-        if c == '$' && next == '(' {
+        if c == '$' && pt_is_byte(st.s, j + 1, '(') {
             j = pt_skip_dollar_paren(mut st, j, depth)
             continue
         }
-        if c == '$' && next == '{' {
+        if c == '$' && pt_is_byte(st.s, j + 1, '{') {
             j = pt_skip_brace(mut st, j, depth)
             continue
         }
@@ -343,8 +353,7 @@ fn pt_skip_brace(mut st: LexState, i: u64, depth: u64) -> u64 {
     let j = i + 2
     let open: u64 = 0
     while j < st.n {
-        let c = pt_byte(st.s, j)
-        let next = pt_byte(st.s, j + 1)
+        let c = st.s.byte(j)
         if c == '\\' {
             j += 2
             continue
@@ -357,7 +366,7 @@ fn pt_skip_brace(mut st: LexState, i: u64, depth: u64) -> u64 {
             j = pt_skip_double(mut st, j, depth)
             continue
         }
-        if c == '$' && next == '(' {
+        if c == '$' && pt_is_byte(st.s, j + 1, '(') {
             j = pt_skip_dollar_paren(mut st, j, depth)
             continue
         }
@@ -382,8 +391,7 @@ fn pt_skip_brace(mut st: LexState, i: u64, depth: u64) -> u64 {
 fn pt_read_word(mut st: LexState, i: u64, depth: u64) -> u64 {
     let j = i
     while j < st.n {
-        let c = pt_byte(st.s, j)
-        let next = pt_byte(st.s, j + 1)
+        let c = st.s.byte(j)
         if pt_is_boundary(c) {
             break
         }
@@ -399,15 +407,15 @@ fn pt_read_word(mut st: LexState, i: u64, depth: u64) -> u64 {
             j = pt_skip_double(mut st, j, depth)
             continue
         }
-        if c == '$' && next == '\'' {
+        if c == '$' && pt_is_byte(st.s, j + 1, '\'') {
             j = pt_skip_ansi(mut st, j)
             continue
         }
-        if c == '$' && next == '(' {
+        if c == '$' && pt_is_byte(st.s, j + 1, '(') {
             j = pt_skip_dollar_paren(mut st, j, depth)
             continue
         }
-        if c == '$' && next == '{' {
+        if c == '$' && pt_is_byte(st.s, j + 1, '{') {
             j = pt_skip_brace(mut st, j, depth)
             continue
         }
@@ -477,8 +485,7 @@ fn lex_span(mut st: LexState, from: u64, in_paren: bool, depth: u64, mut out: Le
     let tag_strip: i64 = -1
     let pending: Vec<Heredoc> = []
     while i < st.n {
-        let c = pt_byte(s, i)
-        let next = pt_byte(s, i + 1)
+        let c = s.byte(i)
         if c == ' ' || c == '\t' {
             i += 1
             continue
@@ -508,7 +515,7 @@ fn lex_span(mut st: LexState, from: u64, in_paren: bool, depth: u64, mut out: Le
             continue
         }
         if c == '#' {
-            while i < st.n && pt_byte(s, i) != '\n' && pt_byte(s, i) != '\r' {
+            while i < st.n && s.byte(i) != '\n' && s.byte(i) != '\r' {
                 i += 1
             }
             continue
@@ -538,7 +545,7 @@ fn lex_span(mut st: LexState, from: u64, in_paren: bool, depth: u64, mut out: Le
             },
             .None => {}
         }
-        if pt_at(s, i, "[[") && pt_is_blank(pt_byte(s, i + 2)) {
+        if pt_at(s, i, "[[") && pt_is_blank_at(s, i + 2) {
             let e = pt_cond_end(mut st, i, depth)
             if e > 0 {
                 let eu = e.to_u64()
@@ -586,9 +593,9 @@ fn lex_span(mut st: LexState, from: u64, in_paren: bool, depth: u64, mut out: Le
         if op_found {
             continue
         }
-        if (c == '$' && next == '(') || c == '`' {
+        if (c == '$' && pt_is_byte(s, i + 1, '(')) || c == '`' {
             let e = if c == '`' { pt_skip_backtick(mut st, i) } else { pt_skip_dollar_paren(mut st, i, depth) }
-            if pt_is_boundary(pt_byte(s, e)) {
+            if pt_is_boundary_at(s, e) {
                 let txt = pt_str_slice(s, i, e)
                 pt_push_tok(mut out, .Unhandled, txt, i, e)
                 i = e
@@ -629,10 +636,10 @@ pub fn pt_dequote(word: str) -> str {
     let n = word.len()
     let i: u64 = 0
     while i < n {
-        let c = pt_byte(word, i)
+        let c = word.byte(i)
         if c == '\\' {
             if i + 1 < n {
-                out.push_byte(pt_byte(word, i + 1))
+                out.push_byte(word.byte(i + 1))
             }
             i += 2
             continue
@@ -644,23 +651,23 @@ pub fn pt_dequote(word: str) -> str {
             }
             let k = i + 1
             while k < j {
-                out.push_byte(pt_byte(word, k))
+                out.push_byte(word.byte(k))
                 k += 1
             }
             i = j + 1
             continue
         }
-        if c == '$' && pt_byte(word, i + 1) == '\'' {
+        if c == '$' && pt_is_byte(word, i + 1, '\'') {
             let j = i + 2
-            while j < n && pt_byte(word, j) != '\'' {
-                if pt_byte(word, j) == '\\' {
+            while j < n && word.byte(j) != '\'' {
+                if word.byte(j) == '\\' {
                     if j + 1 < n {
-                        out.push_byte(pt_byte(word, j + 1))
+                        out.push_byte(word.byte(j + 1))
                     }
                     j += 2
                     continue
                 }
-                out.push_byte(pt_byte(word, j))
+                out.push_byte(word.byte(j))
                 j += 1
             }
             i = j + 1
@@ -668,14 +675,13 @@ pub fn pt_dequote(word: str) -> str {
         }
         if c == '"' {
             let j = i + 1
-            while j < n && pt_byte(word, j) != '"' {
-                let e = pt_byte(word, j + 1)
-                if pt_byte(word, j) == '\\' && e != 0 && bit_in(PT_DQ_ESCAPABLE, e) {
-                    out.push_byte(e)
+            while j < n && word.byte(j) != '"' {
+                if word.byte(j) == '\\' && j + 1 < n && bit_in(PT_DQ_ESCAPABLE, word.byte(j + 1)) {
+                    out.push_byte(word.byte(j + 1))
                     j += 2
                     continue
                 }
-                out.push_byte(pt_byte(word, j))
+                out.push_byte(word.byte(j))
                 j += 1
             }
             i = j + 1
@@ -693,8 +699,7 @@ pub fn substitutions(text: str) -> Vec<PSubstitution> {
     let in_double = false
     let i: u64 = 0
     while i < st.n {
-        let c = pt_byte(text, i)
-        let next = pt_byte(text, i + 1)
+        let c = text.byte(i)
         if c == '\\' {
             i += 2
             continue
@@ -703,7 +708,7 @@ pub fn substitutions(text: str) -> Vec<PSubstitution> {
             i = pt_skip_single(mut st, i)
             continue
         }
-        if !in_double && c == '$' && next == '\'' {
+        if !in_double && c == '$' && pt_is_byte(text, i + 1, '\'') {
             i = pt_skip_ansi(mut st, i)
             continue
         }
@@ -712,12 +717,12 @@ pub fn substitutions(text: str) -> Vec<PSubstitution> {
             i += 1
             continue
         }
-        if c == '$' && next == '{' {
+        if c == '$' && pt_is_byte(text, i + 1, '{') {
             i += 2
             continue
         }
         let proc_in = pt_at(text, i, "<(")
-        if (c == '$' && next == '(') || (!in_double && (proc_in || pt_at(text, i, ">("))) {
+        if (c == '$' && pt_is_byte(text, i + 1, '(')) || (!in_double && (proc_in || pt_at(text, i, ">("))) {
             let open = i + 1
             if c == '$' && pt_at(text, open, "((") {
                 if pt_arith_end(text, open) > 0 {
@@ -727,7 +732,7 @@ pub fn substitutions(text: str) -> Vec<PSubstitution> {
             }
             let scratch = LexOut { collect: false, tokens: [], bodies: [] }
             let e = lex_span(mut st, open + 1, true, 1, mut scratch)
-            let body_end = if e > open + 1 && pt_byte(text, e - 1) == ')' { e - 1 } else { e }
+            let body_end = if e > open + 1 && text.byte(e - 1) == ')' { e - 1 } else { e }
             let wrapper = if c == '$' { "$()" } else if proc_in { "<()" } else { ">()" }
             found.push(PSubstitution { wrapper, body: pt_str_slice(text, open + 1, body_end) })
             i = e
@@ -735,7 +740,7 @@ pub fn substitutions(text: str) -> Vec<PSubstitution> {
         }
         if c == '`' {
             let e = pt_skip_backtick(mut st, i)
-            let body_end = if e > i + 1 && pt_byte(text, e - 1) == '`' { e - 1 } else { e }
+            let body_end = if e > i + 1 && text.byte(e - 1) == '`' { e - 1 } else { e }
             found.push(PSubstitution { wrapper: "`", body: pt_str_slice(text, i + 1, body_end) })
             i = e
             continue
@@ -746,17 +751,20 @@ pub fn substitutions(text: str) -> Vec<PSubstitution> {
 }
 
 pub fn is_assignment(word: str) -> bool {
-    let first = pt_byte(word, 0)
+    if word.len() == 0 {
+        return false
+    }
+    let first = word.byte(0)
     if !(pt_is_alpha(first) || first == '_') {
         return false
     }
     let i: u64 = 1
     while i < word.len() {
-        let c = pt_byte(word, i)
+        let c = word.byte(i)
         if c == '=' {
             return true
         }
-        if c == '+' && pt_byte(word, i + 1) == '=' {
+        if c == '+' && pt_is_byte(word, i + 1, '=') {
             return true
         }
         if !(pt_is_alpha(c) || pt_is_digit(c) || c == '_') {

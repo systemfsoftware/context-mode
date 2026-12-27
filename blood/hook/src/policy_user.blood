@@ -223,15 +223,14 @@ fn pu_match_starts(toks: Vec<GlobTok>, text: str, path: bool, ends: Vec<u8>) -> 
         while mt_j >= 0 {
             let j = mt_j.to_u64()
             let has = j < n
-            let ch = if has { text.byte(j) } else { 0 }
             let val = false
             match tok.kind {
-                .Lit => val = has && ch == tok.c && next[j + 1] == 1,
-                .Any1 => val = has && !(path && ch == '/') && next[j + 1] == 1,
+                .Lit => val = has && text.byte(j) == tok.c && next[j + 1] == 1,
+                .Any1 => val = has && !(path && text.byte(j) == '/') && next[j + 1] == 1,
                 .Star => {
                     if next[j] == 1 {
                         val = true
-                    } else if has && !(path && ch == '/') {
+                    } else if has && !(path && text.byte(j) == '/') {
                         val = cur[j + 1] == 1
                     }
                 },
@@ -243,7 +242,7 @@ fn pu_match_starts(toks: Vec<GlobTok>, text: str, path: bool, ends: Vec<u8>) -> 
                     }
                 },
                 .GlobstarDir => {
-                    if has && ch == '/' && next[j + 1] == 1 {
+                    if has && text.byte(j) == '/' && next[j + 1] == 1 {
                         acc = true
                     }
                     val = next[j] == 1 || acc
@@ -265,8 +264,7 @@ fn pu_glob_match(glob: str, text: str, path: bool) -> bool {
     let toks = pu_tokenize(glob, path)
     if toks.len() > 0 {
         let first = toks[0]
-        let t0: u8 = if text.len() > 0 { text.byte(0) } else { 0 }
-        if first.kind is .Lit && t0 != first.c {
+        if first.kind is .Lit && (text.len() == 0 || text.byte(0) != first.c) {
             return false
         }
     }
