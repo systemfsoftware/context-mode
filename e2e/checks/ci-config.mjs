@@ -36,8 +36,8 @@ function main() {
 
   if (!/os:\s*\[[^\]]*macos-latest[^\]]*\]/.test(src) ||
       !/os:\s*\[[^\]]*ubuntu-latest[^\]]*\]/.test(src) ||
-      !/os:\s*\[[^\]]*windows-latest[^\]]*\]/.test(src)) {
-    return fail("ci.yml matrix must list macos-latest, ubuntu-latest, windows-latest");
+      /os:\s*\[[^\]]*windows-latest[^\]]*\]/.test(src)) {
+    return fail("ci.yml matrix must list macos-latest and ubuntu-latest, not windows-latest");
   }
   if (!src.includes("24.15.0") || !/node:\s*\[[^\]]*24\.15\.0[^\]]*26/.test(src.replace(/\s/g, ""))) {
     // tolerant secondary check: both version strings present at all
