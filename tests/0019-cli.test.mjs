@@ -66,6 +66,8 @@ describe("ADR-0019 cli", () => {
       copyFileSync(path.join(out, "cli.mjs"), path.join(dir, "cli.mjs"));
       writeFileSync(path.join(dir, "server.mjs"), FAKE_SERVER);
       writeFileSync(path.join(dir, "hook.mjs"), FAKE_HOOK);
+      copyFileSync(path.join(out, "hook"), path.join(dir, "hook"));
+      chmodSync(path.join(dir, "hook"), 0o755);
       writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "context-mode", version: "2.0.0", type: "module" }));
       cpSync(path.join(REPO, "skills"), path.join(dir, "skills"), { recursive: true }); // ADR-0020: package ships skills/
       cpSync(path.join(REPO, "skills"), path.join(dir, "pi", "skills"), { recursive: true }); // D-HQ-SKILLS-1: pi prefix is ""

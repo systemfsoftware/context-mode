@@ -1,0 +1,25 @@
+namespace context_mode_hook
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Shim } {
+        let argv = std.os.args()
+        let args = parse_args(argv)
+        if !known_agent(args.agent) {
+            let quoted = std.json.encode<str>(args.agent)
+            let names = known_agents_csv()
+            std.sys.Stdio.eprintln("hooks: unknown --agent $quoted. Fix: pass --agent with one of $names.")
+            return 0u8
+        }
+        let input: Result<std.bytes.Bytes, std.sys.IoError> = try std.sys.Stdio.read_all_bytes(std.u64.MAX)
+        let data = match input {
+            .Ok(b) => b,
+            .Err(e) => return stdin_failure(args.agent, "$e"),
+        }
+        let bytes: [u8] = data.view_of()
+        let root = valid_json_root(bytes)
+        if is_codex_stop(args.agent, root) {
+            return 0u8
+        }
+        forward(args, bytes, root)
+    }
+}

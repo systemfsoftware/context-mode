@@ -179,7 +179,12 @@ test("[M6] GP-SETUP/npm-pack-install-setup-twice-remove: the packed npm bin sets
   // D4: the v1 hook command became the absolute form; no v1 command remains.
   const codexHooks = readFileSync(path.join(home, ".codex", "hooks.json"), "utf8");
   assert.ok(!codexHooks.includes("context-mode hook"), "codex v1 hook form rewritten");
-  assert.ok(codexHooks.includes("hook.mjs") && codexHooks.includes("--agent codex"), "codex hook is node <abs>/hook.mjs --agent codex");
+  const hookPath = JSON.stringify(path.join(pkgDir, "hook"));
+  const hookCommands = [];
+  const collect = (v) => { if (typeof v === "string") { if (v.includes(" --agent ")) hookCommands.push(v); } else if (Array.isArray(v)) v.forEach(collect); else if (v && typeof v === "object") Object.values(v).forEach(collect); };
+  collect(JSON.parse(codexHooks));
+  assert.ok(hookCommands.some((c) => c.startsWith(hookPath + " --agent codex") && c.includes(" --node ")), `codex hook starts the installed native hook binary with --agent codex and pinned node: ${JSON.stringify(hookCommands)}`);
+  assert.ok(!codexHooks.includes("hook.mjs"), "codex hook no longer names hook.mjs");
   assert.ok(!readFileSync(path.join(home, ".claude", "settings.json"), "utf8").includes("context-mode hook"), "claude v1 hook dropped (the plugin ships its own)");
   const afterFirst = snapshot(home);
 

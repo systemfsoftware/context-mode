@@ -16,6 +16,7 @@ import { spawnForm, whichBin } from "../src/setup/spawn-bin.ts";
 import { TOOL_ORDER } from "../src/core/contracts/constants.ts";
 import { generateManifests } from "../build/manifests.ts";
 import { listCopilotHooks } from "../src/setup/copilot-hooks.ts";
+import { writeHookBinary } from "./_lib/hook-binary.mjs";
 
 // Agent describes run concurrently (each owns its temp dirs and fake provider). Tests inside one describe stay serial:
 // they share the built package, and a concurrent run hit ENOTEMPTY on the shared temp dir (codex).
@@ -282,6 +283,7 @@ describe("ADR-0020 fire, hook-config hosts", { concurrency: CONC }, () => {
   });
   `);
       writeFileSync(join(dir, "hook.mjs"), `import ${JSON.stringify(HOOK)};\n`); // the real hook entry, run through the setup-written command
+      writeHookBinary(dir);
       writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "context-mode", version: "2.0.0" }));
       generateManifests(dir);
       for (const s of SKILLS) cpSync(join(REPO, "skills", s), join(dir, "skills", s), { recursive: true });
@@ -486,6 +488,7 @@ describe("ADR-0020 fire, hook-config hosts", { concurrency: CONC }, () => {
   });
   `);
       writeFileSync(path.join(dir, "hook.mjs"), `let s = ""; process.stdin.on("data", (d) => { s += d; }); process.stdin.on("end", () => { const p = JSON.parse(s); if (!JSON.stringify(p).includes("context-mode-doctor-hook-runs")) return; process.stderr.write("deny: run ctx_execute; ctx_search( finds the rest\\n"); process.exit(2); });\n`);
+      writeHookBinary(dir);
       writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "context-mode", version: "2.0.0" }));
       const skills = path.join(import.meta.dirname, "..", "skills");
       for (const rel of ["skills", path.join("pi", "skills"), path.join("claude-code", "skills")]) cpSync(skills, path.join(dir, rel), { recursive: true });

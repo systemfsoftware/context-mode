@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { claudeDirOf, codexDirOf, codexPluginHomeOf, copilotDirOf, dataRootOf, geminiDirOf, kiroDirOf, opencodeDirOf } from "../core/project/config-dir.ts";
-import { AGENT_HOME_DIR, D2_NODE_DETAIL, D2_NODE_FIX, D2_SQLITE_DETAIL, D2_SQLITE_FIX, DB_FILE_NAME, MCP_ENV_FIELD, MCP_ENV_VARS_FIELD, MCP_TOOLS_FIELD, SETUP_MANIFEST_FILE, NATIVE_INSTALL, OPENCODE_CONFIG_FILES, OPENCODE_PLUGIN_KEY, OPENCODE_PLUGINS_KEY, OPENCODE_PLUGIN_PATH, PROJECTS_DIR_NAME, SERVER_KEY, TOOL_ORDER, UPGRADE_KEEP_ASIDE_REASONS, UPGRADE_REPORT_ONLY_REASONS } from "../core/contracts/constants.ts";
+import { AGENT_HOME_DIR, D2_NODE_DETAIL, D2_NODE_FIX, D2_SQLITE_DETAIL, D2_SQLITE_FIX, DB_FILE_NAME, HOOK_BINARY_FILE, HOOK_NODE_ARG, HOST_NODE_COMMAND, MCP_ENV_FIELD, MCP_ENV_VARS_FIELD, MCP_TOOLS_FIELD, SETUP_MANIFEST_FILE, NATIVE_INSTALL, OPENCODE_CONFIG_FILES, OPENCODE_PLUGIN_KEY, OPENCODE_PLUGINS_KEY, OPENCODE_PLUGIN_PATH, PROJECTS_DIR_NAME, SERVER_KEY, TOOL_ORDER, UPGRADE_KEEP_ASIDE_REASONS, UPGRADE_REPORT_ONLY_REASONS } from "../core/contracts/constants.ts";
 import { CtxError, formatError } from "../core/contracts/errors.ts";
 import { nodeTooOld } from "../core/hooks/fallback.ts";
 import { ADAPTERS, getAdapter } from "../adapters/table.ts";
@@ -25,9 +25,11 @@ import { channelOf, compareVersions } from "../core/ops/doctor-env.ts";
 import { isNativeOpencodeEntry, OPENCODE_PACKAGE_DIR_HINT, opencodeDirPlugin, opencodeDirPlugins, opencodePluginDirs, opencodeProjectDir } from "../core/ops/doctor-config.ts";
 import { atomicWriteFile, renameWithRetry, unlinkWithRetry } from "../core/ops/atomic-file.ts";
 import { editHostConfigText, hostConfigValueAt, parseHostConfig } from "../core/ops/host-config.ts";
+import { hookProgramPath, isAnyOwnHookCommand } from "../core/ops/hook-command.ts";
+import { bloodPreflightError } from "../core/ops/blood-runtime.ts";
 import { OMP_DISABLED_SERVERS_KEY, ompImportFiles, ompImportsUs } from "../core/ops/omp-import.ts";
 import { hostLayout, hostText, withLayout } from "../core/ops/host-text.ts";
-import { AGENT_FLAG, BACKUP_DIR, COMMAND_SKILLS, HOOK_BUNDLE, SERVER_BUNDLE, LOCK_FILE, SKILL_FILE, assertWritable, buildRegistry, configEdits, hookCommandString, renderSkill } from "./registry.ts";
+import { AGENT_FLAG, BACKUP_DIR, COMMAND_SKILLS, SERVER_BUNDLE, LOCK_FILE, SKILL_FILE, assertWritable, buildRegistry, configEdits, hookCommandString, renderSkill } from "./registry.ts";
 import type { CheckRow, HookFile, HookInstall, NativePlugin, SetupContext } from "./registry.ts";
 import { envValue, pathEntries, spawnForm, spawnShim, whichBin, winCmdLine } from "./spawn-bin.ts";
 export { spawnForm, spawnShim, whichBin, winCmdLine };
@@ -59,7 +61,7 @@ export interface AgentResult {
   /** D-R54-OC-PLUGINS-DIR-1: the fix line when it is not the setup command. */
   fix?: string;
 }
-export interface SetupResult { exitCode: number; agents: AgentResult[]; backupDir?: string; error?: string; }
+export interface SetupResult { exitCode: number; agents: AgentResult[]; backupDir?: string; error?: string; preflight?: true; }
 export interface SetupOptions extends SetupContext {
   agents?: AgentId[]; runId?: string; dryRun?: boolean;
   /** #1328 D-NODE-OLD-1: the Node that runs setup and the server it writes (default process.version). */
@@ -203,18 +205,9 @@ function planHookFile(row: CheckRow, hf: HookFile): FileEdit | undefined {
   return changes.length ? { file: hf.file, before, after: JSON.stringify(doc, null, 2) + "\n", changes } : undefined;
 }
 
-// Z-WIN-4 (D-WIN-HOOKMERGE-1): an own hook command is found by a stable marker, not by the full command string. The
-// marker is `hook.mjs` (after a path separator or a quote) then `--agent <id>` and the end of the string. A node upgrade,
-// C:\\ vs c:\\, an 8.3 short name or an nvm-windows switch changes the paths before the marker; the marker stays.
-// String search only (rule: no regex as a mechanism). A leading `& ` (the PowerShell field) is before the marker.
-const MARK_LEFT = ["/", "\\", '"'];
+/** Own hook commands: the current binary form, or the old node hook.mjs form setup replaces in place. */
 export function isOwnHookCommand(cmd: unknown, agent: string): boolean {
-  if (typeof cmd !== "string") return false;
-  const at = cmd.lastIndexOf(HOOK_BUNDLE);
-  if (at <= 0 || !MARK_LEFT.includes(cmd[at - 1])) return false;
-  let tail = cmd.slice(at + HOOK_BUNDLE.length);
-  if (tail.startsWith('"')) tail = tail.slice(1);
-  return tail.trim() === `${AGENT_FLAG} ${agent}`;
+  return isAnyOwnHookCommand(cmd, agent);
 }
 const holdsOwn = (v: unknown, agent: string): boolean =>
   typeof v === "string" ? isOwnHookCommand(v, agent)
@@ -718,7 +711,8 @@ function mcpCheck(cmd: string[], env: SetupContext["env"]): Promise<Check> {
 }
 
 function hookRound(row: CheckRow, env: SetupContext["env"]): Check {
-  const cmd = row.hookRunCommand; // absolute node: the written line may use bare node (D-C166-WIN-FIRE-2)
+  const cmd = row.hookRunCommand;
+  const node = hookNodeOf(cmd);
   const input = JSON.stringify(row.goldenPayload);
   const wall: number[] = [];
   const bare: number[] = [];
@@ -730,7 +724,7 @@ function hookRound(row: CheckRow, env: SetupContext["env"]): Check {
     const out = `${r.stdout}`.trim(); // the golden payload is a harmless shell call: no answer, or one JSON object
     if (out) { let j: unknown; try { j = JSON.parse(out); } catch { /* below */ } if (!isObj(j)) return { name: "hook", ok: false, detail: `hook answer is not a JSON object: ${out.slice(0, 200)}` }; }
     t = performance.now();
-    spawnSync(cmd[0], ["-e", ""], { env, timeout: VERIFY_TIMEOUT_MS, windowsHide: true });
+    spawnSync(node, ["-e", ""], { env, timeout: VERIFY_TIMEOUT_MS, windowsHide: true });
     bare.push(performance.now() - t);
   }
   const wallP95Ms = Math.round(p95(wall));
@@ -994,10 +988,11 @@ function diskHookCheck(row: CheckRow, n: NativePlugin, dir: string): Check {
 const EXT_BUNDLE_DIR = ["plugins", "claude-code"];
 function diskRow(row: CheckRow, n: NativePlugin, dir: string): CheckRow {
   const bundle = (f: string): string => path.join(dir, ...EXT_BUNDLE_DIR, f);
+  const hook = [bundle(HOOK_BINARY_FILE), AGENT_FLAG, row.id, HOOK_NODE_ARG, hookNodeOf(row.hookRunCommand)];
   return { ...nativeRow(row, n), listCommand: undefined,
     serverCommand: [row.serverCommand[0], bundle(SERVER_BUNDLE), AGENT_FLAG, row.id],
-    hookRunCommand: [row.hookRunCommand[0], bundle(HOOK_BUNDLE), AGENT_FLAG, row.id],
-    ...(row.hookCommand ? { hookCommand: [row.hookRunCommand[0], bundle(HOOK_BUNDLE), AGENT_FLAG, row.id] } : {}) };
+    hookRunCommand: hook,
+    ...(row.hookCommand ? { hookCommand: hook } : {}) };
 }
 
 /** The host's own install as its list command shows it (undefined: not listed in that form, setup owns the agent). */
@@ -1381,13 +1376,15 @@ export function detectAgents(reg: CheckRow[], ctx: SetupContext): AgentId[] {
 // ---------- entry points ----------
 
 export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
-  const ctx: SetupContext = { home: opts.home, pkgDir: opts.pkgDir, env: opts.env, cwd: opts.cwd };
+  const ctx: SetupContext = { home: opts.home, pkgDir: opts.pkgDir, env: opts.env, cwd: opts.cwd, platform: opts.platform, arch: opts.arch };
   const runId = opts.runId ?? new Date().toISOString().split(":").join("-").split(".").join("-");
-  const reg = buildRegistry(ctx);
   // preflight. #1328 D-NODE-OLD-1: Node first. Below NODE_MIN the server serves only ctx_doctor, so every agent
   // would fail verify and roll back; one line names the cause and the fix instead.
   const nodeVersion = opts.nodeVersion ?? process.version;
   if (nodeTooOld(nodeVersion)) return { exitCode: 1, agents: [], error: formatError("NODE_TOO_OLD", { v: nodeVersion }) };
+  const blocked = bloodPreflightError(ctx.pkgDir, ctx.platform ?? process.platform, ctx.arch ?? process.arch);
+  if (blocked !== null) return { exitCode: 1, agents: [], error: blocked, preflight: true };
+  const reg = buildRegistry(ctx);
   for (const f of ["server.mjs", "hook.mjs"]) {
     if (!existsSync(path.join(ctx.pkgDir, f))) return { exitCode: 1, agents: [], error: `preflight: ${path.join(ctx.pkgDir, f)} is missing` };
   }
@@ -1499,7 +1496,9 @@ async function setupRow(row: CheckRow, ctx: SetupContext, run: Run, dryRun: bool
 export const V1_FORM_REASON = "old context-mode entry, run: context-mode setup";
 export const NOT_SET_UP_REASON = "not set up, run context-mode setup";
 export async function runDoctor(opts: SetupOptions): Promise<SetupResult> {
-  const ctx: SetupContext = { home: opts.home, pkgDir: opts.pkgDir, env: opts.env, cwd: opts.cwd };
+  const ctx: SetupContext = { home: opts.home, pkgDir: opts.pkgDir, env: opts.env, cwd: opts.cwd, platform: opts.platform, arch: opts.arch };
+  const blocked = bloodPreflightError(ctx.pkgDir, ctx.platform ?? process.platform, ctx.arch ?? process.arch);
+  if (blocked !== null) return { exitCode: 1, agents: [], error: blocked, preflight: true };
   const reg = buildRegistry(ctx);
   for (const f of ["server.mjs", "hook.mjs"]) {
     if (!existsSync(path.join(ctx.pkgDir, f))) return { exitCode: 1, agents: [], error: `preflight: ${path.join(ctx.pkgDir, f)} is missing` };
@@ -1554,8 +1553,12 @@ function missingPinnedChecks(row: CheckRow): Check[] {
     let doc: unknown;
     try { doc = JSON.parse(hooksText); } catch { doc = undefined; }
     const walk = (v: unknown): void => {
-      if (typeof v === "string") { if (isOwnHookCommand(v, row.id)) paths.push(hookPathOf(v)); }
-      else if (Array.isArray(v)) v.forEach(walk);
+      if (typeof v === "string") {
+        if (isOwnHookCommand(v, row.id)) {
+          const p = hookProgramPath(v);
+          if (p !== null) paths.push(p);
+        }
+      } else if (Array.isArray(v)) v.forEach(walk);
       else if (isObj(v)) Object.values(v).forEach(walk);
     };
     if (isObj(doc)) walk(doc.hooks);
@@ -1564,12 +1567,10 @@ function missingPinnedChecks(row: CheckRow): Check[] {
     .map((f) => ({ name: "missing-file", ok: false, detail: `${f} does not exist (a Codex plugin update replaces its version dir); run: context-mode setup` }));
 }
 
-/** The hook.mjs path in an own hook command: from the quote or space before it up to HOOK_BUNDLE. */
-function hookPathOf(cmd: string): string {
-  const at = cmd.lastIndexOf(HOOK_BUNDLE);
-  const end = at + HOOK_BUNDLE.length;
-  const start = cmd[end] === '"' ? cmd.lastIndexOf('"', at) + 1 : cmd.lastIndexOf(" ", at) + 1;
-  return cmd.slice(start, end);
+/** The node path setup pinned in a hook command, else bare `node`. */
+function hookNodeOf(cmd: readonly string[]): string {
+  const at = cmd.indexOf(HOOK_NODE_ARG);
+  return at >= 0 && at + 1 < cmd.length ? cmd[at + 1] : HOST_NODE_COMMAND;
 }
 
 /** D-OC2-NATIVE-CMD-1: doctor on OpenCode 2 with no plugin entry names the host's own command next to the setup fix. */

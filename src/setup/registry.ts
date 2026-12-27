@@ -5,7 +5,7 @@ import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
 
 import { ADAPTERS, getAdapter } from "../adapters/table.ts";
-import { AGENT_HOME_DIR, PLUGIN_MARKETPLACE_NAME, HOST_NODE_COMMAND, HOST_PLUGINS_DIR_NAME, INSTALLED_PLUGINS_FILE, MCP_ENV_FIELD, OPENCODE_BASE_CONFIG_FILE, OWN_MCP_ENTRY, SERVER_KEY, SETUP_BACKUP_DIR_NAME, TOOL_ORDER } from "../core/contracts/constants.ts";
+import { AGENT_HOME_DIR, PLUGIN_MARKETPLACE_NAME, HOST_NODE_COMMAND, HOST_PLUGINS_DIR_NAME, HOOK_BINARY_FILE, HOOK_NODE_ARG, INSTALLED_PLUGINS_FILE, MCP_ENV_FIELD, OPENCODE_BASE_CONFIG_FILE, OWN_MCP_ENTRY, SERVER_KEY, SETUP_BACKUP_DIR_NAME, TOOL_ORDER } from "../core/contracts/constants.ts";
 import type { AgentId, AdapterRow, HostConfigFormat } from "../core/contracts/types.ts";
 import { claudeDirOf, claudeProfileEnv, copilotDirOf, geminiDirOf, kiroDirOf, opencodeDirOf, ownMcpFileOf } from "../core/project/config-dir.ts";
 import { ownMcpValue } from "../core/ops/host-config.ts";
@@ -26,7 +26,7 @@ export const INSTRUCTION_FILES: readonly string[] = Object.freeze([
   "CLAUDE.md", "AGENTS.md", "AGENTS.override.md", "GEMINI.md", "QWEN.md", "copilot-instructions.md", "KIRO.md",
 ]);
 
-export interface SetupContext { home: string; pkgDir: string; env: Record<string, string | undefined>; platform?: NodeJS.Platform;
+export interface SetupContext { home: string; pkgDir: string; env: Record<string, string | undefined>; platform?: NodeJS.Platform; arch?: string;
   /** D-R54-OC-PLUGINS-DIR-1: the project OpenCode runs in (its .opencode/plugins dir loads plugins too); default process.cwd(). */
   cwd?: string; }
 
@@ -186,10 +186,6 @@ export function stableNodePath(execPath: string, fs: NodePathFs = REAL_FS): stri
   return execPath;
 }
 
-/** Agents whose Windows hook shell may be PowerShell: their written hook line starts with bare `node`
- *  (D-C166-WIN-FIRE-1 codex, D-R44-QWEN-WIN-1 qwen, D-1375-COPILOT-WIN-1 copilot-cli and vscode). */
-const BARE_NODE_ON_WINDOWS: readonly AgentId[] = ["codex", "qwen", "copilot-cli", "vscode"];
-
 /** The node setup writes into host configs (D-STABLE-NODE-1). */
 export const SETUP_NODE = stableNodePath(process.execPath);
 
@@ -197,10 +193,29 @@ function serverCmd(ctx: SetupContext, id: AgentId): string[] {
   return [SETUP_NODE, path.join(ctx.pkgDir, SERVER_BUNDLE), AGENT_FLAG, id];
 }
 
+function quoteDouble(arg: string): string {
+  let out = '"';
+  for (let i = 0; i < arg.length; i++) {
+    const ch = arg.charAt(i);
+    if (ch === '"' || ch === "$" || ch === "\u0060") {
+      out += "\\" + ch;
+    } else if (ch === "\\") {
+      const next = arg.charAt(i + 1);
+      if (next === "" || next === "\\" || next === '"' || next === "$" || next === "\u0060" || next === "\n") out += "\\\\";
+      else out += ch;
+    } else {
+      out += ch;
+    }
+  }
+  return out + '"';
+}
+
+function formatHookCommand(argv: readonly string[]): string {
+  return argv.map((arg, i) => (i === 0 || argv[i - 1] === HOOK_NODE_ARG) && arg !== HOOK_BINARY_FILE && arg !== HOST_NODE_COMMAND ? quoteDouble(arg) : arg).join(" ");
+}
 /** D4: the one v2 hook command string (quoted, so paths with spaces survive the host shell). */
 export function hookCommandString(row: CheckRow): string {
-  const [node, file, flag, id] = row.hookCommand ?? [];
-  return `${node === HOST_NODE_COMMAND ? node : `"${node}"`} "${file}" ${flag} ${id}`;
+  return formatHookCommand(row.hookCommand ?? []);
 }
 
 function golden(row: AdapterRow, home: string): Record<string, unknown> {
@@ -329,15 +344,10 @@ export function buildRegistry(ctx: SetupContext): CheckRow[] {
     const id = row.id;
     const config = configFor(ctx, id);
     const hookFiles = hookFilesFor(ctx, id);
-    const runCommand = [SETUP_NODE, path.join(ctx.pkgDir, HOOK_BUNDLE), AGENT_FLAG, id];
-    // D-C166-WIN-FIRE-1: Codex 0.166 runs a hook through the session shell, PowerShell on Windows, and PowerShell reads a
-    // leading quoted path as a string. A bare `node` word runs in sh, cmd.exe and PowerShell; the doctor still runs the absolute node.
-    // D-R44-QWEN-WIN-1 (host audit qwen-3): Qwen spawns a hook through cmd.exe /d /s /c (ComSpec) or PowerShell, so the same bare word.
-    // #1375 D-1375-COPILOT-WIN-1: the GitHub Copilot app runs the `command` field as `pwsh -NoProfile -Command` and skips the
-    // `powershell` field, so copilot-cli and vscode take the same bare word on Windows.
-    const bareNode = BARE_NODE_ON_WINDOWS.includes(id) && (ctx.platform ?? process.platform) === "win32";
-    const hookCommand = bareNode ? [HOST_NODE_COMMAND, ...runCommand.slice(1)] : runCommand;
-    const command = `${bareNode ? HOST_NODE_COMMAND : `"${hookCommand[0]}"`} "${hookCommand[1]}" ${AGENT_FLAG} ${id}`;
+    const binary = path.join(ctx.pkgDir, HOOK_BINARY_FILE);
+    const runCommand = [binary, AGENT_FLAG, id, HOOK_NODE_ARG, SETUP_NODE];
+    const hookCommand = runCommand;
+    const command = formatHookCommand(runCommand);
     const hookInstall = hookInstallFor(ctx, getAdapter(id), command);
     const skillInstall = skillInstallFor(ctx, row);
     const copilotSettings = id === "copilot-cli" ? agentPath(ctx, id, [COPILOT_DIR, "settings.json"]) : undefined;

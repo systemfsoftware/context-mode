@@ -11,6 +11,7 @@ import { runDoctor, runSetup } from "../src/setup/index.ts";
 import { SETUP_NODE } from "../src/setup/registry.ts";
 import { getAdapter } from "../src/adapters/table.ts";
 import { composeMatcher } from "../src/core/ops/doctor-config.ts";
+import { writeHookBinary } from "./_lib/hook-binary.mjs";
 
 // serial: every test spawns a doctor MCP probe with a fixed answer timeout; parallel probes starve each other
 describe("ADR-0020: zcode gate (D-NI-ZCODE-GATE-1)", () => {
@@ -41,6 +42,7 @@ createInterface({ input: process.stdin }).on("line", (l) => {
 });
 `);
     writeFileSync(path.join(pkgDir, "hook.mjs"), `let s = ""; process.stdin.on("data", (d) => { s += d; }); process.stdin.on("end", () => { const p = JSON.parse(s); if (!JSON.stringify(p).includes("context-mode-doctor-hook-runs")) return; const t = "deny: run ctx_execute; ctx_search( finds the rest"; process.stderr.write(t + "\\n"); process.stdout.write(JSON.stringify({ decision: "deny", reason: t })); });\n`);
+    writeHookBinary(pkgDir);
     writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify({ name: "context-mode", version: "2.0.0" }));
     generateManifests(pkgDir);
     for (const rel of ["skills", path.join("pi", "skills"), path.join("claude-code", "skills")]) {
@@ -153,6 +155,7 @@ createInterface({ input: process.stdin }).on("line", (l) => {
 });
 `);
     writeFileSync(path.join(pkgDir, "hook.mjs"), `let s = ""; process.stdin.on("data", (d) => { s += d; }); process.stdin.on("end", () => { const p = JSON.parse(s); if (!JSON.stringify(p).includes("context-mode-doctor-hook-runs")) return; const t = "deny: run ctx_execute; ctx_search( finds the rest"; process.stderr.write(t + "\\n"); process.stdout.write(JSON.stringify({ decision: "deny", reason: t })); });\n`);
+    writeHookBinary(pkgDir);
     writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify({ name: "context-mode", version: "2.0.0" }));
     generateManifests(pkgDir);
     for (const k of ["ctx-doctor", "ctx-stats", "ctx-upgrade"]) cpSync(path.join(REPO, "skills", k), path.join(pkgDir, "skills", k), { recursive: true });
@@ -167,7 +170,7 @@ createInterface({ input: process.stdin }).on("line", (l) => {
     const s = sandbox(t);
     const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["zcode"], runId: "z" });
     const doc = cfg(s.home);
-    const cmd = `"${NODE}" "${path.join(s.pkgDir, "hook.mjs")}" --agent zcode`;
+    const cmd = `"${path.join(s.pkgDir, "hook")}" --agent zcode --node "${NODE}"`;
     assert.equal(doc.hooks.enabled, true);
     const row = getAdapter("zcode");
     assert.deepEqual(doc.hooks.events.PreToolUse, [{ matcher: composeMatcher(row, "PreToolUse"), hooks: [{ type: "command", command: cmd, timeoutMs: row.hookTimeoutMs }] }]);

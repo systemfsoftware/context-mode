@@ -1,0 +1,202 @@
+namespace context_mode_hook
+
+pub const OUTPUT_CAP: u64 = 16384
+
+pub struct Answer {
+    pub stdout: str
+    pub stderr: str
+    pub exit_code: u8
+}
+
+pub fn allow_answer() -> Answer {
+    Answer { stdout: "", stderr: "", exit_code: 0u8 }
+}
+
+fn deny_answer(agent: str, reason: str) -> Answer {
+    match encode_kind(agent) {
+        .Claude => {
+            let q = std.json.encode<str>(reason)
+            Answer {
+                stdout: "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":$q}}",
+                stderr: "",
+                exit_code: 0u8,
+            }
+        },
+        .Gemini => {
+            let q = std.json.encode<str>(reason)
+            Answer { stdout: "{\"decision\":\"deny\",\"reason\":$q}", stderr: "", exit_code: 0u8 }
+        },
+        .Copilot => {
+            let q = std.json.encode<str>(reason)
+            Answer { stdout: "{\"permissionDecision\":\"deny\",\"permissionDecisionReason\":$q}", stderr: "", exit_code: 0u8 }
+        },
+        .Kiro => Answer { stdout: "", stderr: reason.clone(), exit_code: 2u8 },
+        .OpenCode => Answer { stdout: reason.clone(), stderr: "", exit_code: 2u8 },
+        .Pi => Answer { stdout: reason.clone(), stderr: "", exit_code: 2u8 },
+    }
+}
+
+fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    if text.len == 0 {
+        return true
+    }
+    try {
+        std.sys.Stdio.write_out_no_sigpipe(text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn emit_answer(a: Answer) needs { std.sys.Stdio } {
+    if !write_stdout(a.stdout) {
+        return
+    }
+    if a.stderr.len > 0 {
+        std.sys.Stdio.eprintln(a.stderr)
+    }
+}
+
+pub fn failure_answer(agent: str, raw: Option<std.json.Cursor>, label: str) -> Answer needs { std.sys.Fs, std.sys.Env } {
+    match raw {
+        .None => allow_answer(),
+        .Some(root) => {
+            let event = first_string(root, EVENT_KEYS)
+            if !is_pre_event(event) {
+                return allow_answer()
+            }
+            let name = first_string(root, TOOL_KEYS)
+            if name.len == 0 || name.contains("ctx_") {
+                return allow_answer()
+            }
+            let kind = match kind_of(agent, name) {
+                .Some(k) => k,
+                .None => return allow_answer(),
+            }
+            let cwd = first_string(root, CWD_KEYS)
+            match kind {
+                .Read => if !big_read(agent, root, cwd) {
+                    return allow_answer()
+                },
+                _ => {}
+            }
+            let prefix = tool_prefix(agent)
+            let redirect = prefix_tool_names(redirect_for(kind), prefix)
+            let failure = fail_line(label, prefix)
+            let reason = "${redirect}\n${failure}"
+            deny_answer(agent, reason)
+        }
+    }
+}
+
+fn has_non_null(c: std.json.Cursor, key: str) -> bool {
+    match field_cursor(c, key) {
+        .None => false,
+        .Some(v) => !cursor_is_kind(v, .Null),
+    }
+}
+
+fn cursor_str(c: std.json.Cursor) -> Option<str> {
+    let res: Option<str> = try {
+        .Some(c.as_str()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    res
+}
+
+fn big_file(abs: str) -> bool needs { std.sys.Fs } {
+    match stat_follow(abs) {
+        .Some(st) => st.kind is .File && st.len > OUTPUT_CAP,
+        .None => false,
+    }
+}
+
+fn big_read_path(agent: str, cwd: str, p: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if p.len == 0 {
+        return false
+    }
+    let abs = match resolve_path(cwd, p) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if !big_file(abs) {
+        return false
+    }
+    if is_media_read(agent, abs) {
+        return false
+    }
+    if is_own_file(agent, cwd, p) {
+        return false
+    }
+    true
+}
+
+fn big_read_input(agent: str, input: std.json.Cursor, cwd: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if has_non_null(input, "offset") || has_non_null(input, "limit") {
+        return false
+    }
+    let first = first_string(input, READ_PATH_KEYS)
+    if big_read_path(agent, cwd, first) {
+        return true
+    }
+    let list_cursor = match field_cursor(input, "filePaths") {
+        .None => return false,
+        .Some(v) => v,
+    }
+    if !cursor_is_kind(list_cursor, .Array) {
+        return false
+    }
+    let idx: u64 = 0
+    while idx < 1_000_000 {
+        let item: Result<std.json.Cursor, std.json.Bad> = try list_cursor.index(idx)
+        match item {
+            .Err(_) => break,
+            .Ok(v) => {
+                if cursor_is_kind(v, .Str) {
+                    match cursor_str(v) {
+                        .Some(p) => if big_read_path(agent, cwd, p) {
+                            return true
+                        },
+                        .None => {}
+                    }
+                }
+            },
+        }
+        idx += 1
+    }
+    false
+}
+
+fn big_read(agent: str, root: std.json.Cursor, cwd: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    for key in INPUT_KEYS {
+        match field_cursor(root, key) {
+            .None => {}
+            .Some(v) => {
+                if cursor_is_kind(v, .Object) {
+                    return big_read_input(agent, v, cwd)
+                }
+                if cursor_is_kind(v, .Str) {
+                    match cursor_str(v) {
+                        .Some(s) => {
+                            let sb: [u8] = s
+                            let inner = std.json.Cursor.new(sb)
+                            let parsed: bool = try {
+                                let scan = inner
+                                scan.skip_value()?
+                                scan.at_end()
+                            } catch {
+                                std.json.Bad { .. } => false,
+                            }
+                            if parsed && cursor_is_kind(inner, .Object) {
+                                return big_read_input(agent, inner, cwd)
+                            }
+                        },
+                        .None => {}
+                    }
+                }
+            },
+        }
+    }
+    false
+}

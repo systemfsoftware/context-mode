@@ -1,0 +1,8 @@
+namespace context_mode_hook
+
+/// The two host operations Blood's std does not expose: replacing fd 0 with a replayable file before
+/// execvp, and strerror text for an exec failure. Everything else runs through std.sys services.
+pub extern service Shim {
+    fn exec(spec: [u8], stdin_bytes: [u8]) -> i32 = "cm_exec";
+    fn strerror(rc: i32, mut out: [u8]) -> i64 = "cm_strerror";
+}

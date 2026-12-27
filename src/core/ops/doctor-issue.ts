@@ -11,7 +11,7 @@ import {
   type UnsupportedHost, BUNDLE_SHA, CONFIG_TOML_FILE, DOCTOR_CONFIG_LINES, DOCTOR_ENV_NAMES, DOCTOR_ENV_PREFIX, DOCTOR_GH_LINE, DOCTOR_GH_NEXT,
   DOCTOR_GIT_VERSION_TIMEOUT_MS, DOCTOR_HOOK_LOG_LINES, DOCTOR_JOURNAL_ROWS, DOCTOR_LOG_TAIL_BYTES, DOCTOR_MASK,
   DOCTOR_PATH_TOOLS, DOCTOR_REPORT_FILE_PREFIX, DOCTOR_REPORT_LINE, DOCTOR_REPORTS_DIR, DOCTOR_SECRET_WORDS, DOCTOR_URL_LINE, DOCTOR_RULES_LINE,
-  D7_NO_PROJECT_DETAIL, EXE_SUFFIX, ISSUE_FORM_HEADINGS, ISSUE_FORM_URL, ISSUE_GUIDE_URL, ISSUE_REPO_SLUG, ISSUE_URL_MAX, NATIVE_INSTALL, SETTINGS_FILE,
+  D7_NO_PROJECT_DETAIL, EXE_SUFFIX, HOOK_BINARY_FILE, ISSUE_FORM_HEADINGS, ISSUE_FORM_URL, ISSUE_GUIDE_URL, ISSUE_REPO_SLUG, ISSUE_URL_MAX, NATIVE_INSTALL, SETTINGS_FILE,
 } from "../contracts/constants.ts";
 import type { AdapterRow, DoctorRow, ToolContext } from "../contracts/types.ts";
 import { hookLogPath } from "../hooks/fallback.ts";
@@ -157,7 +157,7 @@ function agentConfig(adapter: AdapterRow, env: NodeJS.ProcessEnv, worktree: stri
     if (!existsSync(f.path)) { out.push(`${f.label}: ${f.path} (absent)`); continue; }
     let text = "";
     try { text = readFileSync(f.path, "utf8"); } catch (err) { out.push(`${f.label}: ${f.path} (read: ${err instanceof Error ? err.message : String(err)})`); continue; }
-    const hit = text.split("\n").filter((l) => l.includes("context-mode") || l.includes("hook.mjs") || (adapter.id === "codex" && l.includes("trust")));
+    const hit = text.split("\n").filter((l) => l.includes("context-mode") || l.includes("hook.mjs") || l.includes("/" + HOOK_BINARY_FILE + "\"") || l.includes(HOOK_BINARY_FILE + " --agent") || (adapter.id === "codex" && l.includes("trust")));
     out.push(`${f.label}: ${f.path} (${hit.length} matching lines)`);
     for (const l of hit.slice(0, DOCTOR_CONFIG_LINES)) out.push("    " + maskLine(l.trimEnd()));
   }

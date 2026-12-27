@@ -1,6 +1,6 @@
 // src/core/ops/doctor-hook.ts — ctx_doctor D5 hook round trip and its Codex trust sub-case.
 // Spec: impl/07 §5 D5 + "D5 Codex trust sub-case", DECISIONS-r9 R6, DEVIATIONS D-M5-arch-4, D-M5-U1-6, D-M5-D3-1.
-// D5 runs `hook.mjs --agent <id>` from the running server bundle's directory (D-M3-arch-3) with that agent's
+// D5 runs the native hook binary from the running server bundle's directory with that agent's
 // recorded payload from `<bundle>/fixtures/hook-roundtrip.json` on stdin, then checks the native shape and
 // the hook's own cost against HOOK_P95_MS. An agent with no recorded payload is UNKNOWN, never a guessed payload.
 // D-D5-BARE-1: the cost is hook wall minus bare `node -e ""` wall, the D3 rule (ADR-0019 D3), fastest of 3 to 9 pairs (D-D5-MORE-PAIRS-1).
@@ -12,7 +12,7 @@ import { hostText } from "./host-text.ts";
 import { replyErrors } from "./hook-shape.ts";
 import {
   AGENT_ARG, D5_CODEX_UNTRUSTED_DETAIL, D5_FIX, D5_READ_MEDIA_DETAIL, D5_READ_OWN_DETAIL, D5_READ_RANGE_DETAIL, OUTPUT_CAP, D5_READ_SHAPE_DETAIL, REPLACE_TRIGGER_BYTES, D5_NO_FIXTURE_DETAIL, D5_SHAPE_DETAIL, D5_FIXTURE_FILE_ABSENT, D5_FIXTURE_PARSE, D5_FIXTURE_AGENT_ABSENT, D5_SLOW_DETAIL, D5_SLOW_START_DETAIL, D5_IN_PROCESS_DETAIL, D5_BARE_SHARE, D5_STOP_DETAIL, DATA_DIR_ENV, HOOK_ERROR_LOG_FILE,
-  DOCTOR_LABEL, DOCTOR_PASS_DETAIL, HOOK_ENTRY_FILE, HOOK_FIXTURE_DIR, HOOK_FIXTURE_FILE, HOOK_P95_MS,
+  DOCTOR_LABEL, DOCTOR_PASS_DETAIL, HOOK_BINARY_FILE, HOOK_NODE_ARG, HOOK_FIXTURE_DIR, HOOK_FIXTURE_FILE, HOOK_P95_MS,
   HOOK_TIMEOUT_MS, HOOKS_JSON_FILE,
 } from "../contracts/constants.ts";
 import type { AgentId } from "../contracts/agents.ts";
@@ -28,7 +28,7 @@ interface FixtureEntry { event: string; payload: unknown; }
 
 export interface HookCheckInput {
   agent: AgentId;
-  bundleDir: string;                // directory of the running server bundle; hook.mjs and fixtures/ sit here
+  bundleDir: string;                // directory of the running server bundle; hook, hook.mjs and fixtures/ sit here
   env: Record<string, string>;      // env for the hook child (caller builds it)
   signal: AbortSignal;
   worktree?: string;                // the project worktree; the fixture's cwd, so the hook finds a repository (D-D5-FIXTURE-1)
@@ -129,12 +129,17 @@ export function isReadShape(stdout: string): boolean {
     && ["numLines", "startLine", "totalLines"].every((k) => typeof f[k] === "number");
 }
 
+/** Run the native hook binary with the node path pinned for its hook.mjs hop. */
+function hookArgv(i: HookCheckInput, nodeFile: string): string[] {
+  return [path.join(i.bundleDir, HOOK_BINARY_FILE), AGENT_ARG, i.agent, HOOK_NODE_ARG, nodeFile];
+}
+
 // D-R41-READ-OFFSET-1 (#1314): a second probe sends the same Read with offset/limit; the hook must let it through whole.
 async function readProbe(i: HookCheckInput, timeoutMs: number, ranged: boolean): Promise<string> {
   const home = mkdtempSync(path.join(tmpdir(), "cm-d5-read-"));
   try {
     const node = nodeLaunch({ ...i.env, HOME: home, USERPROFILE: home });
-    const r = await runProcess([node.file, path.join(i.bundleDir, HOOK_ENTRY_FILE), AGENT_ARG, i.agent], {
+    const r = await runProcess(hookArgv(i, node.file), {
       cwd: i.bundleDir, env: node.env, signal: i.signal, timeoutMs,
       stdin: JSON.stringify(readProbePayload(i.worktree ?? home, ranged)),
     });
@@ -162,7 +167,7 @@ async function mediaProbe(i: HookCheckInput, timeoutMs: number): Promise<string>
     const filePath = path.join(home, "d5-media-probe.png");
     writeFileSync(filePath, Buffer.concat([PNG_SIGNATURE, Buffer.alloc(OUTPUT_CAP + 1)]));
     const node = nodeLaunch({ ...i.env, HOME: home, USERPROFILE: home });
-    const r = await runProcess([node.file, path.join(i.bundleDir, HOOK_ENTRY_FILE), AGENT_ARG, i.agent], {
+    const r = await runProcess(hookArgv(i, node.file), {
       cwd: i.bundleDir, env: node.env, signal: i.signal, timeoutMs,
       stdin: JSON.stringify({ session_id: "d5-media-probe", transcript_path: "", cwd: home, hook_event_name: "PreToolUse",
         tool_name: "Read", tool_use_id: "toolu_d5_media_probe", tool_input: { file_path: filePath } }),
@@ -184,7 +189,7 @@ async function ownProbe(i: HookCheckInput, timeoutMs: number): Promise<string> {
     const filePath = path.join(refs, "d5-own-probe.md");
     writeFileSync(filePath, "# d5 own probe\n".repeat(Math.ceil((OUTPUT_CAP + 1) / 15)));
     const node = nodeLaunch({ ...i.env, HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: cfg });
-    const r = await runProcess([node.file, path.join(i.bundleDir, HOOK_ENTRY_FILE), AGENT_ARG, i.agent], {
+    const r = await runProcess(hookArgv(i, node.file), {
       cwd: i.bundleDir, env: node.env, signal: i.signal, timeoutMs,
       stdin: JSON.stringify({ session_id: "d5-own-probe", transcript_path: "", cwd: home, hook_event_name: "PreToolUse",
         tool_name: "Read", tool_use_id: "toolu_d5_own_probe", tool_input: { file_path: filePath } }),
@@ -267,7 +272,7 @@ export async function codexStopDetail(i: HookCheckInput, timeoutMs: number): Pro
   const home = mkdtempSync(path.join(tmpdir(), "cm-d5-stop-"));
   try {
     const node = nodeLaunch({ ...i.env, HOME: home, USERPROFILE: home, [DATA_DIR_ENV]: home });
-    const r = await runProcess([node.file, path.join(i.bundleDir, HOOK_ENTRY_FILE), AGENT_ARG, i.agent], {
+    const r = await runProcess(hookArgv(i, node.file), {
       cwd: i.bundleDir, env: node.env, signal: i.signal, timeoutMs, stdin: JSON.stringify(codexStopPayload(i.worktree ?? home)),
     });
     const logged = existsSync(path.join(home, HOOK_ERROR_LOG_FILE));
@@ -279,7 +284,7 @@ export async function codexStopDetail(i: HookCheckInput, timeoutMs: number): Pro
 
 export async function checkHookRoundTrip(i: HookCheckInput): Promise<DoctorRow> {
   // D-NI-CODEX-TRUST-3: the native plugin route leaves no hooks.json, so the host is asked (hooks/list), as the terminal doctor does.
-  // A hook Codex lists untrusted never runs, whatever hook.mjs answers here. No answer from Codex: no claim, the round trip decides.
+  // A hook Codex lists untrusted never runs, whatever the binary answers here. No answer from Codex: no claim, the round trip decides.
   if (i.agent === "codex") {
     const trust = await codexPluginTrust(i);
     if (trust !== null) return trust;
@@ -311,7 +316,7 @@ export async function checkHookRoundTrip(i: HookCheckInput): Promise<DoctorRow> 
   for (let n = 1; n <= (inProcess ? 1 : maxPairs); n++) {
     const start = now();
     const node = nodeLaunch(i.env);
-    const r = await runProcess([node.file, path.join(i.bundleDir, HOOK_ENTRY_FILE), AGENT_ARG, i.agent], {
+    const r = await runProcess(hookArgv(i, node.file), {
       cwd: i.bundleDir,
       env: node.env,
       signal: i.signal,

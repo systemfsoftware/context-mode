@@ -26,7 +26,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
 const RELEASE_OUT = path.join(REPO_ROOT, "release-out");
 const SERVER_BUNDLE = path.join(RELEASE_OUT, "server.mjs");
-const HOOK_BUNDLE = path.join(RELEASE_OUT, "hook.mjs");
+const HOOK_BUNDLE = path.join(RELEASE_OUT, "hook");
 
 const INIT = { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "e2e", version: "0" } };
 const STATE_BUDGET = 2048; // ADR-0009 §4 "Budget B = 2,048 UTF-8 bytes"

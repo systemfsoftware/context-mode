@@ -20,6 +20,7 @@ import { checkDb, checkIndex } from "../ops/doctor-db.ts";
 import type { DbCheck } from "../ops/doctor-db.ts";
 import { bundleVersion, checkMcp, checkMode, checkNode, checkProject, checkRuntimes, checkShell, checkVersion, needsProjectRow, noProjectRow, projectOrMissing } from "../ops/doctor-env.ts";
 import { checkHookRoundTrip } from "../ops/doctor-hook.ts";
+import { bloodPreflightError } from "../ops/blood-runtime.ts";
 import { lastHookError } from "../hooks/fallback.ts";
 import { healD8, healOrphan } from "../ops/db-heal.ts";
 import { buildReport, buildReportHead } from "../ops/report.ts";
@@ -203,6 +204,8 @@ function reportEnv(env: NodeJS.ProcessEnv): Record<string, string> {
  * report goes to ~/.context-mode/reports/ and three lines under the table name it, the gh command and the form URL.
  */
 export async function doctorReply(ctx: ToolContext, host: DoctorHost): Promise<ToolReply> {
+  const blocked = bloodPreflightError(host.bundleDir);
+  if (blocked !== null) return { text: blocked, isError: false, sandboxBytes: 0 };
   const adapter = getAdapter(ctx.agent ?? ctx.project.agent); // step 1; D-1410-DOCTOR-NO-PROJECT-1: the --agent id first, so a missing project is a row
   const runtime = runtimeInfo(host.env, ctx.signal); // #1350: under Bun one PATH node start, beside the checks
   const rows = await runDoctorChecks(ctx, adapter, host); // step 2

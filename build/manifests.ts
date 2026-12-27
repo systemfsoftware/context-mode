@@ -8,7 +8,7 @@ import path from "node:path";
 import { ADAPTERS, hasReplace } from "../src/adapters/table.ts";
 import { FAILURE_EVENT as CLAUDE_FAILURE_EVENT } from "../src/adapters/claude-code.ts";
 import type { AgentId } from "../src/core/contracts/agents.ts";
-import { KIRO_TOOL_MATCHERS, NODE_MIN, RELEASE_SUMS_FILE, SERVER_KEY } from "../src/core/contracts/constants.ts";
+import { HOOK_BINARY_FILE, KIRO_TOOL_MATCHERS, NODE_MIN, RELEASE_SUMS_FILE, SERVER_KEY } from "../src/core/contracts/constants.ts";
 import type { AdapterRow } from "../src/core/contracts/types.ts";
 
 // Build-tool literals (same rule as build.mjs DEFAULT_OUT/BUNDLES; DEVIATIONS D-M3-A7-5).
@@ -79,7 +79,7 @@ export function buildMatcher(row: AdapterRow, event?: string): string {
   return `^(${alts.join("|")})$`;
 }
 
-const hookCommand = (row: AdapterRow): string => [NODE_COMMAND, bundleCmd(row, HOOK_BUNDLE), AGENT_FLAG, row.id].join(" ");
+const hookCommand = (row: AdapterRow): string => [bundleCmd(row, HOOK_BINARY_FILE), AGENT_FLAG, row.id].join(" ");
 const seconds = (row: AdapterRow): number => row.hookTimeoutMs / MS_PER_SECOND;
 const command = (row: AdapterRow): JsonObject => ({ type: "command", command: hookCommand(row) });
 const events = (row: AdapterRow): [string, string][] => Object.entries(row.eventMap) as [string, string][];
@@ -197,7 +197,7 @@ const CODEX_PLUGIN_DIR = ".codex-plugin";
 const CODEX_PLUGIN_ROOT = "${PLUGIN_ROOT}";
 export const CODEX_PLUGIN_SKILLS = "codex/skills";
 function codexPlugin(row: AdapterRow, version: string): [string, JsonObject][] {
-  const hookCmd: JsonObject = { type: "command", command: [NODE_COMMAND, '"' + CODEX_PLUGIN_ROOT + "/" + HOOK_BUNDLE + '"', AGENT_FLAG, row.id].join(" ") };
+  const hookCmd: JsonObject = { type: "command", command: ['"' + CODEX_PLUGIN_ROOT + "/" + HOOK_BINARY_FILE + '"', AGENT_FLAG, row.id].join(" ") };
   return [
     [CODEX_PLUGIN_DIR + "/plugin.json", {
       name: SERVER_KEY, version, description: devMeta().description,
@@ -219,7 +219,7 @@ const ZCODE_PLUGIN_ROOT = "${CLAUDE_PLUGIN_ROOT}";
 export const ZCODE_PLUGIN_TOOL_PREFIX = "mcp__plugin_" + SERVER_KEY + "_" + SERVER_KEY + "__";
 function zcodePlugin(row: AdapterRow, version: string): [string, JsonObject][] {
   const pluginRow: AdapterRow = { ...row, toolNamePrefix: ZCODE_PLUGIN_TOOL_PREFIX };
-  const hookCmd: JsonObject = { type: "command", command: [NODE_COMMAND, '"' + ZCODE_PLUGIN_ROOT + "/" + HOOK_BUNDLE + '"', AGENT_FLAG, row.id].join(" ") };
+  const hookCmd: JsonObject = { type: "command", command: ['"' + ZCODE_PLUGIN_ROOT + "/" + HOOK_BINARY_FILE + '"', AGENT_FLAG, row.id].join(" ") };
   const hooks: JsonObject = {};
   for (const [canonical, native] of events(row)) {
     const group: JsonObject = { hooks: [{ ...hookCmd, timeout: seconds(row) }] };
@@ -249,7 +249,7 @@ const NODE_ENGINE = ">=" + NODE_MIN; // D1, the runtime check constant (D-PKG-ME
 // D1 "files = the release tree": every top-level name build.mjs writes, except package.json (npm always packs it).
 // build.mjs assertOutTree fails the build when the real tree and this list differ.
 export const OUT_FILES: readonly string[] = [
-  ".claude-plugin", CODEX_PLUGIN_DIR, ZCODE_PLUGIN_DIR, CLI_BUNDLE, "codex", "copilot", "fixtures", "gemini-extension.json", HOOK_BUNDLE, HOOKS_DIR, "omp", "opencode", "pi",
+  ".claude-plugin", CODEX_PLUGIN_DIR, ZCODE_PLUGIN_DIR, CLI_BUNDLE, "codex", "copilot", "fixtures", "gemini-extension.json", HOOK_BINARY_FILE, HOOK_BUNDLE, HOOKS_DIR, "omp", "opencode", "pi",
   "qwen-extension.json", "run.mjs", "search.mjs", SERVER_BUNDLE, "skills", RELEASE_SUMS_FILE, "README.md", "LICENSE", // D-NPM-README-1
 ].slice().sort();
 // D-RN-REPO-1: npm provenance rejects a publish (E422) unless repository.url names the source repo. This is the

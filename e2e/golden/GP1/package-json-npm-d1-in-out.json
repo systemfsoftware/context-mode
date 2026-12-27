@@ -45,6 +45,7 @@
       "copilot",
       "fixtures",
       "gemini-extension.json",
+      "hook",
       "hook.mjs",
       "hooks",
       "omp",

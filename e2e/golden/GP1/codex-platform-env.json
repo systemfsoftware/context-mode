@@ -1,5 +1,5 @@
 {
   "commands": [
-    "node hook.mjs --agent codex"
+    "hook --agent codex"
   ]
 }

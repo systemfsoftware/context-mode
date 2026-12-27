@@ -32,6 +32,7 @@ import {
 import { OUT_FILES, CODEX_PLUGIN_SKILLS, assertOutPackageJson, generateManifests } from "./manifests.ts";
 import { writeHashes } from "./hash.mjs";
 import { rewriteReadmeLinks } from "./readme.mjs";
+import { assertBloodPlatform, bloodPlatformWarning, buildHookBinary } from "./blood.mjs";
 import { isReleaseVersion } from "../scripts/release/release-tags.mjs"; // x.y.z[-pre], D-RN-TAG-1
 import { ADAPTERS, getAdapter } from "../src/adapters/table.ts";
 import { renderSkill } from "../src/setup/registry.ts";
@@ -296,6 +297,9 @@ function copySkills(outDir) {
 }
 
 async function main(outDir, sha, version) {
+  assertBloodPlatform();
+  const warning = bloodPlatformWarning();
+  if (warning !== null) process.stderr.write(warning + "\n");
   rmSync(outDir, { recursive: true, force: true });
   mkdirSync(outDir, { recursive: true });
   // D-M5-arch-5: the one define; a dev/test build sets none, so BUNDLE_SHA stays undefined.
@@ -311,6 +315,7 @@ async function main(outDir, sha, version) {
     if (!keep) rmSync(GENERATED, { force: true });
   }
   generateManifests(outDir, version); // §2.2 step 4: manifests + hook configs from adapters/table.ts (impl/13 §3)
+  await buildHookBinary(outDir); // non-JS native hook binary; --generated-only skips this
   copyFixture(outDir); // §2.2 step 5
   copySkills(outDir); // §2.2 step 6
   copyPackageDocs(outDir, version); // D-NPM-README-1, D-NPM-README-2

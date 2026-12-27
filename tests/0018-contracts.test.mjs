@@ -409,9 +409,9 @@ describe("ADR-0018: contracts (concurrent)", { concurrency: CONC }, () => {
       ]) assert.ok(src.includes(s), s);
     });
 
-    test("[M5] AuxEventName adds Usage (D-M5-arch-2) and Stop (D-1323-CODEX-STOP-1)", () => {
+    test("[M5] AuxEventName adds Usage (D-M5-arch-2); Stop is answered by the native hook binary", () => {
       const src = readFileSync(join(SRC, "types.ts"), "utf8");
-      assert.ok(src.includes('export type AuxEventName = "PreCompact" | "Usage" | "Stop";'));
+      assert.ok(src.includes('export type AuxEventName = "PreCompact" | "Usage";'));
     });
 
     test("[M5] tools-ops error keys are the impl/07 texts (A-T2)", () => {

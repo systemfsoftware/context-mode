@@ -16,6 +16,7 @@ import { dataRootOf, homeDirOf } from "../core/project/config-dir.ts";
 import { formUrl } from "../core/ops/doctor-issue.ts";
 import { formatError } from "../core/contracts/errors.ts";
 import { nodeTooOld } from "../core/hooks/fallback.ts";
+import { bloodPreflightError } from "../core/ops/blood-runtime.ts";
 import { buildRegistry, detectAgents, LOCK_HELD, printPlan, printText, runDoctor, runRemove, runSetup } from "../setup/index.ts";
 import type { AgentResult, SetupContext, SetupResult } from "../setup/index.ts";
 import { HELP, parseFlags, UsageError, type Command, type Flags } from "./args.ts";
@@ -227,6 +228,11 @@ async function apply(ui: Ui, agents: AgentId[] | undefined, dryRun: boolean): Pr
 }
 
 async function finish(ui: Ui, command: string, res: SetupResult, writeReport: boolean): Promise<number> {
+  if (res.preflight === true) {
+    if (ui.f.json) out(JSON.stringify({ command, ...res }));
+    else err(res.error ?? "preflight failed");
+    return res.exitCode;
+  }
   if (ui.f.json) out(JSON.stringify({ command, ...res }));
   else if (ui.clack) ui.clack.note(table(res.agents), "Summary");
   else out(table(res.agents));
@@ -259,6 +265,14 @@ function list(ui: Ui): number {
 }
 
 async function remove(ui: Ui): Promise<number> {
+  if (!ui.f.dryRun) {
+    const blocked = bloodPreflightError(ui.ctx.pkgDir, ui.ctx.platform ?? process.platform, ui.ctx.arch ?? process.arch);
+    if (blocked !== null) {
+      if (ui.f.json) out(JSON.stringify({ command: "setup", exitCode: EXIT_FAIL, agents: [], error: blocked, preflight: true }));
+      else err(blocked);
+      return EXIT_FAIL;
+    }
+  }
   if (!ui.f.dryRun && !ui.f.yes) {
     if (!ui.clack) { err(`context-mode: ${NO_TTY}`); return EXIT_USAGE; }
     const ok = await ui.clack.confirm({ message: "Undo every setup run and put each touched file back?", initialValue: false });
@@ -289,6 +303,12 @@ async function setup(ui: Ui): Promise<number> {
   if (f.remove) return remove(ui);
   // #1328 D-NODE-OLD-1: Node first, before the agent prompt and any write; one line, no rollback, no report.
   if (nodeTooOld(process.version)) { err(`context-mode: ${formatError("NODE_TOO_OLD", { v: process.version })}`); return EXIT_FAIL; }
+  const blocked = bloodPreflightError(ui.ctx.pkgDir, ui.ctx.platform ?? process.platform, ui.ctx.arch ?? process.arch);
+  if (blocked !== null) {
+    if (f.json) out(JSON.stringify({ command: "setup", exitCode: EXIT_FAIL, agents: [], error: blocked, preflight: true }));
+    else err(blocked);
+    return EXIT_FAIL;
+  }
   if (f.dryRun) {
     const plan = await apply(ui, f.agents, true);
     if (f.json) out(JSON.stringify({ command: "setup", dryRun: true, ...plan }));
@@ -327,11 +347,18 @@ async function setup(ui: Ui): Promise<number> {
   }
   const res = await apply(ui, ids, false);
   const code = await finish(ui, "setup", res, true);
+  if (res.preflight === true) return code;
   p?.outro(code === EXIT_OK ? "Done. Restart your agents to load context-mode." : "Some agents failed; each one was rolled back.");
   return code;
 }
 
 async function doctor(ui: Ui): Promise<number> {
+  const blocked = bloodPreflightError(ui.ctx.pkgDir, ui.ctx.platform ?? process.platform, ui.ctx.arch ?? process.arch);
+  if (blocked !== null) {
+    if (ui.f.json) out(JSON.stringify({ command: "doctor", exitCode: EXIT_FAIL, agents: [], error: blocked, preflight: true }));
+    else err(blocked);
+    return EXIT_FAIL;
+  }
   const spin = spinner(ui);
   const res = await runDoctor({
     ...ui.ctx, agents: ui.f.agents,
@@ -339,7 +366,7 @@ async function doctor(ui: Ui): Promise<number> {
   });
   spin.stop();
   // D-UNSUPPORTED-HOSTS-1 / D-R53-REVIEW-1: a terminal env var names the host only when no supported agent was found (Claude Code in a Cursor terminal inherits CURSOR_TRACE_ID).
-  const other = res.agents.length === 0 ? unsupportedHostOf({ env: process.env }) : undefined;
+  const other = res.agents.length === 0 && res.preflight !== true ? unsupportedHostOf({ env: process.env }) : undefined;
   if (other !== undefined && !ui.f.json) out(UNSUPPORTED_HOST_LINE(other.name));
   if (!res.agents.length && !res.error && !ui.f.json) { out("No agents found. Run context-mode setup --list."); return EXIT_OK; }
   // doctor is read-only: no report file; --debug prints the report to stderr.

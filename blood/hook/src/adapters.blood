@@ -1,0 +1,166 @@
+namespace context_mode_hook
+
+@derive(Copy)
+pub enum EncodeKind {
+    Claude,
+    Gemini,
+    Copilot,
+    Kiro,
+    OpenCode,
+    Pi,
+}
+
+@derive(Copy)
+pub enum ToolKind {
+    Shell,
+    Read,
+    Grep,
+    Fetch,
+}
+
+pub fn encode_kind(agent: str) -> EncodeKind {
+    if agent == "gemini" {
+        .Gemini
+    } else if agent == "copilot-cli" {
+        .Copilot
+    } else if agent == "kiro" {
+        .Kiro
+    } else if agent == "opencode" {
+        .OpenCode
+    } else if agent == "pi" || agent == "omp" {
+        .Pi
+    } else {
+        .Claude
+    }
+}
+
+pub fn tool_prefix(agent: str) -> str {
+    if agent == "claude-code" {
+        "mcp__plugin_context-mode_context-mode__"
+    } else if agent == "codex" {
+        "mcp__context_mode__"
+    } else if agent == "gemini" {
+        "mcp_context-mode_"
+    } else if agent == "qwen" {
+        "mcp__context-mode__"
+    } else if agent == "copilot-cli" {
+        "context-mode-"
+    } else if agent == "vscode" {
+        "mcp_context-mode_"
+    } else if agent == "kiro" {
+        "mcp_context_mode_"
+    } else if agent == "zcode" {
+        "mcp__context-mode__"
+    } else {
+        ""
+    }
+}
+
+fn eq_ci(a: str, b: str) -> bool {
+    std.text.eq_ignore_ascii_case(a, b)
+}
+
+fn native_shell(agent: str, name: str) -> bool {
+    if agent == "claude-code" {
+        return eq_ci(name, "Bash") || eq_ci(name, "PowerShell")
+    } else if agent == "codex" {
+        return eq_ci(name, "Bash")
+    } else if agent == "gemini" {
+        return eq_ci(name, "run_shell_command")
+    } else if agent == "qwen" {
+        return eq_ci(name, "run_shell_command") || eq_ci(name, "Shell")
+    } else if agent == "copilot-cli" {
+        return eq_ci(name, "bash") || eq_ci(name, "powershell")
+    } else if agent == "vscode" {
+        return eq_ci(name, "run_in_terminal") || eq_ci(name, "runTerminalCommand") || eq_ci(name, "bash")
+            || eq_ci(name, "powershell")
+    } else if agent == "kiro" {
+        return eq_ci(name, "execute_bash") || eq_ci(name, "execute_pwsh") || eq_ci(name, "shell")
+    } else if agent == "zcode" {
+        return eq_ci(name, "Bash")
+    } else if agent == "pi" || agent == "omp" {
+        return eq_ci(name, "bash") || eq_ci(name, "powershell")
+    } else if agent == "opencode" {
+        return eq_ci(name, "bash")
+    }
+    false
+}
+
+fn native_read(agent: str, name: str) -> bool {
+    if agent == "claude-code" {
+        return eq_ci(name, "Read")
+    } else if agent == "gemini" || agent == "qwen" {
+        return eq_ci(name, "read_file")
+    } else if agent == "vscode" {
+        return eq_ci(name, "read_file") || eq_ci(name, "view")
+    } else if agent == "zcode" {
+        return eq_ci(name, "Read")
+    } else if agent == "pi" || agent == "omp" || agent == "opencode" {
+        return eq_ci(name, "read")
+    }
+    false
+}
+
+fn native_grep(agent: str, name: str) -> bool {
+    if agent == "claude-code" || agent == "zcode" {
+        return eq_ci(name, "Grep")
+    } else if agent == "gemini" || agent == "qwen" {
+        return eq_ci(name, "grep_search")
+    }
+    false
+}
+
+fn native_fetch(agent: str, name: str) -> bool {
+    if agent == "claude-code" || agent == "zcode" {
+        return eq_ci(name, "WebFetch")
+    } else if agent == "gemini" || agent == "qwen" {
+        return eq_ci(name, "web_fetch")
+    } else if agent == "vscode" {
+        return eq_ci(name, "fetch_webpage") || eq_ci(name, "web_fetch")
+    }
+    false
+}
+
+pub fn kind_of(agent: str, name: str) -> Option<ToolKind> {
+    if native_shell(agent, name) || has_ci(FAIL_TOOLS_SHELL, name) {
+        return .Some(.Shell)
+    }
+    if native_read(agent, name) || has_ci(FAIL_TOOLS_READ, name) {
+        return .Some(.Read)
+    }
+    if native_grep(agent, name) || has_ci(FAIL_TOOLS_GREP, name) {
+        return .Some(.Grep)
+    }
+    if native_fetch(agent, name) || has_ci(FAIL_TOOLS_FETCH, name) {
+        return .Some(.Fetch)
+    }
+    .None
+}
+
+pub fn is_pre_event(event: str) -> bool {
+    has_ci(PRE_EVENTS, event)
+}
+
+pub fn prefix_tool_names(text: str, prefix: str) -> str {
+    if prefix == "" {
+        return text.clone()
+    }
+    let out = text.clone()
+    for name in TOOL_ORDER {
+        out = std.text.replace(out, name, std.text.concat(prefix, name))
+    }
+    out
+}
+
+pub fn fail_line(label: str, prefix: str) -> str {
+    "context-mode: the hook failed ($label). Fix: run ${prefix}ctx_doctor."
+}
+
+pub fn redirect_for(kind: ToolKind) -> str {
+    match kind {
+        .Read => "Read the file in parts with offset and limit, or process it with ctx_execute(language, code); only what you print comes back.",
+        .Shell => "Run the command with ctx_execute(language, code) or ctx_batch instead; only the part that matches your intent comes back.",
+        .Grep => "Search with ctx_execute(language, code), or index the files with ctx_index and query them with ctx_search.",
+        .Fetch => "Index the URL with ctx_index and query it with ctx_search.",
+    }
+}
