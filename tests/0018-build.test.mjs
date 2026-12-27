@@ -189,7 +189,15 @@ printf '%s' '${body}' > "$out"
         arch: "x64",
         env: { PATH: `${fakeBlood(t, "blood 0.0.24", "GLIBC_2.42")}${path.delimiter}${process.env.PATH ?? ""}` },
       }),
-      /Blood hook binary needs GLIBC_2\.42 \(newer than 2\.34\)/,
+      /Blood hook binary needs GLIBC_2\.42; release binaries must run without Nix on glibc 2\.34/,
+    );
+    await assert.rejects(
+      buildHookBinary(fakeOut(t), {
+        platform: "linux",
+        arch: "x64",
+        env: { PATH: `${fakeBlood(t, "blood 0.0.24", "GLIBC_ABI_DT_RELR")}${path.delimiter}${process.env.PATH ?? ""}` },
+      }),
+      /Blood hook binary needs GLIBC_ABI_DT_RELR; release binaries must run without Nix on glibc 2\.34/,
     );
     await assert.rejects(
       buildHookBinary(fakeOut(t), {

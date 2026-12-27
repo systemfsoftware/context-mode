@@ -55,28 +55,25 @@ function glibcAbove(v, limit) {
   return false;
 }
 
-function glibcSortCompare(a, b) {
-  for (let i = 0; i < 3; i++) {
-    if (a[i] !== b[i]) return a[i] - b[i];
-  }
-  return 0;
-}
-
 function assertPortableLinuxBinary(outFile) {
   const text = readFileSync(outFile).toString("latin1");
   const found = [];
   if (text.includes("/nix/store")) found.push("contains /nix/store");
-  let highest = null;
-  for (const match of text.matchAll(/GLIBC_(\d+)\.(\d+)(?:\.(\d+))?/g)) {
-    const version = [Number(match[1]), Number(match[2]), Number(match[3] ?? 0)];
-    if (!glibcAbove(version, MAX_GLIBC)) continue;
-    if (highest === null || glibcSortCompare(version, highest.version) > 0) {
-      highest = { version, label: match[0] };
+  const badGlibc = new Set();
+  for (const match of text.matchAll(/GLIBC_[A-Za-z0-9_.]+/g)) {
+    const name = match[0];
+    const version = /^GLIBC_(\d+)\.(\d+)(?:\.(\d+))?$/.exec(name);
+    if (version === null) {
+      badGlibc.add(name);
+      continue;
+    }
+    if (glibcAbove([Number(version[1]), Number(version[2]), Number(version[3] ?? 0)], MAX_GLIBC)) {
+      badGlibc.add(name);
     }
   }
-  if (highest !== null) found.push(`needs ${highest.label} (newer than 2.34)`);
+  if (badGlibc.size > 0) found.push(`needs ${[...badGlibc].sort().join(", ")}`);
   if (found.length > 0) {
-    throw new Error(`Blood hook binary ${found.join(" and ")}; release binaries must run without Nix on glibc 2.34 or older`);
+    throw new Error(`Blood hook binary ${found.join(" and ")}; release binaries must run without Nix on glibc 2.34`);
   }
 }
 

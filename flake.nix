@@ -44,6 +44,10 @@
             BLOOD_CC = "${pkgs.clang}/bin/clang";
             NIX_DYNAMIC_LINKER_x86_64_unknown_linux_gnu = "/lib64/ld-linux-x86-64.so.2";
             NIX_NO_SELF_RPATH = "1";
+            # glibc 2.34 refuses a binary with GLIBC_ABI_DT_RELR (added in 2.36).
+            shellHook = ''
+              export NIX_LDFLAGS="''${NIX_LDFLAGS:-} -z nopack-relative-relocs"
+            '';
           });
         in {
           default = shell true;
