@@ -45,17 +45,122 @@ pub fn pt_jc_is_null(c: std.json.Cursor) -> bool {
     }
 }
 
+fn pt_json_ws(b: [u8], i: u64) -> u64 {
+    let j = i
+    while j < b.len() && (b[j] == ' ' || b[j] == '\t' || b[j] == '\n' || b[j] == '\r') {
+        j += 1
+    }
+    j
+}
+
+fn pt_json_string_end(b: [u8], i: u64) -> u64 {
+    let j = i + 1
+    while j < b.len() {
+        let c = b[j]
+        if c == '\\' {
+            j += 2
+            continue
+        }
+        j += 1
+        if c == '"' {
+            return j
+        }
+    }
+    b.len()
+}
+
+fn pt_json_value_end(b: [u8], i: u64) -> u64 {
+    if i >= b.len() {
+        return i
+    }
+    let c = b[i]
+    if c == '"' {
+        return pt_json_string_end(b, i)
+    }
+    if c == '{' || c == '[' {
+        let depth: i64 = 0
+        let j = i
+        while j < b.len() {
+            let d = b[j]
+            if d == '"' {
+                j = pt_json_string_end(b, j)
+                continue
+            }
+            if d == '{' || d == '[' {
+                depth += 1
+            } else if d == '}' || d == ']' {
+                depth -= 1
+                if depth == 0 {
+                    return j + 1
+                }
+            }
+            j += 1
+        }
+        return b.len()
+    }
+    let j = i
+    while j < b.len() {
+        let d = b[j]
+        if d == ' ' || d == '\t' || d == '\n' || d == '\r' || d == ',' || d == '}' || d == ']' {
+            break
+        }
+        j += 1
+    }
+    j
+}
+
 /// Last member of an object with this key (JS JSON.parse keeps the last duplicate).
 pub fn pt_jc_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
     if !pt_jc_is_obj(c) {
         return .None
     }
-    let r: Option<std.json.Cursor> = try {
-        c.get_field(key)?
-    } catch {
-        std.json.Bad { .. } => .None
+    let raw: [u8] = try { c.raw()? } catch { std.json.Bad { .. } => return .None }
+    if raw.len() < 2 || raw[0] != '{' {
+        return .None
     }
-    r
+    let n = raw.len()
+    let mut_i: u64 = 1
+    let mut_found: Option<[u8]> = .None
+    let mut_ok = true
+    while mut_i < n {
+        mut_i = pt_json_ws(raw, mut_i)
+        if mut_i >= n || raw[mut_i] == '}' {
+            break
+        }
+        if raw[mut_i] != '"' {
+            mut_ok = false
+            break
+        }
+        let ke = pt_json_string_end(raw, mut_i)
+        let mut_match = std.json.key_eq(raw[mut_i + 1..ke - 1], key)
+        mut_i = pt_json_ws(raw, ke)
+        if mut_i >= n || raw[mut_i] != ':' {
+            mut_ok = false
+            break
+        }
+        mut_i = pt_json_ws(raw, mut_i + 1)
+        let ve = pt_json_value_end(raw, mut_i)
+        if mut_match {
+            mut_found = .Some(raw[mut_i..ve])
+        }
+        mut_i = pt_json_ws(raw, ve)
+        if mut_i < n && raw[mut_i] == ',' {
+            mut_i += 1
+            continue
+        }
+        if mut_i < n && raw[mut_i] == '}' {
+            break
+        }
+        mut_ok = false
+        break
+    }
+    if !mut_ok {
+        return .None
+    }
+    match mut_found {
+        .None => .None,
+        .Some(slice) => .Some(std.json.Cursor.new(slice)),
+    }
 }
 
 pub fn pt_jc_str(c: std.json.Cursor, key: str) -> Option<str> {
@@ -754,16 +859,26 @@ fn pt_authority_host(auth: str) -> Option<str> {
                 auth.len()
             } else {
                 let after_colon: str = pt_str_slice(auth, cpos + 1, auth.len())
-                let all_digits = after_colon.len() > 0
-                let ci: u64 = 0
-                while ci < after_colon.len() {
-                    let c = after_colon.byte(ci)
-                    if !(c >= '0' && c <= '9') {
-                        all_digits = false
+                if after_colon.len() == 0 {
+                    cpos
+                } else {
+                    let port: u64 = 0
+                    let all_digits = true
+                    let ci: u64 = 0
+                    while ci < after_colon.len() {
+                        let c = after_colon.byte(ci)
+                        if !(c >= '0' && c <= '9') {
+                            all_digits = false
+                            break
+                        }
+                        port = port * 10 + (c - '0').to_u64()
+                        if port > 65535 {
+                            return .None
+                        }
+                        ci += 1
                     }
-                    ci += 1
+                    if all_digits { cpos } else { return .None }
                 }
-                if all_digits { cpos } else { auth.len() }
             }
         },
         .None => auth.len(),
