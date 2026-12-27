@@ -1,0 +1,158 @@
+namespace context_mode_hook
+
+pub const KNOWN_AGENTS: [str; 11] = [
+    "claude-code", "codex", "gemini", "qwen", "copilot-cli", "vscode",
+    "kiro", "zcode", "pi", "opencode", "omp",
+]
+
+pub const EVENT_KEYS: [str; 3] = ["hook_event_name", "hookEventName", "type"]
+pub const TOOL_KEYS: [str; 3] = ["tool_name", "toolName", "tool"]
+pub const INPUT_KEYS: [str; 4] = ["tool_input", "toolArgs", "input", "args"]
+pub const CWD_KEYS: [str; 2] = ["cwd", "directory"]
+pub const READ_PATH_KEYS: [str; 4] = ["file_path", "absolute_path", "path", "filePath"]
+pub const PRE_EVENTS: [str; 5] = ["pretooluse", "beforetool", "tool_call", "execute.before", "tool.execute.before"]
+pub const TOOL_ORDER: [str; 9] = [
+    "ctx_execute", "ctx_batch", "ctx_index", "ctx_search", "ctx_resume",
+    "ctx_stats", "ctx_doctor", "ctx_upgrade", "ctx_purge",
+]
+pub const FAIL_TOOLS_SHELL: [str; 3] = ["Bash", "bash", "shell"]
+pub const FAIL_TOOLS_READ: [str; 2] = ["Read", "read_file"]
+pub const FAIL_TOOLS_GREP: [str; 2] = ["Grep", "grep_search"]
+pub const FAIL_TOOLS_FETCH: [str; 3] = ["WebFetch", "web_fetch", "fetch"]
+
+pub fn known_agent(id: str) -> bool {
+    for name in KNOWN_AGENTS {
+        if name == id {
+            return true
+        }
+    }
+    false
+}
+
+pub fn known_agents_csv() -> str {
+    let out: str = ""
+    let first: bool = true
+    for name in KNOWN_AGENTS {
+        if !first {
+            out.push(", ")
+        }
+        out.push(name)
+        first = false
+    }
+    out
+}
+
+pub fn has_ci(list: [str], name: str) -> bool {
+    for candidate in list {
+        if std.text.eq_ignore_ascii_case(candidate, name) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn field_cursor(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let res: Option<std.json.Cursor> = try {
+        match c.get_field(key)? {
+            .None => .None,
+            .Some(v) => .Some(v),
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    res
+}
+
+pub fn field_str(c: std.json.Cursor, key: str) -> Option<str> {
+    let res: Option<str> = try {
+        match c.get_field(key)? {
+            .None => .None,
+            .Some(v) => {
+                let k: std.json.Kind = v.kind()?
+                if k is .Str {
+                    .Some(v.as_str()?)
+                } else {
+                    .None
+                }
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    res
+}
+
+pub fn field_kind(c: std.json.Cursor, key: str) -> Option<std.json.Kind> {
+    let res: Option<std.json.Kind> = try {
+        match c.get_field(key)? {
+            .None => .None,
+            .Some(v) => .Some(v.kind()?),
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    res
+}
+
+pub fn cursor_is_kind(c: std.json.Cursor, want: std.json.Kind) -> bool {
+    let ok: bool = try {
+        c.kind()? == want
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    ok
+}
+
+/// The first string value among `keys`, in order; `""` when none is a string.
+pub fn first_string(c: std.json.Cursor, keys: [str]) -> str {
+    for key in keys {
+        match field_str(c, key) {
+            .Some(v) => return v,
+            .None => {}
+        }
+    }
+    ""
+}
+
+pub fn first_string_opt(c: std.json.Cursor, keys: [str]) -> Option<str> {
+    for key in keys {
+        match field_str(c, key) {
+            .Some(v) => return .Some(v),
+            .None => {}
+        }
+    }
+    .None
+}
+
+/// Valid JSON is a single root value; only an object can carry a hook event.
+pub fn valid_json_root(bytes: [u8]) -> Option<std.json.Cursor> {
+    let cursor = std.json.Cursor.new(bytes)
+    let parsed: bool = try {
+        let scan = cursor
+        scan.skip_value()?
+        scan.at_end()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !parsed {
+        return .None
+    }
+    if cursor_is_kind(cursor, .Object) {
+        .Some(cursor)
+    } else {
+        .None
+    }
+}
+
+pub fn is_codex_stop(agent: str, root: Option<std.json.Cursor>) -> bool {
+    if agent != "codex" {
+        return false
+    }
+    match root {
+        .None => false,
+        .Some(c) => match field_str(c, "hook_event_name") {
+            .Some(v) => v == "Stop",
+            .None => false,
+        },
+    }
+}

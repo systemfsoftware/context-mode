@@ -1,0 +1,76 @@
+namespace context_mode_hook
+
+fn hook_beside_binary() -> Option<str> needs { std.sys.Process } {
+    let r: Result<str, std.sys.IoError> = try std.sys.Process.self_path()
+    let selfp = match r {
+        .Ok(p) => p,
+        .Err(_) => return .None,
+    }
+    let parent: str = try {
+        std.path.parent(selfp)?
+    } catch {
+        std.NotFound { .. } => return .None,
+    }
+    .Some(std.path.join(parent, "hook.mjs"))
+}
+
+fn error_message(rc: i32) -> str needs { Shim } {
+    let buf: Vec<u8> = Vec.filled<u8>(256u64, 0u8)
+    let n = Shim.strerror(rc, mut buf.items.slice_mut(0u64, 256u64))
+    if n > 0 {
+        let text: Result<str, std.Malformed> = try std.text.from_utf8_slice(buf.view_of()[0u64..n.to_u64()])
+        match text {
+            .Ok(s) => return s,
+            .Err(_) => {}
+        }
+    }
+    "error code $rc"
+}
+
+fn one_line(s: str) -> str {
+    let out = std.text.replace(s, "\n", " ")
+    std.text.replace(out, "\r", " ")
+}
+
+fn fail_forward(agent: str, raw: Option<std.json.Cursor>, message: str) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    std.sys.Stdio.eprintln(one_line("hooks: forward failed: $message"))
+    log_hook_error(agent, "forward", "Error", one_line(message))
+    let answer = failure_answer(agent, raw, "Error")
+    emit_answer(answer)
+    answer.exit_code
+}
+
+pub fn stdin_failure(agent: str, message: str) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    std.sys.Stdio.eprintln(one_line("hooks: stdin failed: $message"))
+    log_hook_error(agent, "stdin", "Error", one_line(message))
+    let answer = failure_answer(agent, .None, "Error")
+    emit_answer(answer)
+    answer.exit_code
+}
+
+pub fn forward(args: Args, bytes: [u8], raw: Option<std.json.Cursor>) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Shim } {
+    let hook_path = match hook_beside_binary() {
+        .Some(p) => p,
+        .None => return fail_forward(args.agent, raw, "cannot locate hook.mjs beside the hook binary"),
+    }
+    if !is_file(hook_path) {
+        return fail_forward(args.agent, raw, "hook.mjs is missing at ${hook_path}")
+    }
+    let spec = std.bytes.Bytes.new()
+    spec.push_str(args.node)
+    spec.push_byte(0u8)
+    spec.push_str(hook_path)
+    spec.push_byte(0u8)
+    for arg in args.forward {
+        spec.push_str(arg)
+        spec.push_byte(0u8)
+    }
+    let rc = Shim.exec(spec.view_of(), bytes)
+    if rc < 0 {
+        return fail_forward(args.agent, raw, "cannot run ${args.node}: ${error_message(rc)}")
+    }
+    0u8
+}

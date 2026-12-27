@@ -1,0 +1,38 @@
+namespace context_mode_hook
+
+pub const AGENT_FLAG: str = "--agent"
+pub const NODE_FLAG: str = "--node"
+
+pub struct Args {
+    pub agent: str
+    pub node: str
+    pub forward: Vec<str>
+}
+
+/// Reads --agent and consumes the --node path setup adds for the hook.mjs fallback. Every other
+/// argument forwards unchanged.
+pub fn parse_args(argv: Vec<str>) -> Args {
+    let agent: str = ""
+    let node: str = "node"
+    let forward: Vec<str> = []
+    let agent_seen: bool = false
+    let i: u64 = 0
+    let n: u64 = argv.len()
+    while i < n {
+        let arg: str = argv[i].clone()
+        if arg == NODE_FLAG && i + 1 < n {
+            node = argv[i + 1].clone()
+            i += 2
+            continue
+        }
+        if arg == AGENT_FLAG && !agent_seen {
+            agent_seen = true
+            if i + 1 < n {
+                agent = argv[i + 1].clone()
+            }
+        }
+        forward.push(arg)
+        i += 1
+    }
+    Args { agent, node, forward }
+}

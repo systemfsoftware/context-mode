@@ -1,0 +1,89 @@
+namespace context_mode_hook
+
+pub const READ_MEDIA_SNIFF_BYTES: u64 = 12
+
+enum MediaType {
+    Png,
+    Jpeg,
+    Gif,
+    Webp,
+    Pdf,
+}
+
+fn media_for_ext(abs: str) -> Option<MediaType> {
+    let ext: str = try {
+        std.path.extension(abs)?
+    } catch {
+        std.NotFound { .. } => "",
+    }
+    if std.text.eq_ignore_ascii_case(ext, "png") { return .Some(.Png) }
+    if std.text.eq_ignore_ascii_case(ext, "jpg") || std.text.eq_ignore_ascii_case(ext, "jpeg") { return .Some(.Jpeg) }
+    if std.text.eq_ignore_ascii_case(ext, "gif") { return .Some(.Gif) }
+    if std.text.eq_ignore_ascii_case(ext, "webp") { return .Some(.Webp) }
+    if std.text.eq_ignore_ascii_case(ext, "pdf") { return .Some(.Pdf) }
+    .None
+}
+
+fn agent_sees_images(agent: str) -> bool {
+    agent == "claude-code" || agent == "gemini" || agent == "qwen" || agent == "opencode"
+        || agent == "pi" || agent == "omp" || agent == "vscode" || agent == "zcode"
+}
+
+fn agent_sees_pdf(agent: str) -> bool {
+    agent == "claude-code" || agent == "gemini" || agent == "qwen" || agent == "opencode"
+}
+
+fn matches_at(bytes: [u8], at: u64, want: [u8]) -> bool {
+    if at + want.len > bytes.len {
+        return false
+    }
+    let i: u64 = 0
+    while i < want.len {
+        if bytes[at + i] != want[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn head_matches(media: MediaType, bytes: [u8]) -> bool {
+    match media {
+        .Png => matches_at(bytes, 0, [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]),
+        .Jpeg => matches_at(bytes, 0, [255u8, 216u8, 255u8]),
+        .Gif => matches_at(bytes, 0, [71u8, 73u8, 70u8, 56u8]),
+        .Webp => matches_at(bytes, 0, [82u8, 73u8, 70u8, 70u8]) && matches_at(bytes, 8, [87u8, 69u8, 66u8, 80u8]),
+        .Pdf => matches_at(bytes, 0, [37u8, 80u8, 68u8, 70u8, 45u8]),
+    }
+}
+
+fn read_head(abs: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let fd = match (try std.sys.Fs.open(abs, .Read)) {
+        .Ok(f) => f,
+        .Err(_) => return .None,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(READ_MEDIA_SNIFF_BYTES)
+    let got: Result<u64, std.sys.IoError> = try std.sys.Fs.read_at(fd, 0, READ_MEDIA_SNIFF_BYTES, mut buf)
+    match got {
+        .Ok(_) => .Some(buf),
+        .Err(_) => .None,
+    }
+}
+
+/// True when the extension and first bytes name one media type this agent's read tool returns as a block.
+pub fn is_media_read(agent: str, abs: str) -> bool needs { std.sys.Fs } {
+    let media = match media_for_ext(abs) {
+        .Some(m) => m,
+        .None => return false,
+    }
+    match media {
+        .Pdf => if !agent_sees_pdf(agent) { return false },
+        _ => if !agent_sees_images(agent) { return false },
+    }
+    let buf = match read_head(abs) {
+        .Some(b) => b,
+        .None => return false,
+    }
+    head_matches(media, buf.view_of())
+}
