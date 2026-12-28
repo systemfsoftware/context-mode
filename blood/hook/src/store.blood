@@ -606,6 +606,10 @@ const INSERT_SOURCE: str = "INSERT INTO sources(session_id, worktree, agent, kin
 const INSERT_CHUNK: str = "INSERT INTO chunks(source_id, session_id, worktree, agent, ord, body, title) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
 const INSERT_TRI: str = "INSERT INTO chunks_tri(rowid, body, title) VALUES (?1, ?2, ?3)"
 
+fn store_chunk_bytes(body: str) -> i64 {
+    std.bytes.of_str(body).len().to_i64()
+}
+
 pub fn store_index_text(
     store: Shared<Mutex<u64>>,
     session_id: str,
@@ -613,10 +617,16 @@ pub fn store_index_text(
     agent: str,
     kind: str,
     label: str,
-    bytes_total: i64,
     created_ms: i64,
     chunks: Vec<StoreChunk>
 ) -> Result<i64, StoreError> needs { Sqlite } {
+    let bytes_total: i64 = 0i64
+    let cbytes = chunks.len()
+    let ci: u64 = 0
+    while ci < cbytes {
+        bytes_total = bytes_total + store_chunk_bytes(chunks[ci].body.clone())
+        ci = ci + 1u64
+    }
     store.with_mutex({ mut h =>
         let db = h
         match db_exec(db, "BEGIN IMMEDIATE") {
@@ -632,10 +642,39 @@ pub fn store_index_text(
                     .Err(e)
                 }
             },
-            .Err(e) => {
-                let _ = db_exec(db, "ROLLBACK")
-                .Err(e)
-            }
+        .Err(e) => {
+            let _ = db_exec(db, "ROLLBACK")
+            .Err(e)
         }
-    })
+    }
+  })
+}
+
+pub struct StoredSource {
+    pub source_id: i64
+    pub chunks: i64
+}
+
+/// Chunk `text` the way src/core/index/text.ts storeText does and write its source and
+/// chunk rows in one transaction. matches TypeScript rows for the same input.
+pub fn store_text(
+    store: Shared<Mutex<u64>>,
+    session_id: str,
+    worktree: str,
+    agent: str,
+    kind: str,
+    label: str,
+    created_ms: i64,
+    text: str,
+    chunk_kind: str
+) -> Result<StoredSource, StoreError> needs { Sqlite } {
+    let cs = chunk_text(text.clone(), chunk_kind.clone(), MAX_CHUNK_BYTES)
+    let chunks: Vec<StoreChunk> = []
+    let i: u64 = 0
+    while i < cs.len() {
+        chunks.push(StoreChunk { ord: cs[i].ord, body: cs[i].text.clone(), title: cs[i].title.clone() })
+        i = i + 1u64
+    }
+    let id = store_index_text(store, session_id, worktree, agent, kind, label, created_ms, chunks)?
+    .Ok(StoredSource { source_id: id, chunks: cs.len().to_i64() })
 }
