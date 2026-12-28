@@ -1,0 +1,1816 @@
+namespace context_mode_hook
+
+// Port of src/core/tools/search.ts: ctx_search argument checks and the search handler over the
+// shared store index, memory files and the lost-bet journal.
+
+const SR_DECISION_SOURCE: str = "decision"
+const SR_DECISION_TOOL: str = "ctx_index"
+const SR_SEARCH_PAGE_SIZE: i64 = 20i64
+const SR_SEARCH_REPLY_HITS: i64 = 5i64
+const SR_LABEL_PAGE_BYTES: i64 = 8192i64
+const SR_SNIPPET_MAX_BYTES: i64 = 800i64
+const SR_JSON_ROWS_PAGE: i64 = 5i64
+const SR_JSON_SOURCE_MAX_BYTES: i64 = 8388608i64
+const SR_SMALL_SOURCE_SHARE: f64 = 0.5f64
+const SR_LEAN_HITS: i64 = 3i64
+const SR_MEMORY_HITS: i64 = 2i64
+const SR_ORDERED_LINE_BACK: i64 = 512i64
+const SR_LOSTBET_META_PREFIX: str = "lostbet:"
+const SR_SUBAGENT_SOURCE_PREFIX: str = "subagent:"
+const SR_MCP_SERVER_TOOL_PREFIX: str = "mcp__"
+const SR_CALL_EXAMPLE: str = "ctx_search({queries:[\"auth middleware\"]})"
+const SR_EXAMPLE_QUERY: str = "auth middleware"
+const SR_MAX_SAFE: f64 = 9007199254740991.0f64
+const SR_F64_MAX: f64 = 1.7976931348623157e308f64
+const SR_CORRECTED_CALL_MAX: i64 = 300i64
+const SR_SQLITE_ROW: i32 = 100i32
+const SR_SQLITE_DONE: i32 = 101i32
+
+@derive(Copy, Eq)
+pub enum SearchSort {
+    Relevance
+    Timeline
+}
+
+pub struct SearchInput {
+    pub queries: Vec<str>
+    pub scope: Option<SearchScope>
+    pub source: Option<str>
+    pub offset: Option<i64>
+    pub sort: Option<SearchSort>
+    pub after: Option<i64>
+}
+
+pub struct SearchReply {
+    pub text: str
+    pub is_error: bool
+    pub sandbox_bytes: i64
+}
+
+pub struct SearchArgsResult {
+    pub ok: bool
+    pub input: SearchInput
+    pub error_line: str
+}
+
+struct SrEffective {
+    queries: Vec<str>
+    scope: SearchScope
+    source: Option<str>
+    offset: i64
+    sort: SearchSort
+    after: Option<i64>
+}
+
+struct SrIssue {
+    path: str
+    message: str
+    missing: bool
+}
+
+struct SrNumResult {
+    valid: bool
+    value: i64
+    msgs: Vec<str>
+}
+
+struct SrLost {
+    session_id: str
+    key: str
+    source: str
+}
+
+struct SrOutcome {
+    reply: SearchReply
+    lost: Option<SrLost>
+}
+
+struct SrNamed {
+    arg: Option<str>
+    note: Option<str>
+    pick: Option<SourcePick>
+}
+
+struct SrMemorySide {
+    rows: Vec<TimelineRow>
+    named: bool
+}
+
+struct SrPageResult {
+    hits: Vec<Hit>
+    h9: bool
+}
+
+// ---------- string helpers ----------
+
+fn sr_utf16_len(s: str) -> i64 {
+    let n = s.len()
+    let i: u64 = 0u64
+    let out: i64 = 0i64
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        if d.c >= 0x10000u32 {
+            out += 2i64
+        } else {
+            out += 1i64
+        }
+        i += d.len
+    }
+    out
+}
+
+fn sr_bytes(s: str) -> i64 {
+    s.len().to_i64()
+}
+
+fn sr_is_blank(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        if !rank_is_blank(d.c) {
+            return false
+        }
+        i += d.len
+    }
+    true
+}
+
+fn sr_js_trim(s: str) -> str {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        if !rank_is_blank(d.c) { break }
+        i += d.len
+    }
+    if i >= n { return "".clone() }
+    let start = i
+    let end: u64 = start
+    let j = start
+    while j < n {
+        let d = std.text.decode_char(s, j)
+        if !rank_is_blank(d.c) { end = j + d.len }
+        j += d.len
+    }
+    if end <= start { return "".clone() }
+    s[start..end].clone()
+}
+
+fn sr_value_type(v: std.json.Value) -> str {
+    match v {
+        .Null => "null"
+        .Bool { .. } => "boolean"
+        .Number { .. } => "number"
+        .Str { .. } => "string"
+        .List { .. } => "array"
+        .Object { .. } => "object"
+    }
+}
+
+fn sr_scope_of(s: str) -> Option<SearchScope> {
+    if s == "session" { return .Some(.Session) }
+    if s == "worktree" { return .Some(.Worktree) }
+    if s == "project" { return .Some(.Project) }
+    .None
+}
+
+fn sr_scope_name(s: SearchScope) -> str {
+    match s {
+        .Session => "session"
+        .Worktree => "worktree"
+        .Project => "project"
+    }
+}
+
+fn sr_sort_of(s: str) -> Option<SearchSort> {
+    if s == "relevance" { return .Some(.Relevance) }
+    if s == "timeline" { return .Some(.Timeline) }
+    .None
+}
+
+fn sr_sort_name(s: SearchSort) -> str {
+    match s {
+        .Relevance => "relevance"
+        .Timeline => "timeline"
+    }
+}
+
+fn sr_is_known_field(k: str) -> bool {
+    k == "queries" || k == "scope" || k == "source" || k == "offset" || k == "sort" || k == "after"
+}
+
+fn sr_call_text(queries: Vec<str>, scope: SearchScope, source: Option<str>, cursor: str) -> str {
+    let qparts: Vec<str> = []
+    let qi: u64 = 0u64
+    while qi < queries.len() {
+        qparts.push(quote_json(queries[qi]))
+        qi += 1u64
+    }
+    let comma = ", "
+    let out = "ctx_search({queries:[${std.text.join(qparts, comma)}], scope:${quote_json(sr_scope_name(scope))}"
+    match source {
+        .Some(s) => {
+            out = "${out}, source:${quote_json(s)}"
+        }
+        .None => {}
+    }
+    if cursor != "" {
+        out = "${out}, ${cursor}"
+    }
+    "${out}})"
+}
+
+// ---------- JSON helpers for correctedCall ----------
+
+fn sr_f64_num_valid(x: f64) -> bool {
+    if x != x { return false }
+    if x > SR_F64_MAX || x < 0.0f64 - SR_F64_MAX { return false }
+    if x > SR_MAX_SAFE || x < 0.0f64 - SR_MAX_SAFE { return false }
+    let xi = x.to_i64()
+    if xi.to_f64() != x { return false }
+    xi >= 0i64
+}
+
+fn sr_offset_json(v: std.json.Value) -> Option<str> {
+    match v {
+        .Number { value: num } => {
+            let parsed: Result<f64, std.Malformed> = try { std.num.parse_f64(num.text.clone())? }
+            match parsed {
+                .Ok(x) => {
+                    if !sr_f64_num_valid(x) { return .None }
+                    .Some(std.text.show(x.to_i64()))
+                }
+                .Err(_) => .None,
+            }
+        }
+        _ => .None,
+    }
+}
+
+fn sr_valid_field_json(k: str, v: std.json.Value) -> Option<str> {
+    if k == "queries" {
+        match v {
+            .List { items } => {
+                let parts: Vec<str> = []
+                let i: u64 = 0u64
+                while i < items.len() {
+                    match items[i] {
+                        .Str { value } => parts.push(quote_json(value)),
+                        _ => return .None,
+                    }
+                    i += 1u64
+                }
+                let comma = ","
+                return .Some("[${std.text.join(parts, comma)}]")
+            }
+            _ => return .None,
+        }
+    }
+    if k == "scope" {
+        match v {
+            .Str { value } => match sr_scope_of(value) {
+                .Some(_) => return .Some(quote_json(value)),
+                .None => return .None,
+            }
+            _ => return .None,
+        }
+    }
+    if k == "source" {
+        match v {
+            .Str { value } => return .Some(quote_json(value)),
+            _ => return .None,
+        }
+    }
+    if k == "offset" || k == "after" {
+        return sr_offset_json(v)
+    }
+    if k == "sort" {
+        match v {
+            .Str { value } => match sr_sort_of(value) {
+                .Some(_) => return .Some(quote_json(value)),
+                .None => return .None,
+            }
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+fn sr_corrected_call(keys: Vec<str>, values: Vec<std.json.Value>) -> str {
+    let out_keys: Vec<str> = ["queries"]
+    let out_vals: Vec<str> = ["[${quote_json(SR_EXAMPLE_QUERY)}]"]
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k = keys[i]
+        if sr_is_known_field(k) {
+            match sr_valid_field_json(k, values[i]) {
+                .Some(rendered) => {
+                    let at: i64 = 0i64 - 1i64
+                    let j: u64 = 0u64
+                    while j < out_keys.len() {
+                        if out_keys[j] == k { at = j.to_i64() }
+                        j += 1u64
+                    }
+                    if at >= 0i64 {
+                        out_vals[at.to_u64()] = rendered
+                    } else {
+                        out_keys.push(k.clone())
+                        out_vals.push(rendered)
+                    }
+                }
+                .None => {}
+            }
+        }
+        i += 1u64
+    }
+    let parts: Vec<str> = []
+    let pi: u64 = 0u64
+    while pi < out_keys.len() {
+        parts.push("${out_keys[pi]}:${out_vals[pi]}")
+        pi += 1u64
+    }
+    let comma = ","
+    let call = "ctx_search({${std.text.join(parts, comma)}})"
+    if sr_utf16_len(call) > SR_CORRECTED_CALL_MAX {
+        SR_CALL_EXAMPLE
+    } else {
+        call
+    }
+}
+
+// ---------- argument checks ----------
+
+fn sr_num_check(v: std.json.Value) -> SrNumResult {
+    let msgs: Vec<str> = []
+    match v {
+        .Number { value: num } => {
+            let parsed: Result<f64, std.Malformed> = try { std.num.parse_f64(num.text.clone())? }
+            let x: f64 = match parsed {
+                .Ok(val) => val,
+                .Err(_) => {
+                    msgs.push("Invalid input: expected number, received number")
+                    return SrNumResult { valid: false, value: 0i64, msgs }
+                }
+            }
+            if x != x || x > SR_F64_MAX || x < 0.0f64 - SR_F64_MAX {
+                msgs.push("Invalid input: expected number, received number")
+                return SrNumResult { valid: false, value: 0i64, msgs }
+            }
+            if x > SR_MAX_SAFE {
+                msgs.push("Too big: expected int to be <9007199254740991")
+                return SrNumResult { valid: false, value: 0i64, msgs }
+            }
+            if x < 0.0f64 - SR_MAX_SAFE {
+                msgs.push("Too small: expected int to be >-9007199254740991")
+                msgs.push("Too small: expected number to be >=0")
+                return SrNumResult { valid: false, value: 0i64, msgs }
+            }
+            let xi = x.to_i64()
+            if xi.to_f64() != x {
+                msgs.push("Invalid input: expected int, received number")
+                return SrNumResult { valid: false, value: 0i64, msgs }
+            }
+            if xi < 0i64 {
+                msgs.push("Too small: expected number to be >=0")
+                return SrNumResult { valid: false, value: 0i64, msgs }
+            }
+            SrNumResult { valid: true, value: xi, msgs }
+        }
+        _ => {
+            msgs.push("Invalid input: expected number, received ${sr_value_type(v)}")
+            SrNumResult { valid: false, value: 0i64, msgs }
+        }
+    }
+}
+
+fn sr_push_issue(mut items: Vec<SrIssue>, path: str, message: str, missing: bool) {
+    if items.len() < 3u64 {
+        items.push(SrIssue { path: path.clone(), message: message.clone(), missing })
+    }
+}
+
+fn sr_missing_input() -> SearchInput {
+    SearchInput {
+        queries: [],
+        scope: .None,
+        source: .None,
+        offset: .None,
+        sort: .None,
+        after: .None,
+    }
+}
+
+pub fn search_check_arguments(args_json: str) -> SearchArgsResult {
+    let parsed: Result<std.json.Value, std.json.Bad> = try { std.json.Value.parse(args_json.clone())? }
+    let value = match parsed {
+        .Ok(v) => v,
+        .Err(_) => {
+            return SearchArgsResult {
+                ok: false,
+                input: sr_missing_input(),
+                error_line: "ctx_search: arguments must be valid JSON. Correct call: ${SR_CALL_EXAMPLE}",
+            }
+        }
+    }
+    let is_obj = false
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    match value {
+        .Object { keys: k, values: v } => {
+            is_obj = true
+            // JSON.parse keeps the last duplicate key at the first key's position.
+            let i: u64 = 0u64
+            while i < k.len() && i < v.len() {
+                let name = k[i].clone()
+                let at: i64 = 0i64 - 1i64
+                let j: u64 = 0u64
+                while j < keys.len() {
+                    if keys[j] == name { at = j.to_i64() }
+                    j += 1u64
+                }
+                if at >= 0i64 {
+                    values[at.to_u64()] = v[i].clone()
+                } else {
+                    keys.push(name)
+                    values.push(v[i].clone())
+                }
+                i += 1u64
+            }
+        }
+        _ => {}
+    }
+    if !is_obj {
+        return SearchArgsResult {
+            ok: false,
+            input: sr_missing_input(),
+            error_line: "ctx_search: Invalid input: expected object, received ${sr_value_type(value)}. Correct call: ${SR_CALL_EXAMPLE}",
+        }
+    }
+    let items: Vec<SrIssue> = []
+    let queries_at: i64 = 0i64 - 1i64
+    let scope_at: i64 = 0i64 - 1i64
+    let source_at: i64 = 0i64 - 1i64
+    let offset_at: i64 = 0i64 - 1i64
+    let sort_at: i64 = 0i64 - 1i64
+    let after_at: i64 = 0i64 - 1i64
+    let first_unknown: Option<str> = .None
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let k = keys[ki]
+        if k == "queries" { queries_at = ki.to_i64() }
+        else if k == "scope" { scope_at = ki.to_i64() }
+        else if k == "source" { source_at = ki.to_i64() }
+        else if k == "offset" { offset_at = ki.to_i64() }
+        else if k == "sort" { sort_at = ki.to_i64() }
+        else if k == "after" { after_at = ki.to_i64() }
+        else if !sr_is_known_field(k) {
+            match first_unknown {
+                .Some(_) => {}
+                .None => first_unknown = .Some(k.clone()),
+            }
+        }
+        ki += 1u64
+    }
+
+    if queries_at < 0i64 {
+        sr_push_issue(mut items, "queries", "Invalid input: expected array, received undefined", true)
+    } else {
+        match values[queries_at.to_u64()] {
+            .List { items: arr } => {
+                let i: u64 = 0u64
+                while i < arr.len() {
+                    match arr[i] {
+                        .Str { .. } => {}
+                        _ => {
+                            sr_push_issue(mut items, "queries.${std.text.show(i.to_i64())}", "Invalid input: expected string, received ${sr_value_type(arr[i])}", false)
+                            if items.len() >= 3u64 { i = arr.len() }
+                        }
+                    }
+                    i += 1u64
+                }
+            }
+            _ => {
+                sr_push_issue(mut items, "queries", "Invalid input: expected array, received ${sr_value_type(values[queries_at.to_u64()])}", false)
+            }
+        }
+    }
+    if scope_at >= 0i64 {
+        let ok = false
+        match values[scope_at.to_u64()] {
+            .Str { value } => if sr_scope_of(value) is .Some(_) { ok = true },
+            _ => {}
+        }
+        if !ok {
+            sr_push_issue(mut items, "scope", "Invalid option: expected one of \"session\"|\"worktree\"|\"project\"", false)
+        }
+    }
+    if source_at >= 0i64 {
+        match values[source_at.to_u64()] {
+            .Str { .. } => {}
+            _ => {
+                sr_push_issue(mut items, "source", "Invalid input: expected string, received ${sr_value_type(values[source_at.to_u64()])}", false)
+            }
+        }
+    }
+    if offset_at >= 0i64 {
+        let chk = sr_num_check(values[offset_at.to_u64()])
+        if !chk.valid {
+            let mi: u64 = 0u64
+            while mi < chk.msgs.len() {
+                sr_push_issue(mut items, "offset", chk.msgs[mi], false)
+                mi += 1u64
+            }
+        }
+    }
+    if sort_at >= 0i64 {
+        let ok = false
+        match values[sort_at.to_u64()] {
+            .Str { value } => if sr_sort_of(value) is .Some(_) { ok = true },
+            _ => {}
+        }
+        if !ok {
+            sr_push_issue(mut items, "sort", "Invalid option: expected one of \"relevance\"|\"timeline\"", false)
+        }
+    }
+    if after_at >= 0i64 {
+        let chk = sr_num_check(values[after_at.to_u64()])
+        if !chk.valid {
+            let mi: u64 = 0u64
+            while mi < chk.msgs.len() {
+                sr_push_issue(mut items, "after", chk.msgs[mi], false)
+                mi += 1u64
+            }
+        }
+    }
+    match first_unknown {
+        .Some(name) => {
+            sr_push_issue(mut items, "", "Unknown field \"${name}\". Fix: use \"queries\".", false)
+        }
+        .None => {}
+    }
+
+    if items.len() == 0u64 {
+        let queries: Vec<str> = []
+        match values[queries_at.to_u64()] {
+            .List { items: arr } => {
+                let i: u64 = 0u64
+                while i < arr.len() {
+                    match arr[i] {
+                        .Str { value } => queries.push(value.clone()),
+                        _ => {}
+                    }
+                    i += 1u64
+                }
+            }
+            _ => {}
+        }
+        let scope: Option<SearchScope> = .None
+        if scope_at >= 0i64 {
+            match values[scope_at.to_u64()] {
+                .Str { value } => scope = sr_scope_of(value),
+                _ => {}
+            }
+        }
+        let source: Option<str> = .None
+        if source_at >= 0i64 {
+            match values[source_at.to_u64()] {
+                .Str { value } => source = .Some(value.clone()),
+                _ => {}
+            }
+        }
+        let offset: Option<i64> = .None
+        if offset_at >= 0i64 {
+            offset = .Some(sr_num_check(values[offset_at.to_u64()]).value)
+        }
+        let sort: Option<SearchSort> = .None
+        if sort_at >= 0i64 {
+            match values[sort_at.to_u64()] {
+                .Str { value } => sort = sr_sort_of(value),
+                _ => {}
+            }
+        }
+        let after: Option<i64> = .None
+        if after_at >= 0i64 {
+            after = .Some(sr_num_check(values[after_at.to_u64()]).value)
+        }
+        return SearchArgsResult {
+            ok: true,
+            input: SearchInput { queries, scope, source, offset, sort, after },
+            error_line: "",
+        }
+    }
+
+    let only_missing = true
+    let ii: u64 = 0u64
+    while ii < items.len() {
+        if !items[ii].missing { only_missing = false }
+        ii += 1u64
+    }
+    let parts: Vec<str> = []
+    let pi: u64 = 0u64
+    while pi < items.len() {
+        let it = items[pi]
+        let where = if it.path == "" { "".clone() } else { "${it.path}: " }
+        let msg = if only_missing { "missing".clone() } else { it.message.clone() }
+        let nl = std.text.replace("${where}${msg}", "\n", " ")
+        let one = idx_strip_trailing_periods(std.text.trim(nl))
+        parts.push(one)
+        pi += 1u64
+    }
+    let sep = "; "
+    let detail = if parts.len() == 0u64 { "Invalid arguments".clone() } else { std.text.join(parts, sep) }
+    let call = if only_missing { sr_corrected_call(keys, values) } else { SR_CALL_EXAMPLE.clone() }
+    SearchArgsResult {
+        ok: false,
+        input: sr_missing_input(),
+        error_line: "ctx_search: ${detail}. Correct call: ${call}",
+    }
+}
+
+// ---------- reply + lost bet ----------
+
+fn sr_reply(text: str, is_error: bool) -> SearchReply {
+    let capped = idx_cap_bytes(text.clone(), OUTPUT_CAP.to_i64())
+    let out_text = if sr_bytes(text) > OUTPUT_CAP.to_i64() { "${capped}…" } else { capped }
+    SearchReply {
+        text: out_text,
+        is_error,
+        sandbox_bytes: 0i64,
+    }
+}
+
+fn sr_is_lost_bet(store: u64, session_id: str, key: str) -> Result<bool, StoreError> needs { Sqlite } {
+    if session_id == "" || key == "" { return .Ok(false) }
+    let full_key = "${SR_LOSTBET_META_PREFIX}${session_id}:${key}"
+    let stmt = db_prepare(store, "SELECT value FROM meta WHERE key = ?1")?
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 1i32, full_key))?;
+    let rc = Sqlite.step(stmt)
+    if rc != SR_SQLITE_ROW && rc != SR_SQLITE_DONE {
+        let e = sqlite_error(store, rc)
+        stmt_finalize(stmt)
+        return .Err(e)
+    }
+    let found = rc == SR_SQLITE_ROW
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(store, frc)) }
+    .Ok(found)
+}
+
+fn sr_bet_key_of_label(label: str) -> Option<str> {
+    if std.text.starts_with(label, SR_SUBAGENT_SOURCE_PREFIX) { return .None }
+    let hash_res: Result<u64, std.NotFound> = try { std.text.rfind(label.clone(), "#")? }
+    let hash: i64 = match hash_res {
+        .Ok(v) => v.to_i64(),
+        .Err(_) => 0i64 - 1i64,
+    }
+    if hash <= 0i64 { return .None }
+    let stem = label[0u64..hash.to_u64()].clone()
+    let colon_res: Result<u64, std.NotFound> = try { std.text.find(stem.clone(), ":")? }
+    let colon: i64 = match colon_res {
+        .Ok(v) => v.to_i64(),
+        .Err(_) => 0i64 - 1i64,
+    }
+    if colon <= 0i64 { return .None }
+    if colon + 1i64 < sr_bytes(stem.clone()) || std.text.starts_with(stem.clone(), SR_MCP_SERVER_TOOL_PREFIX) {
+        return .Some(stem)
+    }
+    .None
+}
+
+fn sr_mark_lost_bet(db: u64, session_id: str, key: str, source: str) -> Result<(), StoreError> needs { Sqlite, std.sys.Clock } {
+    if session_id == "" || key == "" { return .Ok(()) }
+    let full_key = "${SR_LOSTBET_META_PREFIX}${session_id}:${key}"
+    let now = idx_now_ms()
+    let value = "{\"at\":${now},\"reason\":\"ordered-read\",\"source\":${quote_json(source)}}"
+    db_exec(db, "BEGIN IMMEDIATE")?
+    let stmt = match db_prepare(db, "INSERT INTO meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value") {
+        .Ok(v) => v,
+        .Err(e) => {
+            let _ = db_exec(db, "ROLLBACK")
+            return .Err(e)
+        }
+    }
+    let bind_r = bind_text_checked(db, stmt, 1i32, full_key)
+    let bind2: Result<(), StoreError> = match bind_r {
+        .Ok(_) => bind_text_checked(db, stmt, 2i32, value),
+        .Err(e) => .Err(e),
+    }
+    match bind2 {
+        .Ok(_) => {}
+        .Err(e) => {
+            stmt_finalize(stmt)
+            let _ = db_exec(db, "ROLLBACK")
+            return .Err(e)
+        }
+    }
+    let rc = Sqlite.step(stmt)
+    if rc != SR_SQLITE_DONE {
+        let e = sqlite_error(db, rc)
+        stmt_finalize(stmt)
+        let _ = db_exec(db, "ROLLBACK")
+        return .Err(e)
+    }
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 {
+        let _ = db_exec(db, "ROLLBACK")
+        return .Err(sqlite_error(db, frc))
+    }
+    match db_exec(db, "COMMIT") {
+        .Ok(_) => .Ok(()),
+        .Err(e) => {
+            let _ = db_exec(db, "ROLLBACK")
+            .Err(e)
+        }
+    }
+}
+
+/// D-0027-LOSTBET-1: the one write of a ctx_search call, only when an ordered read found a
+/// lost bet. A failure leaves the bet as today and never changes the reply.
+fn sr_record_lost_bet(db_path: str, l: SrLost) needs { Sqlite, std.sys.Clock, std.sys.Fs, ShimSafe } {
+    if db_path == "" { return }
+    let opened = open_store(db_path)
+    match opened {
+        .Ok(w) => {
+            let _ = sr_mark_lost_bet(w, l.session_id, l.key, l.source)
+            close_store(w)
+        }
+        .Err(_) => {}
+    }
+}
+
+// ---------- SQL helpers ----------
+
+fn sr_source_count(store: u64, scope: SearchScope, session_id: str, worktree: str, source: Option<str>) -> Result<i64, StoreError> needs { Sqlite } {
+    let sql = "SELECT COUNT(*) AS n FROM sources WHERE (?1 <> 'session' OR session_id = ?2) AND (?1 <> 'worktree' OR worktree = ?3) AND (?4 IS NULL OR label = ?5)"
+    let stmt = db_prepare(store, sql)?
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 1i32, sr_scope_name(scope)))?;
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 2i32, session_id))?;
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 3i32, worktree))?;
+    fr_bind_ok(stmt, bind_text_opt(store, stmt, 4i32, source.clone()))?;
+    fr_bind_ok(stmt, bind_text_opt(store, stmt, 5i32, source))?;
+    let rc = Sqlite.step(stmt)
+    if rc != SR_SQLITE_ROW {
+        let e = sqlite_error(store, rc)
+        stmt_finalize(stmt)
+        return .Err(e)
+    }
+    let n = Sqlite.column_int64(stmt, 0i32)
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(store, frc)) }
+    .Ok(n)
+}
+
+fn sr_unknown_source(store: u64, scope: SearchScope, session_id: str, worktree: str, given: str) -> Result<str, StoreError> needs { Sqlite } {
+    let line = "Source ${quote_json(given)} is not a stored source in scope \"${sr_scope_name(scope)}\"."
+    let sql = "SELECT MAX(id) AS id, label FROM sources WHERE (?1 <> 'session' OR session_id = ?2) AND (?1 <> 'worktree' OR worktree = ?3) GROUP BY label ORDER BY MAX(id) DESC LIMIT ?4"
+    let stmt = db_prepare(store, sql)?
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 1i32, sr_scope_name(scope)))?;
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 2i32, session_id))?;
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 3i32, worktree))?;
+    fr_bind_ok(stmt, bind_int64_checked(store, stmt, 4i32, 6i64))?;
+    let ids: Vec<i64> = []
+    let labels: Vec<str> = []
+    loop {
+        let rc = Sqlite.step(stmt)
+        if rc == SR_SQLITE_ROW {
+            ids.push(Sqlite.column_int64(stmt, 0i32))
+            labels.push(fr_col_text(stmt, 1i32))
+            continue
+        }
+        if rc == SR_SQLITE_DONE { break }
+        let e = sqlite_error(store, rc)
+        stmt_finalize(stmt)
+        return .Err(e)
+    }
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(store, frc)) }
+    if labels.len() == 0u64 {
+        return .Ok("${line}\nctx_index stores one: ctx_index({content:\"...\", source:${quote_json(given)}}).")
+    }
+    let names: Vec<str> = []
+    let i: u64 = 0u64
+    while i < labels.len() && i < 5u64 {
+        if is_long_label(labels[i].clone()) {
+            names.push(source_handle(ids[i]))
+        } else {
+            names.push(quote_json(labels[i]))
+        }
+        i += 1u64
+    }
+    let comma = ", "
+    let out = "${line}\nStored sources, newest first: ${std.text.join(names, comma)}"
+    if labels.len() > 5u64 { out = "${out}, ..." }
+    let timeline_cursor = "sort:\"timeline\""
+    out = "${out}. ${sr_call_text([], scope, .None, timeline_cursor)} lists them all."
+    .Ok(out)
+}
+
+fn sr_source_bytes(store: u64, ids: Vec<i64>) -> Result<Map<i64, i64>, StoreError> needs { Sqlite } {
+    let out = std.Map.new<i64, i64>()
+    if ids.len() == 0u64 { return .Ok(out) }
+    let idparts: Vec<str> = []
+    let i: u64 = 0u64
+    while i < ids.len() {
+        idparts.push(std.text.show(ids[i]))
+        i += 1u64
+    }
+    let comma = ","
+    let ids_json = "[${std.text.join(idparts, comma)}]"
+    let stmt = db_prepare(store, "SELECT id, bytes_total FROM sources WHERE id IN (SELECT value FROM json_each(?1))")?
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 1i32, ids_json))?;
+    loop {
+        let rc = Sqlite.step(stmt)
+        if rc == SR_SQLITE_ROW {
+            out.insert(Sqlite.column_int64(stmt, 0i32), Sqlite.column_int64(stmt, 1i32))
+            continue
+        }
+        if rc == SR_SQLITE_DONE { break }
+        let e = sqlite_error(store, rc)
+        stmt_finalize(stmt)
+        return .Err(e)
+    }
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(store, frc)) }
+    .Ok(out)
+}
+
+fn sr_source_json_id(store: u64, source: str, scope: SearchScope, session_id: str, worktree: str) -> Result<Option<(i64, i64)>, StoreError> needs { Sqlite } {
+    let sql = "SELECT id, bytes_total FROM sources WHERE label = ?1 AND (?2 <> 'session' OR session_id = ?3) AND (?2 <> 'worktree' OR worktree = ?4) ORDER BY id DESC LIMIT 1"
+    let stmt = db_prepare(store, sql)?
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 1i32, source))?;
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 2i32, sr_scope_name(scope)))?;
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 3i32, session_id))?;
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 4i32, worktree))?;
+    let rc = Sqlite.step(stmt)
+    if rc != SR_SQLITE_ROW && rc != SR_SQLITE_DONE {
+        let e = sqlite_error(store, rc)
+        stmt_finalize(stmt)
+        return .Err(e)
+    }
+    let out: Option<(i64, i64)> = if rc == SR_SQLITE_ROW {
+        .Some((Sqlite.column_int64(stmt, 0i32), Sqlite.column_int64(stmt, 1i32)))
+    } else { .None }
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(store, frc)) }
+    .Ok(out)
+}
+
+fn sr_source_bodies(store: u64, source_id: i64) -> Result<Vec<str>, StoreError> needs { Sqlite } {
+    let stmt = db_prepare(store, "SELECT body FROM chunks WHERE source_id = ?1 ORDER BY CAST(ord AS INTEGER)")?
+    fr_bind_ok(stmt, bind_int64_checked(store, stmt, 1i32, source_id))?;
+    let out: Vec<str> = []
+    loop {
+        let rc = Sqlite.step(stmt)
+        if rc == SR_SQLITE_ROW {
+            out.push(fr_col_text(stmt, 0i32))
+            continue
+        }
+        if rc == SR_SQLITE_DONE { break }
+        let e = sqlite_error(store, rc)
+        stmt_finalize(stmt)
+        return .Err(e)
+    }
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(store, frc)) }
+    .Ok(out)
+}
+
+fn sr_source_session_in_scope(store: u64, id: i64, scope: SearchScope, session_id: str, worktree: str) -> Result<Option<str>, StoreError> needs { Sqlite } {
+    let sql = "SELECT session_id FROM sources WHERE id = ?1 AND (?2 <> 'session' OR session_id = ?3) AND (?2 <> 'worktree' OR worktree = ?4)"
+    let stmt = db_prepare(store, sql)?
+    fr_bind_ok(stmt, bind_int64_checked(store, stmt, 1i32, id))?;
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 2i32, sr_scope_name(scope)))?;
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 3i32, session_id))?;
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 4i32, worktree))?;
+    let rc = Sqlite.step(stmt)
+    if rc != SR_SQLITE_ROW && rc != SR_SQLITE_DONE {
+        let e = sqlite_error(store, rc)
+        stmt_finalize(stmt)
+        return .Err(e)
+    }
+    let out: Option<str> = if rc == SR_SQLITE_ROW { .Some(fr_col_text(stmt, 0i32)) } else { .None }
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(store, frc)) }
+    .Ok(out)
+}
+
+// ---------- hits, merge, lines, source cards ----------
+
+fn sr_shown_label(label: str, id: Option<i64>) -> str {
+    match id {
+        .Some(v) => {
+            if v < 0i64 {
+                if !is_long_label(label.clone()) {
+                    return label.clone()
+                }
+                let handle_part = source_handle(0i64 - v)
+                let handle = "s-${handle_part[1u64..handle_part.len()].clone()}"
+                let head = head_bytes(label.clone(), LABEL_PREVIEW_BYTES)
+                let preview = "label (${group_digits(sr_bytes(label))} B): ${head}…"
+                return "${handle} [${preview}]"
+            }
+            shown_label(label, id)
+        }
+        .None => shown_label(label, id),
+    }
+}
+
+fn sr_merge_memory(content: Vec<Hit>, memory: Vec<Hit>) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let ci: u64 = 0u64
+    let mi: u64 = 0u64
+    let last_mem = true
+    while ci < content.len() || mi < memory.len() {
+        let rc: i64 = if ci >= content.len() {
+            0i64 - 1i64
+        } else if content[ci].full {
+            1i64
+        } else {
+            0i64
+        }
+        let rm: i64 = if mi >= memory.len() {
+            0i64 - 1i64
+        } else if memory[mi].full {
+            1i64
+        } else {
+            0i64
+        }
+        let take_mem = rc < 0i64 || rm > rc || (rm == rc && !last_mem)
+        if take_mem {
+            out.push(memory[mi].clone())
+            mi += 1u64
+            last_mem = true
+        } else {
+            out.push(content[ci].clone())
+            ci += 1u64
+            last_mem = false
+        }
+    }
+    out
+}
+
+fn sr_slice_hits(hits: Vec<Hit>, from: i64, to: i64) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let len = hits.len().to_i64()
+    if to <= from || len <= from { return out }
+    let start = from.to_u64()
+    let endv = if to > len { len } else { to }
+    let i = start
+    let e = endv.to_u64()
+    while i < e {
+        out.push(hits[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+fn sr_count(hits: Vec<Hit>, n: i64, named: bool) -> i64 {
+    let len = hits.len().to_i64()
+    let upto = if n > len { len } else { n }
+    if upto <= 0i64 { return 0i64 }
+    if named { return upto }
+    let out: i64 = 0i64
+    let i: u64 = 0u64
+    let u = upto.to_u64()
+    while i < u {
+        if hits[i].source_id > 0i64 { out += 1i64 }
+        i += 1u64
+    }
+    out
+}
+
+fn sr_reply_hits(fetched: Vec<Hit>, size: i64) -> i64 {
+    let len = fetched.len().to_i64()
+    if len == 0i64 { return 0i64 }
+    let min_len = if size < len { size } else { len }
+    if !fetched[0u64].full { return min_len }
+    let n: i64 = SR_LEAN_HITS
+    if size < n { n = size }
+    if len < n { n = len }
+    while n < size && n < len && fetched[n.to_u64()].full {
+        n += 1i64
+    }
+    n
+}
+
+/// Old page(): read the query's hits in scope, honor `source`, and report the H9 path when an
+/// indexed source has no match for any query word (relevance lists it by position instead).
+fn sr_page(store: u64, q: str, input: SrEffective, scope: SearchScope, session_id: str, worktree: str, offset: i64, extra: i64) -> Result<SrPageResult, StoreError> needs { Sqlite } {
+    let size = if input.source == .Some(SR_DECISION_SOURCE.clone()) {
+        SR_SEARCH_PAGE_SIZE
+    } else {
+        SR_SEARCH_REPLY_HITS
+    } + extra
+    if input.source == .Some(SR_DECISION_SOURCE.clone()) && sr_is_blank(q) {
+        let hits = fts_list_source(store, SR_DECISION_SOURCE, scope, worktree, session_id, size, offset)?
+        return .Ok(SrPageResult { hits, h9: false })
+    }
+    let hits = fts_query(store, q, scope, worktree, session_id, size, offset, input.source.clone(), .None)?
+    if hits.len() > 0u64 || input.source is .None {
+        return .Ok(SrPageResult { hits, h9: false })
+    }
+    if offset != 0i64 {
+        let any = fts_query(store, q, scope, worktree, session_id, 1i64, 0i64, input.source.clone(), .None)?
+        if any.len() > 0u64 {
+            return .Ok(SrPageResult { hits, h9: false })
+        }
+    }
+    .Ok(SrPageResult { hits: [], h9: true })
+}
+
+fn sr_named(given: Option<str>, pick: Option<SourcePick>) -> SrNamed {
+    match given.clone() {
+        .Some(g) => match pick.clone() {
+            .Some(p) => {
+                let arg = match p.id {
+                    .Some(id) => if is_long_label(g.clone()) { source_handle(id) } else { g.clone() },
+                    .None => g.clone(),
+                }
+                let note = collision_line(g.clone(), p.clone())
+                SrNamed { arg: .Some(arg), note, pick: .Some(p) }
+            }
+            .None => SrNamed { arg: .Some(g), note: .None, pick: .None }
+        }
+        .None => SrNamed { arg: .None, note: .None, pick: .None }
+    }
+}
+
+fn sr_source_card(store: u64, id: i64, input: SrEffective, scope: SearchScope, arg: str) -> Result<Option<SearchReply>, StoreError> needs { Sqlite } {
+    let row = match source_card_row(store, id)? {
+        .Some(r) => r,
+        .None => return .Ok(.None),
+    }
+    let pg = label_page(row.label.clone(), input.offset, SR_LABEL_PAGE_BYTES)
+    let lines: Vec<str> = [
+        "Source ${source_handle(id)}: label ${group_digits(pg.total)} B, ${row.chunks} chunk(s), ${group_digits(row.bytes)} B of ${row.kind}.",
+        "Label:",
+        pg.text.clone(),
+    ]
+    match pg.next {
+        .Some(next) => {
+            let cursor = "offset:${next}"
+            lines.push("More: ${sr_call_text([], scope, .Some(arg.clone()), cursor)}")
+        }
+        .None => {}
+    }
+    let nl = "\n"
+    .Ok(.Some(sr_reply(std.text.join(lines, nl), false)))
+}
+
+fn sr_zero_hits(store: u64, scope: SearchScope, session_id: str, worktree: str, source: Option<str>, mem: SrMemorySide, nm: SrNamed, queries: Vec<str>, offset: i64) -> Result<SearchReply, StoreError> needs { Sqlite } {
+    let in_scope = sr_source_count(store, scope, session_id, worktree, source.clone())?
+    let n = in_scope + mem.rows.len().to_i64()
+    let head = "No hits in scope \"${sr_scope_name(scope)}\" across ${n} source(s)."
+    let pick = nm.pick.clone()
+    let no_pick = match pick { .None => true, .Some(_) => false }
+    if no_pick || mem.named || in_scope > 0i64 {
+        if offset > 0i64 {
+            return .Ok(sr_reply("No more hits past offset ${offset} in scope \"${sr_scope_name(scope)}\" across ${n} source(s).", false))
+        }
+        return .Ok(sr_reply(head, false))
+    }
+    let p = match pick { .Some(v) => v, .None => return .Ok(sr_reply(head, false)) }
+    let arg_str = match nm.arg.clone() { .Some(v) => v, .None => "".clone() }
+    match p.id {
+        .Some(_) => {
+            let wider = SearchScope.Project
+            if scope is .Session {
+                match source.clone() {
+                    .Some(ss) => {
+                        let wcount = sr_source_count(store, .Worktree, session_id, worktree, .Some(ss))?
+                        if wcount > 0i64 { wider = .Worktree }
+                    }
+                    .None => {}
+                }
+            }
+            let cursor = ""
+            let line = "${head}\nSource ${quote_json(arg_str)} is stored in scope \"${sr_scope_name(wider)}\": ${sr_call_text(queries, wider, nm.arg.clone(), cursor)} searches it."
+            .Ok(sr_reply(line, false))
+        }
+        .None => {
+            let unknown = sr_unknown_source(store, scope, session_id, worktree, arg_str.clone())?
+            .Ok(sr_reply("${head}\n${unknown}", true))
+        }
+    }
+}
+
+// ---------- JSON rows reply ----------
+
+fn sr_json_rows_reply(store: u64, input: SrEffective, scope: SearchScope, session_id: str, worktree: str, nm: SrNamed) -> Result<Option<SearchReply>, StoreError> needs { Sqlite } {
+    let source = match input.source.clone() {
+        .Some(s) => s,
+        .None => return .Ok(.None),
+    }
+    if source == SR_DECISION_SOURCE || input.queries.len() == 0u64 { return .Ok(.None) }
+    let found = match sr_source_json_id(store, source.clone(), scope, session_id, worktree)? {
+        .Some(v) => v,
+        .None => return .Ok(.None),
+    }
+    let src_id = found.0
+    let bytes_total = found.1
+    if bytes_total > SR_JSON_SOURCE_MAX_BYTES { return .Ok(.None) }
+    let bodies = sr_source_bodies(store, src_id)?
+    let empty = ""
+    let whole = std.text.join(bodies.clone(), empty)
+    let parsed1 = json_rows(whole)
+    let parsed2: Option<SelJsonRows> = json_rows(std.text.join(bodies, "\n"))
+    let rows = match parsed1 {
+        .Some(v) => v,
+        .None => match parsed2 {
+            .Some(v) => v,
+            .None => return .Ok(.None),
+        },
+    }
+    let texts: Vec<str> = []
+    let ti: u64 = 0u64
+    while ti < rows.objs.len() {
+        texts.push(sel_stringify(rows.objs[ti]))
+        ti += 1u64
+    }
+    let offset = input.offset
+    let comma = ","
+    let keynames = std.text.join(rows.keys.clone(), comma)
+    let out: Vec<str> = ["${rows.objs.len()} objects {${keynames}}"]
+    let name = shown_label(source.clone(), .Some(src_id))
+    let shown: i64 = 0i64
+    let more = false
+    let qi: u64 = 0u64
+    while qi < input.queries.len() {
+        let q = input.queries[qi].clone()
+        let scores = rank_texts(texts.clone(), q.clone(), .Any)?
+        let order: Vec<u64> = []
+        let oi: u64 = 0u64
+        while oi < rows.objs.len() {
+            if scores[oi] > 0.0f64 { order.push(oi) }
+            oi += 1u64
+        }
+        order.sort_by { (a: u64, b: u64) -> std.Ordering => {
+            if scores[a] != scores[b] { return if scores[b] < scores[a] { .Less } else { .Greater } }
+            a.cmp(b)
+        } }
+        let named = named_keys(rows.keys.clone(), q.clone())?
+        out.push("Query ${quote_json(q.clone())}:")
+        let start: i64 = offset
+        let stop_raw = offset + SR_JSON_ROWS_PAGE
+        let stop = if stop_raw < order.len().to_i64() { stop_raw } else { order.len().to_i64() }
+        if start < stop {
+            let pi = start.to_u64()
+            let stop_u = stop.to_u64()
+            while pi < stop_u {
+                let idx = order[pi]
+                let fit = fit_row(rows.objs[idx], [], named.clone(), SR_SNIPPET_MAX_BYTES)
+                match fit {
+                    .Some(row) => {
+                        out.push("${name} [${idx}]: ${row}")
+                        shown += 1i64
+                    }
+                    .None => {}
+                }
+                pi += 1u64
+            }
+        }
+        if order.len().to_i64() > offset + SR_JSON_ROWS_PAGE {
+            let next = offset + SR_JSON_ROWS_PAGE
+            let cursor = "offset:${next}"
+            out.push("More: ${sr_call_text([q], scope, nm.arg.clone(), cursor)}")
+            more = true
+        }
+        qi += 1u64
+    }
+    if shown == 0i64 && !more { return .Ok(.None) }
+    let lines: Vec<str> = []
+    match nm.note.clone() {
+        .Some(n) => lines.push(n),
+        .None => {}
+    }
+    let li: u64 = 0u64
+    while li < out.len() {
+        lines.push(out[li].clone())
+        li += 1u64
+    }
+    let nl = "\n"
+    .Ok(.Some(sr_reply(std.text.join(lines, nl), false)))
+}
+
+// ---------- ordered read ----------
+
+fn sr_source_text_join(bodies: Vec<str>) -> str {
+    let b = std.text.Builder.new()
+    let i: u64 = 0u64
+    while i < bodies.len() {
+        let body = bodies[i].clone()
+        b.push_str(body.clone())
+        if i + 1u64 < bodies.len() && !std.text.ends_with(body.clone(), "\n") && sr_bytes(body) < MAX_CHUNK_BYTES - 3i64 {
+            b.push_str("\n\n")
+        }
+        i += 1u64
+    }
+    b.finish()
+}
+
+fn sr_ordered_read(store: u64, input: SrEffective, scope: SearchScope, session_id: str, worktree: str, nm: SrNamed) -> Result<Option<SrOutcome>, StoreError> needs { Sqlite } {
+    let pick = match nm.pick.clone() {
+        .Some(p) => p,
+        .None => return .Ok(.None),
+    };
+    let pick_id = match pick.id {
+        .Some(v) => v,
+        .None => return .Ok(.None),
+    };
+    let source = match input.source.clone() {
+        .Some(s) => s,
+        .None => return .Ok(.None),
+    };
+    if source == SR_DECISION_SOURCE { return .Ok(.None) }
+    let row_session = match sr_source_session_in_scope(store, pick_id, scope, session_id, worktree)? {
+        .Some(v) => v,
+        .None => return .Ok(.None),
+    };
+    let bodies = sr_source_bodies(store, pick_id)?
+    let text = sr_source_text_join(bodies)
+    let buf = std.bytes.of_str(text)
+    let total = buf.len().to_i64()
+    if total == 0i64 { return .Ok(.None) }
+    let name = if is_long_label(pick.label.clone()) {
+        shown_label(pick.label.clone(), .Some(pick_id))
+    } else {
+        quote_json(pick.label.clone())
+    }
+    let start = if input.offset < total { input.offset } else { total }
+    while start < total && (buf.byte(start.to_u64()) & 0xc0u8) == 0x80u8 {
+        start += 1i64
+    }
+    if start >= total {
+        let r = sr_reply("No more text past offset ${start} in source ${name} (${total} B).", false)
+        return .Ok(.Some(SrOutcome { reply: r, lost: .None }))
+    }
+    let note = match nm.note.clone() {
+        .Some(n) => " ${n}",
+        .None => "".clone(),
+    }
+    let empty_queries: Vec<str> = ["".clone()]
+    let end = total
+    let head_total = "Source ${name} in order, bytes ${start}-${total} of ${total}:${note}"
+    let cursor_total = "offset:${total}"
+    let more_total = "More: ${sr_call_text(empty_queries.clone(), scope, nm.arg.clone(), cursor_total)}"
+    if sr_bytes(head_total) + 1i64 + (total - start) > OUTPUT_CAP.to_i64() {
+        end = start + OUTPUT_CAP.to_i64() - sr_bytes("Source ${name} in order, bytes ${start}-${total} of ${total}:${note}") - 1i64 - sr_bytes(more_total) - 1i64
+        while end > start && end < total && (buf.byte(end.to_u64()) & 0xc0u8) == 0x80u8 {
+            end -= 1i64
+        }
+        let nl: i64 = 0i64 - 1i64
+        if end > 0i64 {
+            let j = end - 1i64
+            while j >= 0i64 {
+                if buf.byte(j.to_u64()) == 0x0au8 {
+                    nl = j
+                    break
+                }
+                j -= 1i64
+            }
+        }
+        if nl >= start && nl + 1i64 > end - SR_ORDERED_LINE_BACK {
+            end = nl + 1i64
+        }
+    }
+    let text_part = std.text.from_utf8_lossy(buf.view_range(start.to_u64(), end.to_u64()))
+    let lost: Option<SrLost> = .None
+    if end * 2i64 >= total {
+        match sr_bet_key_of_label(pick.label.clone()) {
+            .Some(key) => {
+                if !sr_is_lost_bet(store, row_session.clone(), key.clone())? {
+                    lost = .Some(SrLost {
+                        session_id: row_session.clone(),
+                        key,
+                        source: source_handle(pick_id),
+                    })
+                }
+            }
+            .None => {}
+        }
+    }
+    let head_end = "Source ${name} in order, bytes ${start}-${end} of ${total}:${note}"
+    let reply_text = "${head_end}\n${text_part}"
+    if end < total {
+        let cursor_end = "offset:${end}"
+        let more_end = "More: ${sr_call_text(empty_queries, scope, nm.arg.clone(), cursor_end)}"
+        reply_text = "${reply_text}\n${more_end}"
+    }
+    .Ok(.Some(SrOutcome { reply: sr_reply(reply_text, false), lost }))
+}
+
+// ---------- timeline ----------
+
+fn sr_timeline_line(r: TimelineRow) -> str {
+    let text = r.text.clone()
+    let first = text.clone()
+    let i: u64 = 0u64
+    while i < text.len() {
+        if text.byte(i) == 0x0au8 {
+            first = text[0u64..i].clone()
+            break
+        }
+        i += 1u64
+    }
+    let seq = match r.seq {
+        .Some(v) => " #${v}",
+        .None => "".clone(),
+    }
+    let ts = "2020-01-01T00:00:00.000Z" // replaced below by iso_time
+    let _ = ts
+    "[${sr_iso(r.ts)}] ${shown_label(r.label.clone(), r.source_id)}${seq} ${first}"
+}
+
+fn sr_iso(ms: i64) -> str {
+    iso_time(ms)
+}
+
+fn sr_timeline(store: u64, input: SrEffective, scope: SearchScope, session_id: str, worktree: str, nm: SrNamed, ms: SrMemorySide) -> Result<SearchReply, StoreError> needs { Sqlite } {
+    let page = fts_query_timeline(store, scope, worktree, session_id, SR_SEARCH_PAGE_SIZE, input.after, input.source.clone(), ms.rows)?
+    if page.rows.len() == 0u64 {
+        return sr_zero_hits(store, scope, session_id, worktree, input.source.clone(), ms, nm, input.queries.clone(), 0i64)
+    }
+    let rows = page.rows
+    let last_ts = rows[rows.len() - 1u64].ts
+    let cursor = "sort:\"timeline\", after:${last_ts}"
+    let reserve = sr_bytes("more: ${sr_call_text(input.queries.clone(), scope, nm.arg.clone(), cursor.clone())}") + 1i64
+    let lines: Vec<str> = []
+    let used: i64 = 0i64
+    match nm.note {
+        .Some(n) => {
+            lines.push(n.clone())
+            used = sr_bytes(n) + 1i64
+        }
+        .None => {}
+    }
+    let last_group_ts: Option<i64> = .None
+    let more = page.more
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let ts = rows[i].ts
+        let group: Vec<str> = []
+        let group_bytes: i64 = 0i64
+        while i < rows.len() && rows[i].ts == ts {
+            let line = sr_timeline_line(rows[i].clone())
+            group_bytes += sr_bytes(line.clone()) + 1i64
+            group.push(line)
+            i += 1u64
+        }
+        let have_last = match last_group_ts { .Some(_) => true, .None => false }
+        if have_last && used + group_bytes + reserve > OUTPUT_CAP.to_i64() {
+            more = true
+            break
+        }
+        let gi: u64 = 0u64
+        while gi < group.len() {
+            lines.push(group[gi].clone())
+            gi += 1u64
+        }
+        used += group_bytes
+        last_group_ts = .Some(ts)
+    }
+    match last_group_ts {
+        .Some(ts) => {
+            if more {
+                let cursor = "sort:\"timeline\", after:${ts}"
+                lines.push("more: ${sr_call_text(input.queries.clone(), scope, nm.arg.clone(), cursor)}")
+            }
+        }
+        .None => {}
+    }
+    let nl = "\n"
+    .Ok(sr_reply(std.text.join(lines, nl), false))
+}
+
+// ---------- relevance ----------
+
+fn sr_relevance(store: u64, given: SrEffective, scope: SearchScope, session_id: str, worktree: str, nm: SrNamed, ms: SrMemorySide, indexed: bool) -> Result<SrOutcome, StoreError> needs { Sqlite } {
+    let queries: Vec<str> = if given.source == .Some(SR_DECISION_SOURCE.clone()) && given.queries.len() == 0u64 {
+        ["".clone()]
+    } else {
+        given.queries.clone()
+    }
+    let input = SrEffective {
+        queries: queries.clone(),
+        scope: given.scope,
+        source: given.source.clone(),
+        offset: given.offset,
+        sort: given.sort,
+        after: given.after,
+    }
+    let offset = input.offset
+    let size = if input.source == .Some(SR_DECISION_SOURCE.clone()) {
+        SR_SEARCH_PAGE_SIZE
+    } else {
+        SR_SEARCH_REPLY_HITS
+    }
+    let mem: Vec<MemoryChunk> = if ms.named || offset == 0i64 {
+        memory_chunks(ms.rows.clone())
+    } else {
+        []
+    }
+    let h9n: i64 = 0i64
+    let listed: Vec<u64> = []
+    let fetched: Vec<Vec<Hit>> = []
+    let qi: u64 = 0u64
+    while qi < queries.len() {
+        let q = queries[qi].clone()
+        if ms.named {
+            let want = offset + size + 1i64
+            let content: Vec<Hit> = if indexed {
+                fts_query(store, q.clone(), scope, worktree, session_id, want, 0i64, input.source.clone(), .None)?
+            } else {
+                []
+            }
+            let mh = memory_hits(mem.clone(), q, want)?
+            let merged = sr_merge_memory(content, mh)
+            fetched.push(sr_slice_hits(merged, offset, want))
+        } else {
+            let before = h9n
+            let page = sr_page(store, q.clone(), input.clone(), scope, session_id, worktree, offset, 1i64)?
+            if page.h9 { h9n += 1i64 }
+            if h9n > before { listed.push(qi) }
+            let hits = page.hits
+            if mem.len() > 0u64 {
+                let mh = memory_hits(mem.clone(), q, SR_MEMORY_HITS)?
+                hits = sr_merge_memory(hits, mh)
+            }
+            fetched.push(hits)
+        }
+        qi += 1u64
+    }
+    if listed.len() > 0u64 && listed.len() == queries.len() {
+        let ordered = sr_ordered_read(store, input.clone(), scope, session_id, worktree, nm.clone())?
+        match ordered {
+            .Some(v) => return .Ok(v),
+            .None => {}
+        }
+    }
+    // fill listed queries by position
+    let li: u64 = 0u64
+    while li < listed.len() {
+        let idx = listed[li]
+        let source_val = match input.source.clone() { .Some(v) => v, .None => "".clone() }
+        let content = fts_list_source(store, source_val, scope, worktree, session_id, size + 1i64, offset)?
+        if mem.len() == 0u64 {
+            fetched[idx] = content
+        } else {
+            let mh = memory_hits(mem.clone(), queries[idx].clone(), SR_MEMORY_HITS)?
+            fetched[idx] = sr_merge_memory(content, mh)
+        }
+        li += 1u64
+    }
+    let take: Vec<i64> = []
+    let ti: u64 = 0u64
+    while ti < fetched.len() {
+        take.push(sr_reply_hits(fetched[ti].clone(), size))
+        ti += 1u64
+    }
+    let any_page = false
+    let ai: u64 = 0u64
+    while ai < take.len() {
+        if take[ai] > 0i64 { any_page = true }
+        ai += 1u64
+    }
+    if !any_page {
+        let zr = sr_zero_hits(store, scope, session_id, worktree, input.source.clone(), ms, nm, queries.clone(), offset)?
+        return .Ok(SrOutcome { reply: zr, lost: .None })
+    }
+    // room for one paging line per query at its largest cursor
+    let reserve: i64 = 0i64
+    let qi2: u64 = 0u64
+    while qi2 < queries.len() {
+        let cursor = "offset:${offset + size}"
+        reserve += sr_bytes(sr_call_text([queries[qi2].clone()], scope, nm.arg.clone(), cursor)) + 1i64
+        qi2 += 1u64
+    }
+    // bytes_total per source id in the shown pages
+    let total = std.Map.new<i64, i64>()
+    if input.source != .Some(SR_DECISION_SOURCE.clone()) {
+        let ids: Vec<i64> = []
+        let seen_ids = std.Set.new<i64>()
+        let fi: u64 = 0u64
+        while fi < fetched.len() {
+            let pi: u64 = 0u64
+            let lim = if take[fi] < 0i64 { 0u64 } else { take[fi].to_u64() }
+            while pi < lim && pi < fetched[fi].len() {
+                let sid = fetched[fi][pi].source_id
+                if seen_ids.insert(sid) { ids.push(sid) }
+                pi += 1u64
+            }
+            fi += 1u64
+        }
+        let got = sr_source_bytes(store, ids)?
+        let ei: u64 = 0u64
+        let entries = got.entries()
+        while ei < entries.len() {
+            total.insert(entries[ei].0, entries[ei].1)
+            ei += 1u64
+        }
+    }
+    let spent = std.Map.new<i64, i64>()
+    let lines: Vec<str> = []
+    let used: i64 = 0i64
+    match nm.note {
+        .Some(n) => {
+            lines.push(n.clone())
+            used = sr_bytes(n) + 1i64
+        }
+        .None => {}
+    }
+    let more: Vec<(str, i64)> = []
+    let shown = std.Set.new<str>()
+    let stopped: Vec<bool> = [false]
+    let qi3: u64 = 0u64
+    while qi3 < queries.len() {
+        let q = queries[qi3].clone()
+        if stopped[0] {
+            more.push((q, offset))
+            qi3 += 1u64
+            continue
+        }
+        let hits_len = if take[qi3] < 0i64 { 0u64 } else { take[qi3].to_u64() }
+        let head = "Query ${quote_json(q.clone())}:"
+        lines.push(head.clone())
+        used += sr_bytes(head) + 1i64
+        let again_labels: Vec<str> = []
+        let again_ords: Vec<Vec<i64>> = []
+        let again_index = std.Map.new<str, i64>()
+        let mine = std.Set.new<i64>()
+        let cut: i64 = 0i64 - 1i64
+        let hi: u64 = 0u64
+        while hi < hits_len && hi < fetched[qi3].len() {
+            let hit = fetched[qi3][hi].clone()
+            let ord_s = std.text.show(hit.ord)
+            let key = "${hit.source_id}:${ord_s}"
+            if shown.contains_str(key.clone()) {
+                let name = sr_shown_label(hit.label.clone(), .Some(hit.source_id))
+                match again_index.lookup(name.clone()) {
+                    .Some(at) => again_ords[at.to_u64()].push(hit.ord),
+                    .None => {
+                        again_index.insert(name.clone(), again_labels.len().to_i64())
+                        again_labels.push(name)
+                        let ords: Vec<i64> = [hit.ord]
+                        again_ords.push(ords)
+                    }
+                }
+                hi += 1u64
+                continue
+            }
+            let label_shown = sr_shown_label(hit.label.clone(), .Some(hit.source_id))
+            let line = "${label_shown} #${hit.ord}: ${hit.snippet}"
+            let line_bytes = sr_bytes(line.clone())
+            if used + line_bytes + 1i64 + reserve > OUTPUT_CAP.to_i64() {
+                cut = offset + sr_count(fetched[qi3].clone(), hi.to_i64(), ms.named)
+                stopped[0] = true
+                break
+            }
+            let room_val: i64 = 0i64 - 1i64
+            match total.lookup(hit.source_id) {
+                .Some(v) => room_val = v,
+                .None => {}
+            }
+            if room_val >= 0i64 && mine.contains(hit.source_id) {
+                let spent_old0 = match spent.lookup(hit.source_id) { .Some(v) => v, .None => 0i64 }
+                let threshold = room_val.to_f64() * SR_SMALL_SOURCE_SHARE * (qi3.to_f64() + 1.0f64) / queries.len().to_f64()
+                if (spent_old0 + line_bytes + 1i64).to_f64() > threshold {
+                    cut = offset + sr_count(fetched[qi3].clone(), hi.to_i64(), ms.named)
+                    break
+                }
+            }
+            lines.push(line.clone())
+            shown.insert(key)
+            used += line_bytes + 1i64
+            let spent_old = match spent.lookup(hit.source_id) { .Some(v) => v, .None => 0i64 }
+            spent.insert(hit.source_id, spent_old + line_bytes + 1i64)
+            mine.insert(hit.source_id)
+            hi += 1u64
+        }
+        if again_labels.len() > 0u64 {
+            let parts: Vec<str> = []
+            let ai2: u64 = 0u64
+            while ai2 < again_labels.len() {
+                let ordparts: Vec<str> = []
+                let oi: u64 = 0u64
+                while oi < again_ords[ai2].len() {
+                    ordparts.push(std.text.show(again_ords[ai2][oi]))
+                    oi += 1u64
+                }
+                let comma = ","
+                parts.push("${again_labels[ai2]} (chunk ${std.text.join(ordparts, comma)})")
+                ai2 += 1u64
+            }
+            let semi = "; "
+            let line = "Same as above: ${std.text.join(parts, semi)}"
+            used += sr_bytes(line.clone()) + 1i64
+            lines.push(line)
+        }
+        if cut >= 0i64 {
+            more.push((q, cut))
+        } else {
+            let fetched_len = fetched[qi3].len().to_i64()
+            let take_n = take[qi3]
+            if sr_count(fetched[qi3].clone(), fetched_len, ms.named) > sr_count(fetched[qi3].clone(), take_n, ms.named) {
+                more.push((q, offset + sr_count(fetched[qi3].clone(), take_n, ms.named)))
+            }
+        }
+        qi3 += 1u64
+    }
+    // group More lines by cursor, first seen order
+    let more_lines: Vec<str> = []
+    let groups: Vec<i64> = []
+    let group_qs: Vec<Vec<str>> = []
+    let group_idx = std.Map.new<i64, i64>()
+    let mi: u64 = 0u64
+    while mi < more.len() {
+        let pos = more[mi].1
+        match group_idx.lookup(pos) {
+            .Some(at) => group_qs[at.to_u64()].push(more[mi].0.clone()),
+            .None => {
+                group_idx.insert(pos, groups.len().to_i64())
+                groups.push(pos)
+                let qs: Vec<str> = [more[mi].0.clone()]
+                group_qs.push(qs)
+            }
+        }
+        mi += 1u64
+    }
+    let gi: u64 = 0u64
+    while gi < groups.len() {
+        let pos = groups[gi]
+        let cursor = "offset:${pos}"
+        more_lines.push("More: ${sr_call_text(group_qs[gi].clone(), scope, nm.arg.clone(), cursor)}")
+        gi += 1u64
+    }
+    let all: Vec<str> = []
+    let li2: u64 = 0u64
+    while li2 < lines.len() {
+        all.push(lines[li2].clone())
+        li2 += 1u64
+    }
+    let mi2: u64 = 0u64
+    while mi2 < more_lines.len() {
+        all.push(more_lines[mi2].clone())
+        mi2 += 1u64
+    }
+    let nl = "\n"
+    .Ok(SrOutcome { reply: sr_reply(std.text.join(all, nl), false), lost: .None })
+}
+
+// ---------- entry ----------
+
+fn sr_answer(store: u64, input: SrEffective, session_id: str, worktree: str, nm: SrNamed, ms: SrMemorySide, indexed: bool, pick: Option<SourcePick>) -> Result<SrOutcome, StoreError> needs { Sqlite } {
+    if input.sort is .Timeline {
+        let r = sr_timeline(store, input, input.scope, session_id, worktree, nm, ms)?
+        return .Ok(SrOutcome { reply: r, lost: .None })
+    }
+    match pick.clone() {
+        .Some(p) => match p.id {
+            .Some(id) => {
+                if input.queries.len() == 0u64 {
+                    let arg = match nm.arg.clone() { .Some(v) => v, .None => "".clone() }
+                    let card = sr_source_card(store, id, input.clone(), input.scope, arg)?
+                    match card {
+                        .Some(r) => return .Ok(SrOutcome { reply: r, lost: .None }),
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+        .None => {}
+    }
+    if !ms.named {
+        let rows = sr_json_rows_reply(store, input.clone(), input.scope, session_id, worktree, nm.clone())?
+        match rows {
+            .Some(r) => return .Ok(SrOutcome { reply: r, lost: .None }),
+            .None => {}
+        }
+    }
+    sr_relevance(store, input, input.scope, session_id, worktree, nm, ms, indexed)
+}
+
+pub fn ctx_search_handler(store: u64, input: SearchInput, session_id: str, worktree: str, agent: str, db_path: str) -> SearchReply needs { Sqlite, std.sys.Clock, std.sys.Fs, ShimSafe } {
+    let _ = agent
+    let sort: SearchSort = match input.sort { .Some(s) => s, .None => .Relevance }
+    let offset_in = match input.offset { .Some(v) => v, .None => 0i64 }
+    let after_in = match input.after { .Some(v) => v, .None => 0i64 }
+    if sort is .Timeline && offset_in != 0i64 {
+        return sr_reply("Invalid argument offset. Fix: drop offset; page a timeline with \"after\".", true)
+    }
+    if sort is .Relevance && after_in != 0i64 {
+        return sr_reply("Invalid argument after. Fix: drop after, or pass sort:\"timeline\".", true)
+    }
+    let source_in = input.source.clone()
+    match source_in.clone() {
+        .Some(s) => if sr_is_blank(s) { source_in = .None },
+        .None => {}
+    }
+    let scope: SearchScope = match input.scope { .Some(s) => s, .None => .Worktree }
+    let given = source_in.clone()
+    let within = PickScope { scope, session_id: session_id.clone(), worktree: worktree.clone() }
+    let pick_res: Option<SourcePick> = match given.clone() {
+        .Some(g) => {
+            if g != SR_DECISION_SOURCE {
+                match pick_source(store, g, true, within) {
+                    .Ok(p) => .Some(p),
+                    .Err(e) => return sr_reply(idx_store_error_line(e), true),
+                }
+            } else { .None }
+        }
+        .None => .None,
+    }
+    let input_source = source_in.clone()
+    match pick_res.clone() {
+        .Some(p) => input_source = .Some(p.label.clone()),
+        .None => {}
+    }
+    let nm0 = sr_named(given.clone(), pick_res.clone())
+    let indexed = match pick_res.clone() {
+        .Some(p) => match p.id { .Some(_) => true, .None => false },
+        .None => false,
+    }
+    let files: Vec<TimelineRow> = if (!(scope is .Session)) || given is .Some(_) {
+        read_auto_memory(worktree.clone())
+    } else {
+        []
+    }
+    let file: Option<TimelineRow> = match given.clone() {
+        .Some(g) => {
+            if g == SR_DECISION_SOURCE { .None } else { memory_file_named(files.clone(), g) }
+        }
+        .None => .None,
+    }
+    let ms_rows: Vec<TimelineRow> = if scope is .Session {
+        []
+    } else {
+        match file.clone() {
+            .Some(f) => [f],
+            .None => match given { .None => files, .Some(_) => [] },
+        }
+    }
+    let ms = SrMemorySide { rows: ms_rows, named: match file { .Some(_) => true, .None => false } }
+    let nm = nm0
+    match file.clone() {
+        .Some(f) => {
+            if indexed && !(scope is .Session) {
+                let p = match pick_res.clone() { .Some(v) => v, .None => return sr_reply(idx_err_internal(), true) }
+                let pid = match p.id { .Some(v) => v, .None => return sr_reply(idx_err_internal(), true) }
+                let given_str = match given.clone() { .Some(v) => v, .None => "".clone() }
+                let both = "Source ${quote_json(given_str)}: searched the indexed source ${shown_label(p.label.clone(), .Some(pid))} and the memory file ${f.label.clone()}."
+                nm = SrNamed {
+                    arg: nm.arg.clone(),
+                    note: match nm.note.clone() { .Some(n) => .Some("${n}\n${both}"), .None => .Some(both) },
+                    pick: nm.pick.clone(),
+                }
+            }
+        }
+        .None => {}
+    }
+    let eff = SrEffective {
+        queries: input.queries.clone(),
+        scope,
+        source: input_source,
+        offset: offset_in,
+        sort,
+        after: input.after,
+    }
+    let outcome = match sr_answer(store, eff.clone(), session_id.clone(), worktree.clone(), nm.clone(), ms, indexed, pick_res) {
+        .Ok(v) => v,
+        .Err(e) => return sr_reply(idx_store_error_line(e), true),
+    }
+    let lost = outcome.lost.clone()
+    let final_reply = outcome.reply
+    match file {
+        .Some(f) => {
+            if scope is .Session {
+                let cursor = if sort is .Timeline { "sort:\"timeline\"" } else { "" }
+                let call = sr_call_text(input.queries.clone(), .Worktree, nm.arg.clone(), cursor)
+                let text = "${final_reply.text}\nMemory file ${f.label.clone()} is in scope \"worktree\": ${call} searches it."
+                final_reply = sr_reply(text, final_reply.is_error)
+            }
+        }
+        .None => {}
+    }
+    match lost {
+        .Some(l) => {
+            sr_record_lost_bet(db_path, l)
+        }
+        .None => {}
+    }
+    final_reply
+}
+
+pub struct SearchRunResult {
+    pub reply: SearchReply
+}
+
+/// Parse the raw JSON arguments, then run ctx_search exactly as the server tool does.
+pub fn ctx_search_run(store: u64, args_json: str, session_id: str, worktree: str, agent: str, db_path: str) -> SearchReply needs { Sqlite, std.sys.Clock, std.sys.Fs, ShimSafe } {
+    let checked = search_check_arguments(args_json)
+    if !checked.ok {
+        return sr_reply(checked.error_line, true)
+    }
+    ctx_search_handler(store, checked.input, session_id, worktree, agent, db_path)
+}
