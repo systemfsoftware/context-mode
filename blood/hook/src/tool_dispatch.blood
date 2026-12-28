@@ -4,12 +4,12 @@ namespace context_mode_hook
 // and one line in tool_dispatch_owns.
 
 pub fn tool_dispatch_owns(name: str) -> bool {
-    name == "ctx_index" || name == "ctx_search"
+    name == "ctx_index" || name == "ctx_search" || name == "ctx_stats"
 }
 
 /// Tools that answer from the store before retention cleanup runs; their call settles the store after the reply.
 pub fn tool_dispatch_reads_first(name: str) -> bool {
-    name == "ctx_search"
+    name == "ctx_search" || name == "ctx_stats"
 }
 
 pub fn tool_dispatch_url_request(tool_name: str, params_raw: str) -> Option<str> {
@@ -34,6 +34,9 @@ pub fn tool_dispatch_run(
     }
     if tool_name == "ctx_search" {
         return ctx_search_dispatch(params_raw, agent, server_id, project_res, session_id, store)
+    }
+    if tool_name == "ctx_stats" {
+        return stats_tool_run(params_raw, agent, project_res, session_id, store)
     }
     IndexReply { text: "Unknown tool. Fix: run ctx_doctor.".clone(), is_error: true, sandbox_bytes: 0i64, outside_root: false }
 }
