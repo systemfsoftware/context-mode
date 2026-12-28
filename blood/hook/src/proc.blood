@@ -16,6 +16,10 @@ fn saturating_ns(ms: u64) -> u64 {
     if ms > 18446744073709u64 { u64.MAX } else { ms * NS_PER_MS }
 }
 
+fn deadline(now: u64, ns: u64) -> u64 {
+    if now > u64.MAX - ns { u64.MAX } else { now + ns }
+}
+
 // ---------------------------------------------------------------------------
 // Environment, PATH lookup, and output capping
 // ---------------------------------------------------------------------------
@@ -157,23 +161,14 @@ fn probe_path(full: str) -> ProbeState needs { std.os.Libc } {
     let mode = std.sys.stat_mode(st)
     // S_IFMT = 0o170000, S_IFREG = 0o100000
     if (mode & 61440u16) != 32768u16 { return ProbeState.Absent }
-    let dir_res: Result<std.os.DirFd, ()> = try {
-        .Ok(std.os.DirFd.open_dir(".")?)
-    } catch {
-        std.os.Errno { .. } => .Err(()),
+    let dir = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    let ok = {
+        let d = dir.borrow_dir()
+        let fb: [u8] = full
+        std.os.BorrowedDirFd.access_bytes(d, fb, std.os.X_OK)
     }
-    match dir_res {
-        .Ok(dir) => {
-            let ok = {
-                let d = dir.borrow_dir()
-                let fb: [u8] = full
-                std.os.BorrowedDirFd.access_bytes(d, fb, std.os.X_OK)
-            }
-            dir.close_quiet()
-            if ok { ProbeState.Runnable } else { ProbeState.Absent }
-        }
-        .Err(_) => ProbeState.Absent,
-    }
+    let _ = std.os.DirFd.into_raw(move dir)
+    if ok { ProbeState.Runnable } else { ProbeState.Absent }
 }
 
 fn runtime_candidates(lang: str) -> Vec<str> {
@@ -313,6 +308,7 @@ pub struct Run {
     group_term_sent: bool
     group_kill_sent: bool
     group_kill_deadline_ns: Option<u64>
+    group_wait_deadline_ns: Option<u64>
     failed_start: bool
 }
 
@@ -361,6 +357,7 @@ fn failed_run(timeout_ns: u64, now: u64) -> Run {
         group_term_sent: false
         group_kill_sent: false
         group_kill_deadline_ns: .None
+        group_wait_deadline_ns: .None
         failed_start: true
     }
 }
@@ -447,6 +444,7 @@ pub fn start(argv: Vec<str>, move opts: RunOptions) -> Run needs { std.sys.Proce
         group_term_sent: false
         group_kill_sent: false
         group_kill_deadline_ns: .None
+        group_wait_deadline_ns: .None
         failed_start: false
     }
 }
@@ -460,8 +458,8 @@ pub fn Run.stop(mut run: Run, reason: KillReason) needs { ProcHost } {
     let grace = saturating_ns(KILL_GRACE_MS)
     run.killed = .Some(reason)
     group_signal(run.pgid, std.os.SIGTERM)
-    run.kill_deadline_ns = .Some(now + grace)
-    run.stop_deadline_ns = .Some(now + grace)
+    run.kill_deadline_ns = .Some(deadline(now, grace))
+    run.stop_deadline_ns = .Some(deadline(now, grace))
 }
 
 enum ReadState { Eof, Data { n: u64 }, Idle }
@@ -558,17 +556,25 @@ fn poll_finishing(move r: Run) -> PollOutcome needs { std.sys.Process, ProcHost 
             return PollOutcome.Done(into_result(move st))
         }
     }
+    if st.group_kill_sent && st.group_wait_deadline_ns is .Some(d) {
+        // SIGKILL is delivered; a process stuck in the kernel or an unreaped zombie must not
+        // keep the run from settling forever.
+        if now >= d && !(st.child is .Some(_)) {
+            return PollOutcome.Done(into_result(move st))
+        }
+    }
     if !st.group_term_sent {
         group_signal(st.pgid, std.os.SIGTERM)
         st.group_term_sent = true
         if st.group_kill_deadline_ns is .None {
-            st.group_kill_deadline_ns = .Some(now + saturating_ns(KILL_GRACE_MS))
+            st.group_kill_deadline_ns = .Some(deadline(now, saturating_ns(KILL_GRACE_MS)))
         }
     }
     if st.group_kill_deadline_ns is .Some(d) {
         if now >= d && !st.group_kill_sent {
             group_signal(st.pgid, std.sys.SIGKILL)
             st.group_kill_sent = true
+            st.group_wait_deadline_ns = .Some(deadline(now, saturating_ns(KILL_GRACE_MS)))
         }
     }
     PollOutcome.Running(st)
@@ -577,7 +583,7 @@ fn poll_finishing(move r: Run) -> PollOutcome needs { std.sys.Process, ProcHost 
 fn bump_grace(mut r: Run, now: u64) {
     r.chunk_count += 1u64
     if r.exited {
-        r.idle_deadline_ns = .Some(now + saturating_ns(PIPE_EOF_GRACE_MS))
+        r.idle_deadline_ns = .Some(deadline(now, saturating_ns(PIPE_EOF_GRACE_MS)))
     }
 }
 
@@ -600,12 +606,12 @@ pub fn Run.poll(move run: Run) -> PollOutcome needs { std.sys.Process, ProcHost 
     }
 
     // A timeout still due starts the same kill path as stop.
-    if r.killed is .None && now >= r.started_ns + r.timeout_ns {
+    if r.killed is .None && now >= deadline(r.started_ns, r.timeout_ns) {
         let grace = saturating_ns(KILL_GRACE_MS)
         r.killed = .Some(KillReason.Timeout)
         group_signal(r.pgid, std.os.SIGTERM)
-        r.kill_deadline_ns = .Some(now + grace)
-        r.stop_deadline_ns = .Some(now + grace)
+        r.kill_deadline_ns = .Some(deadline(now, grace))
+        r.stop_deadline_ns = .Some(deadline(now, grace))
     }
     if r.kill_deadline_ns is .Some(d) {
         if now >= d {
@@ -614,13 +620,17 @@ pub fn Run.poll(move run: Run) -> PollOutcome needs { std.sys.Process, ProcHost 
         }
     }
 
-    // Feed stdin without blocking; a broken pipe is ignored, as before.
+    // Feed stdin without blocking; a broken pipe is ignored, as before. At most 64 KiB per
+    // poll so one large write cannot hold the loop.
     if !r.stdin_closed {
-        let len = r.stdin_buf.len()
-        if r.stdin_off >= len {
-            c.close_stdin()
-            r.stdin_closed = true
-        } else {
+        let fed = 0u64
+        while fed < 65536u64 {
+            let len = r.stdin_buf.len()
+            if r.stdin_off >= len {
+                c.close_stdin()
+                r.stdin_closed = true
+                break
+            }
             let res: Result<u64, std.sys.IoKind> = {
                 let bytes: [u8] = r.stdin_buf.view_of()
                 let slice = bytes[r.stdin_off..len]
@@ -632,35 +642,45 @@ pub fn Run.poll(move run: Run) -> PollOutcome needs { std.sys.Process, ProcHost 
             }
             match res {
                 .Ok(n) => {
-                    if n > 0u64 { r.stdin_off += n }
-                    if r.stdin_off >= len {
+                    if n == 0u64 {
                         c.close_stdin()
                         r.stdin_closed = true
+                        break
                     }
+                    r.stdin_off += n
+                    fed += n
                 }
                 .Err(kind) => {
-                    if !(kind is .WouldBlock) {
-                        c.close_stdin()
-                        r.stdin_closed = true
-                    }
+                    if kind is .WouldBlock { break }
+                    c.close_stdin()
+                    r.stdin_closed = true
+                    break
                 }
             }
         }
     }
 
-    // One bounded read per stream per poll; each buffer grows in place.
-    if !r.stdout_eof {
+    // Bounded drains: at most 64 KiB per stream per poll, each buffer growing in place.
+    let out_read = 0u64
+    while !r.stdout_eof && out_read < 65536u64 {
         match read_stdout_once(mut c, mut r.stdout) {
             .Eof => { r.stdout_eof = true }
-            .Data { n: _ } => { bump_grace(mut r, now) }
-            .Idle => {}
+            .Data { n } => {
+                out_read += n
+                bump_grace(mut r, now)
+            }
+            .Idle => { break }
         }
     }
-    if !r.stderr_eof {
+    let err_read = 0u64
+    while !r.stderr_eof && err_read < 65536u64 {
         match read_stderr_once(mut c, mut r.stderr) {
             .Eof => { r.stderr_eof = true }
-            .Data { n: _ } => { bump_grace(mut r, now) }
-            .Idle => {}
+            .Data { n } => {
+                err_read += n
+                bump_grace(mut r, now)
+            }
+            .Idle => { break }
         }
     }
 
@@ -675,8 +695,8 @@ pub fn Run.poll(move run: Run) -> PollOutcome needs { std.sys.Process, ProcHost 
             .Ok(.Some(exit)) => {
                 r.exited = true
                 r.exit_code = exit_code_of(exit)
-                r.idle_deadline_ns = .Some(now + saturating_ns(PIPE_EOF_GRACE_MS))
-                r.drain_deadline_ns = .Some(now + saturating_ns(PIPE_DRAIN_MAX_MS))
+                r.idle_deadline_ns = .Some(deadline(now, saturating_ns(PIPE_EOF_GRACE_MS)))
+                r.drain_deadline_ns = .Some(deadline(now, saturating_ns(PIPE_DRAIN_MAX_MS)))
             }
             .Ok(.None) => {}
             .Err(_) => {}
@@ -714,7 +734,8 @@ pub fn Run.poll(move run: Run) -> PollOutcome needs { std.sys.Process, ProcHost 
         group_signal(r.pgid, std.os.SIGTERM)
         r.group_term_sent = true
         r.group_kill_sent = false
-        r.group_kill_deadline_ns = .Some(now + saturating_ns(KILL_GRACE_MS))
+        r.group_kill_deadline_ns = .Some(deadline(now, saturating_ns(KILL_GRACE_MS)))
+        r.group_wait_deadline_ns = .None
         r.kill_deadline_ns = .None
         r.stop_deadline_ns = .None
         r.finishing = true

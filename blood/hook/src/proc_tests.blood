@@ -1,12 +1,665 @@
 namespace context_mode_hook
 
-test "cap bytes plain" {
+const TEST_TIMEOUT_MS: u64 = 10_000u64
+
+fn drive(move run: Run, limit_ms: u64) -> ProcResult needs { std.sys.Process, ProcHost, std.sys.Clock } {
+    let started = std.perf.now_ns()
+    let limit_ns = limit_ms * 1_000_000u64
+    let res = loop (current: Run = move run) {
+        match current.poll() {
+            .Done(done) => break done,
+            .Running(next) => {
+                if std.perf.now_ns() - started > limit_ns {
+                    // Let the test harness time out rather than looping forever on a bug.
+                    std.time.sleep(std.time.millis(10))
+                }
+                std.time.sleep(std.time.millis(1))
+                continue(next)
+            }
+        }
+    }
+    res
+}
+
+fn sh_path(env: [str]) -> str needs { std.os.Libc } {
+    match find_runtime("shell", env) {
+        .Some(p) => p,
+        .None => "sh".clone(),
+    }
+}
+
+fn run_sh(
+    script: str,
+    timeout_ms: u64,
+    move stdin: Option<std.bytes.Bytes>,
+    extra: Vec<str>
+) -> ProcResult needs { std.sys.Process, ProcHost, std.sys.Clock, std.sys.Env, std.os.Libc } {
+    let env = child_env(extra)
+    let sh = sh_path(env)
+    let argv: Vec<str> = [sh, "-c".clone(), script.clone()]
+    let run = start(argv, RunOptions { cwd: "", env: env, timeout_ms: timeout_ms, stdin: stdin })
+    drive(move run, timeout_ms + TEST_TIMEOUT_MS)
+}
+
+fn start_sh(
+    script: str,
+    timeout_ms: u64,
+    move stdin: Option<std.bytes.Bytes>,
+    extra: Vec<str>
+) -> Run needs { std.sys.Process, std.sys.Env, std.os.Libc } {
+    let env = child_env(extra)
+    let sh = sh_path(env)
+    let argv: Vec<str> = [sh, "-c".clone(), script.clone()]
+    start(argv, RunOptions { cwd: "", env: env, timeout_ms: timeout_ms, stdin: stdin })
+}
+
+fn parse_u64_at(s: str, at: u64) -> (u64, u64) {
+    let b: [u8] = s
+    let i = at
+    while i < b.len && (b[i] < 48u8 || b[i] > 57u8) {
+        i += 1u64
+    }
+    let n = 0u64
+    let j = i
+    while j < b.len && b[j] >= 48u8 && b[j] <= 57u8 {
+        n = n * 10u64 + (b[j] - 48u8).to_u64()
+        j += 1u64
+    }
+    (n, j)
+}
+
+fn bytes_of(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b
+}
+
+fn repeat_str(unit: str, count: u64) -> str {
+    let out = "".clone()
+    let i = 0u64
+    while i < count {
+        out.push(unit)
+        i += 1u64
+    }
+    out
+}
+
+fn fs_mkdir_all(path: str) needs { std.sys.Fs } {
+    let _: () = try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
+fn fs_remove_tree(path: str) needs { std.sys.Fs } {
+    let _: () = try {
+        std.sys.Fs.remove_tree(path)?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
+fn pid_alive(pid: u64) -> bool needs { std.sys.Process } {
+    let r: bool = try {
+        std.sys.Process.kill(pid, 0i32)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    r
+}
+
+test "cap bytes plain and multibyte" {
     let r = cap_bytes("hello", 100u64)
     assert r.text == "hello"
     assert !r.cut
     assert r.full_bytes == 5u64
+
     let c = cap_bytes("abcdef", 3u64)
     assert c.text == "abc"
     assert c.cut
     assert c.full_bytes == 6u64
+
+    assert cap_bytes("abc", 0u64).text == ""
+    assert cap_bytes("abc", 0u64).cut
+    assert cap_bytes("abc", 0u64).full_bytes == 3u64
+    let bom = cap_bytes("﻿abc", 5u64)
+    assert bom.text == "﻿ab"
+    assert bom.cut
+
+    let e = "éé"
+    assert cap_bytes(e, 0u64).text == ""
+    assert cap_bytes(e, 1u64).text == ""
+    assert cap_bytes(e, 2u64).text == "é"
+    assert cap_bytes(e, 3u64).text == "é"
+    assert cap_bytes(e, 4u64).text == "éé"
+    assert cap_bytes(e, 3u64).full_bytes == 4u64
+    assert !cap_bytes(e, 4u64).cut
+
+    let emoji = "😀x"
+    assert cap_bytes(emoji, 1u64).text == ""
+    assert cap_bytes(emoji, 3u64).text == ""
+    assert cap_bytes(emoji, 4u64).text == "😀"
+    assert cap_bytes(emoji, 5u64).text == "😀x"
+    assert cap_bytes(emoji, 4u64).full_bytes == 5u64
+}
+
+test "child env strips preload vars and defaults UTF8" {
+    let parent: Vec<std.bytes.Bytes> = [
+        bytes_of("PATH=/usr/bin:/bin"),
+        bytes_of("NODE_OPTIONS=--bad"),
+        bytes_of("node_foo_OPTIONS=1"),
+        bytes_of("NODE_REPL_EXTERNAL_MODULE=x"),
+        bytes_of("NODE_V8_COVERAGE=y"),
+        bytes_of("BUN_OPTIONS=b"),
+        bytes_of("DENO_OPTIONS=d"),
+        bytes_of("NODE_EXTRA_CA_CERTS=keep"),
+        bytes_of("A=1=2"),
+        bytes_of("EMPTY="),
+    ]
+    let lines = build_child_env(parent, ["EXTRA=q".clone()])
+    assert env_value(lines, "NODE_OPTIONS") is .None
+    assert env_value(lines, "node_foo_OPTIONS") is .None
+    assert env_value(lines, "NODE_REPL_EXTERNAL_MODULE") is .None
+    assert env_value(lines, "NODE_V8_COVERAGE") is .None
+    assert env_value(lines, "BUN_OPTIONS") is .None
+    assert env_value(lines, "DENO_OPTIONS") is .None
+    assert env_value(lines, "NODE_EXTRA_CA_CERTS") == .Some("keep".clone())
+    assert env_value(lines, "A") == .Some("1=2".clone())
+    assert env_value(lines, "EMPTY") == .Some("".clone())
+    assert env_value(lines, "EXTRA") == .Some("q".clone())
+    assert env_value(lines, "PYTHONUTF8") == .Some("1".clone())
+
+    let parent2: Vec<std.bytes.Bytes> = [bytes_of("pythonutf8=0")]
+    let lines2 = build_child_env(parent2, Vec.new<str>())
+    assert env_value(lines2, "PYTHONUTF8") is .None
+    assert env_value(lines2, "pythonutf8") == .Some("0".clone())
+
+    let parent3: Vec<std.bytes.Bytes> = [bytes_of("PATH=/a"), bytes_of("PATH=/b")]
+    let extra2: Vec<str> = ["PATH=/new".clone(), "Q=a=b".clone()]
+    let lines3 = build_child_env(parent3, extra2)
+    assert env_value(lines3, "PATH") == .Some("/new".clone())
+    assert env_value(lines3, "Q") == .Some("a=b".clone())
+}
+
+test "run sh prints hi" {
+    provide { std.sys.Host, std.os.Libc, ProcHost } {
+        let argv: Vec<str> = ["sh", "-c".clone(), "printf hi".clone()]
+        let env = child_env(Vec.new<str>())
+        let run = start(argv, RunOptions { cwd: "", env: env, timeout_ms: 5000u64 })
+        let res = drive(move run, 10_000u64)
+        assert res.exit_code == .Some(0i64)
+        assert std.text.from_utf8_lossy(res.stdout.view_of()) == "hi"
+        assert !res.held
+        assert res.killed is .None
+    }
+}
+
+test "run stdout stderr and exit code" {
+    provide { std.sys.Host, std.os.Libc, ProcHost } {
+        let res = run_sh("printf out; printf err >&2; exit 7", 5000u64, .None, Vec.new<str>())
+        assert res.exit_code == .Some(7i64)
+        assert std.text.from_utf8_lossy(res.stdout.view_of()) == "out"
+        assert std.text.from_utf8_lossy(res.stderr.view_of()) == "err"
+        assert res.killed is .None
+        assert !res.held
+    }
+}
+
+test "run waits for output after silence" {
+    provide { std.sys.Host, std.os.Libc, ProcHost } {
+        let res = run_sh("sleep 0.15; printf late", 5000u64, .None, Vec.new<str>())
+        assert res.exit_code == .Some(0i64)
+        assert std.text.from_utf8_lossy(res.stdout.view_of()) == "late"
+    }
+}
+
+test "run with no output is empty and exit zero" {
+    provide { std.sys.Host, std.os.Libc, ProcHost } {
+        let res = run_sh(":", 5000u64, .None, Vec.new<str>())
+        assert res.exit_code == .Some(0i64)
+        assert res.stdout.view_of().len == 0u64
+        assert res.stderr.view_of().len == 0u64
+    }
+}
+
+test "run preserves invalid UTF-8 and NUL bytes" {
+    provide { std.sys.Host, std.os.Libc, ProcHost } {
+        let res = run_sh("printf '\\377\\000A'", 5000u64, .None, Vec.new<str>())
+        assert res.exit_code == .Some(0i64)
+        let b: [u8] = res.stdout.view_of()
+        assert b.len == 3u64
+        assert b[0] == 255u8
+        assert b[1] == 0u8
+        assert b[2] == 65u8
+    }
+}
+
+test "run timeout kills and marks timeout" {
+    provide { std.sys.Host, std.os.Libc, ProcHost } {
+        let started = std.perf.now_ns()
+        let res = run_sh("sleep 30", 120u64, .None, Vec.new<str>())
+        let elapsed_ms = (std.perf.now_ns() - started) / 1_000_000u64
+        assert res.killed == .Some(KillReason.Timeout)
+        assert res.exit_code is .None
+        assert !res.held
+        assert elapsed_ms >= 100u64
+        assert elapsed_ms < 5000u64
+    }
+}
+
+test "run cancel kills and marks cancel" {
+    provide { std.sys.Host, std.os.Libc, ProcHost } {
+        let run = start_sh("sleep 30", 30_000u64, .None, Vec.new<str>())
+        std.time.sleep(std.time.millis(30))
+        run.stop(KillReason.Cancel)
+        let started = std.perf.now_ns()
+        let res = drive(move run, 10_000u64)
+        let elapsed_ms = (std.perf.now_ns() - started) / 1_000_000u64
+        assert res.killed == .Some(KillReason.Cancel)
+        assert res.exit_code is .None
+        assert !res.held
+        assert elapsed_ms < 5000u64
+    }
+}
+
+test "run missing program and folder settle with null exit" {
+    provide { std.sys.Host, std.os.Libc, ProcHost } {
+        let env = child_env(Vec.new<str>())
+        let missing: Vec<str> = ["cm-no-such-program-987654321".clone()]
+        let r1 = start(missing, RunOptions { cwd: "", env: env.clone(), timeout_ms: 5000u64 })
+        let d1 = drive(move r1, 5000u64)
+        assert d1.exit_code is .None
+        assert d1.killed is .None
+        assert d1.stdout.view_of().len == 0u64
+        assert d1.stderr.view_of().len == 0u64
+
+        let sh = sh_path(env)
+        let argv: Vec<str> = [sh, "-c".clone(), "echo x".clone()]
+        let r2 = start(argv, RunOptions { cwd: "/this/path/does/not/exist/cm".clone(), env: env.clone(), timeout_ms: 5000u64 })
+        let d2 = drive(move r2, 5000u64)
+        assert d2.exit_code is .None
+        assert d2.killed is .None
+        assert d2.stdout.view_of().len == 0u64
+        assert d2.stderr.view_of().len == 0u64
+
+        let empty: Vec<str> = Vec.new<str>()
+        let r3 = start(empty, RunOptions { cwd: "", env: env, timeout_ms: 5000u64 })
+        let d3 = drive(move r3, 5000u64)
+        assert d3.exit_code is .None
+        assert d3.killed is .None
+    }
+}
+
+test "run feeds stdin and closes it" {
+    provide { std.sys.Host, std.os.Libc, ProcHost } {
+        let input = bytes_of("piped-in\n")
+        let res = run_sh("cat", 5000u64, .Some(input), Vec.new<str>())
+        assert res.exit_code == .Some(0i64)
+        assert std.text.from_utf8_lossy(res.stdout.view_of()) == "piped-in\n"
+    }
+}
+
+test "run stdin feed never blocks when the child is not reading" {
+    provide { std.sys.Host, std.os.Libc, ProcHost } {
+        let input = bytes_of(repeat_str("z", 1_048_576u64))
+        let run = start_sh("sleep 1; cat >/dev/null; printf ok", 10_000u64, .Some(input), Vec.new<str>())
+        let poll_max_ms = 0u64
+        let res = loop (current: Run = move run) {
+            let p0 = std.perf.now_ns()
+            match current.poll() {
+                .Done(done) => {
+                    let ms = (std.perf.now_ns() - p0) / 1_000_000u64
+                    if ms > poll_max_ms { poll_max_ms = ms }
+                    break done
+                }
+                .Running(next) => {
+                    let ms = (std.perf.now_ns() - p0) / 1_000_000u64
+                    if ms > poll_max_ms { poll_max_ms = ms }
+                    std.time.sleep(std.time.millis(1))
+                    continue(next)
+                }
+            }
+        }
+        assert poll_max_ms < 500u64
+        assert res.exit_code == .Some(0i64)
+        assert std.text.from_utf8_lossy(res.stdout.view_of()) == "ok"
+    }
+}
+
+test "run ignores a child that closes stdin early" {
+    provide { std.sys.Host, std.os.Libc, ProcHost } {
+        let big = bytes_of(repeat_str("0123456789abcdef", 65536u64))
+        let res = run_sh("head -c 1 >/dev/null; printf ok", 5000u64, .Some(big), Vec.new<str>())
+        assert res.exit_code == .Some(0i64)
+        assert std.text.from_utf8_lossy(res.stdout.view_of()) == "ok"
+    }
+}
+
+test "run exited before first poll reports once" {
+    provide { std.sys.Host, std.os.Libc, ProcHost } {
+        let run = start_sh("printf fast", 5000u64, .None, Vec.new<str>())
+        std.time.sleep(std.time.millis(80))
+        let first = run.poll()
+        let res = match first {
+            .Done(done) => done,
+            .Running(next) => drive(move next, 5000u64),
+        }
+        assert res.exit_code == .Some(0i64)
+        assert std.text.from_utf8_lossy(res.stdout.view_of()) == "fast"
+    }
+}
+
+test "run held when background child keeps pipes" {
+    provide { std.sys.Host, std.os.Libc, ProcHost } {
+        let started = std.perf.now_ns()
+        let res = run_sh("printf '%s\\n' $$$$; sleep 30 & printf hi", 20_000u64, .None, Vec.new<str>())
+        let elapsed_ms = (std.perf.now_ns() - started) / 1_000_000u64
+        assert res.held
+        assert res.exit_code == .Some(0i64)
+        assert res.killed is .None
+        let text = std.text.from_utf8_lossy(res.stdout.view_of())
+        assert text.ends_with("hi")
+        let (pgid, _) = parse_u64_at(text, 0u64)
+        assert pgid > 0u64
+        assert !group_alive(pgid.to_i64())
+        // PIPE_EOF_GRACE_MS = 250 ms.
+        assert elapsed_ms >= 200u64
+        assert elapsed_ms < 5000u64
+    }
+}
+
+test "run drain cap holds a continuously writing background" {
+    provide { std.sys.Host, std.os.Libc, ProcHost } {
+        let started = std.perf.now_ns()
+        let res = run_sh("printf start; (while :; do printf x; sleep 0.05; done) &", 20_000u64, .None, Vec.new<str>())
+        let elapsed_ms = (std.perf.now_ns() - started) / 1_000_000u64
+        assert res.held
+        assert res.exit_code == .Some(0i64)
+        let text = std.text.from_utf8_lossy(res.stdout.view_of())
+        assert text.starts_with("start")
+        // PIPE_DRAIN_MAX_MS = 2000 ms.
+        assert elapsed_ms >= 1800u64
+        assert elapsed_ms < 8000u64
+    }
+}
+
+test "run stop kills the group after grace when SIGTERM is ignored" {
+    provide { std.sys.Host, std.os.Libc, ProcHost } {
+        let run = start_sh("printf '%s\\n' $$$$; trap '' TERM; while :; do sleep 1; done", 30_000u64, .None, Vec.new<str>())
+        std.time.sleep(std.time.millis(80))
+        run.stop(KillReason.Cancel)
+        let started = std.perf.now_ns()
+        let res = drive(move run, 10_000u64)
+        let elapsed_ms = (std.perf.now_ns() - started) / 1_000_000u64
+        assert res.killed == .Some(KillReason.Cancel)
+        assert res.exit_code is .None
+        let text = std.text.from_utf8_lossy(res.stdout.view_of())
+        let (pgid, _) = parse_u64_at(text, 0u64)
+        assert pgid > 0u64
+        assert !group_alive(pgid.to_i64())
+        // KILL_GRACE_MS = 1000 ms.
+        assert elapsed_ms >= 900u64
+        assert elapsed_ms < 6000u64
+    }
+}
+
+test "run stop kills a grandchild in the group" {
+    provide { std.sys.Host, std.os.Libc, ProcHost } {
+        let run = start_sh("sleep 30 & printf '%s %s\\n' $$$$ $$!; wait", 30_000u64, .None, Vec.new<str>())
+        std.time.sleep(std.time.millis(80))
+        run.stop(KillReason.Cancel)
+        let res = drive(move run, 10_000u64)
+        assert res.killed == .Some(KillReason.Cancel)
+        let text = std.text.from_utf8_lossy(res.stdout.view_of())
+        let (pgid, after1) = parse_u64_at(text, 0u64)
+        let (gpid, _) = parse_u64_at(text, after1)
+        assert pgid > 0u64
+        assert gpid > 0u64
+        assert gpid != pgid
+        assert !pid_alive(gpid)
+        assert !group_alive(pgid.to_i64())
+    }
+}
+
+test "run collects large stdout and stderr without truncation" {
+    provide { std.sys.Host, std.os.Libc, ProcHost } {
+        let res = run_sh("yes s | head -c 300000; yes e | head -c 300000 >&2", 10_000u64, .None, Vec.new<str>())
+        assert res.exit_code == .Some(0i64)
+        assert res.killed is .None
+        let ob: [u8] = res.stdout.view_of()
+        assert ob.len == 300_000u64
+        let eb: [u8] = res.stderr.view_of()
+        assert eb.len == 300_000u64
+        let ok = true
+        let i = 0u64
+        while i < ob.len {
+            let want_out = if (i % 2u64) == 0u64 { 115u8 } else { 10u8 }
+            let want_err = if (i % 2u64) == 0u64 { 101u8 } else { 10u8 }
+            if ob[i] != want_out { ok = false }
+            if eb[i] != want_err { ok = false }
+            i += 1u64
+        }
+        assert ok
+    }
+}
+
+test "run held cleanup kills a background group that ignores SIGTERM" {
+    provide { std.sys.Host, std.os.Libc, ProcHost } {
+        let started = std.perf.now_ns()
+        let res = run_sh("printf '%s\\n' $$$$; (trap '' TERM; printf bg; while :; do sleep 1; done) & printf hi", 30_000u64, .None, Vec.new<str>())
+        let elapsed_ms = (std.perf.now_ns() - started) / 1_000_000u64
+        assert res.held
+        assert res.exit_code == .Some(0i64)
+        assert res.killed is .None
+        let text = std.text.from_utf8_lossy(res.stdout.view_of())
+        assert std.text.contains(text, "hi")
+        assert std.text.contains(text, "bg")
+        let (pgid, _) = parse_u64_at(text, 0u64)
+        assert pgid > 0u64
+        assert !group_alive(pgid.to_i64())
+        // PIPE_EOF_GRACE_MS (250 ms) + KILL_GRACE_MS (1000 ms).
+        assert elapsed_ms >= 1100u64
+        assert elapsed_ms < 8000u64
+    }
+}
+
+test "edge arguments env values and folders round trip" {
+    provide { std.sys.Host, std.os.Libc, ProcHost } {
+        let pid = std.sys.Process.pid()
+        let base = "/tmp/cm-proc-edge-${pid}"
+        fs_remove_tree(base.clone())
+        let special = "${base}/a b\"c'd\ne$$f é"
+        fs_mkdir_all(special.clone())
+        let env = child_env(Vec.new<str>())
+        let sh = sh_path(env)
+        let pwd_argv: Vec<str> = [sh.clone(), "-c".clone(), "pwd -P".clone()]
+        let pwd_run = start(pwd_argv, RunOptions { cwd: special.clone(), env: env.clone(), timeout_ms: 5000u64 })
+        let pwd_res = drive(move pwd_run, 6000u64)
+        assert pwd_res.exit_code == .Some(0i64)
+        let ptext = pwd_res.stdout.to_str() ?? ""
+        assert ptext == "${special}\n"
+
+        let long_seg = repeat_str("a", 200u64)
+        let long_path = "${base}/${long_seg}/${long_seg}/${long_seg}"
+        fs_mkdir_all(long_path.clone())
+        let long_argv: Vec<str> = [sh.clone(), "-c".clone(), "pwd -P".clone()]
+        let long_run = start(long_argv, RunOptions { cwd: long_path.clone(), env: env.clone(), timeout_ms: 5000u64 })
+        let long_res = drive(move long_run, 6000u64)
+        assert long_res.exit_code == .Some(0i64)
+        let ltext = long_res.stdout.to_str() ?? ""
+        assert ltext == "${long_path}\n"
+
+        let long_arg = repeat_str("x", 10_000u64)
+        let weird_arg = "q\"'$$ \n é 漢"
+        let arg_argv: Vec<str> = [
+            sh.clone(),
+            "-c".clone(),
+            "for a in \"$$@\"; do printf '[%s]' \"$$a\"; done".clone(),
+            "sh".clone(),
+            "".clone(),
+            long_arg.clone(),
+            weird_arg.clone(),
+        ]
+        let arg_run = start(arg_argv, RunOptions { cwd: "".clone(), env: env.clone(), timeout_ms: 5000u64 })
+        let arg_res = drive(move arg_run, 6000u64)
+        assert arg_res.exit_code == .Some(0i64)
+        let atext = arg_res.stdout.to_str() ?? ""
+        let expected_args = "[][${long_arg}][${weird_arg}]"
+        assert atext == expected_args
+
+        let long_env = repeat_str("v", 10_000u64)
+        let weird_env = "v\"'$$ \n é 漢"
+        let env_argv: Vec<str> = [
+            sh.clone(),
+            "-c".clone(),
+            "printf '%s|%s|%s' \"$$EMPTY\" \"$$WEIRD\" \"$$LONG\"".clone(),
+        ]
+        let extra: Vec<str> = [
+            "EMPTY=".clone(),
+            "WEIRD=${weird_env}".clone(),
+            "LONG=${long_env}".clone(),
+        ]
+        let final_env = build_child_env(std.os.environ_bytes(), extra)
+        let env_run = start(env_argv, RunOptions { cwd: "".clone(), env: final_env, timeout_ms: 5000u64 })
+        let env_res = drive(move env_run, 6000u64)
+        assert env_res.exit_code == .Some(0i64)
+        let etext = env_res.stdout.to_str() ?? ""
+        let expected_env = "|${weird_env}|${long_env}"
+        assert etext == expected_env
+
+        fs_remove_tree(base)
+    }
+}
+
+test "runtime lookup matches candidates and reports unreadable paths" {
+    provide { std.sys.Host, std.os.Libc, ProcHost } {
+        let pid = std.sys.Process.pid()
+        let root = "/tmp/cm-proc-rt-${pid}"
+        fs_remove_tree(root.clone())
+        let d1 = "${root}/d1"
+        let d2 = "${root}/d2"
+        let d3 = "${root}/dir with space é"
+        let setup = "mkdir -p '${d1}' '${d2}' '${d3}'\nprintf '#!/bin/sh\\nprintf stub-sh\\n' > '${d1}/sh'\nprintf '#!/bin/sh\\nprintf stub-node\\n' > '${d1}/node.exe'\nprintf '#!/bin/sh\\nprintf stub-pwsh\\n' > '${d1}/pwsh'\nprintf '#!/bin/sh\\nprintf stub-py\\n' > '${d2}/python'\nprintf '#!/bin/sh\\nprintf stub-ruby\\n' > '${d2}/ruby'\nchmod +x '${d1}/sh' '${d1}/node.exe' '${d1}/pwsh' '${d2}/python' '${d2}/ruby'\nprintf 'no exec\\n' > '${d1}/python3'\nln -s python '${d1}/python'\nln -s '${d1}/sh' '${d2}/sh'\nprintf '#!/bin/sh\\nprintf stub-d3\\n' > '${d3}/sh'\nchmod +x '${d3}/sh'\n"
+        let setup_res = run_sh(setup, 5000u64, .None, Vec.new<str>())
+        assert setup_res.exit_code == .Some(0i64)
+
+        let env_lines: Vec<str> = ["PATH=${d1}:${d2}".clone()]
+        assert find_runtime("shell", env_lines.clone()) == .Some("${d1}/sh".clone())
+        assert find_runtime("javascript", env_lines.clone()) == .Some("${d1}/node.exe".clone())
+        assert find_runtime("typescript", env_lines.clone()) == .Some("${d1}/node.exe".clone())
+        assert find_runtime("powershell", env_lines.clone()) == .Some("${d1}/pwsh".clone())
+        assert find_runtime("ruby", env_lines.clone()) == .Some("${d2}/ruby".clone())
+
+        let py = lookup_runtime("python", env_lines.clone())
+        assert py.found == .Some("${d2}/python".clone())
+        assert py.unreadable.len() == 1u64
+        assert py.unreadable[0u64] == "${d1}/python".clone()
+
+        let missing = lookup_runtime("cobol", env_lines.clone())
+        assert missing.found is .None
+        assert no_runtime_error("cobol") == "No cobol runtime on PATH. Fix: install it or pick another language."
+
+        let empty_parts: Vec<str> = ["PATH=:${d1}::${d2}:".clone()]
+        assert find_runtime("shell", empty_parts) == .Some("${d1}/sh".clone())
+
+        let dot_env: Vec<str> = ["PATH=${d1}/.".clone()]
+        assert find_runtime("shell", dot_env) == .Some("${d1}/sh".clone())
+        let dotdot_env: Vec<str> = ["PATH=${d1}/sub/..".clone()]
+        assert find_runtime("shell", dotdot_env) == .Some("${d1}/sh".clone())
+        let trailing_env: Vec<str> = ["PATH=${d1}/".clone()]
+        assert find_runtime("shell", trailing_env) == .Some("${d1}/sh".clone())
+
+        let symlink_env: Vec<str> = ["PATH=${d2}".clone()]
+        assert find_runtime("shell", symlink_env) == .Some("${d2}/sh".clone())
+
+        let space_env: Vec<str> = ["PATH=${d3}".clone()]
+        let found = find_runtime("shell", space_env)
+        assert found == .Some("${d3}/sh".clone())
+        let found_path = match found { .Some(p) => p, .None => "sh".clone() }
+        let child_env_lines = child_env(Vec.new<str>())
+        let stub_argv: Vec<str> = [found_path, "".clone()]
+        let stub_run = start(stub_argv, RunOptions { cwd: "".clone(), env: child_env_lines, timeout_ms: 5000u64 })
+        let stub_res = drive(move stub_run, 6000u64)
+        assert stub_res.exit_code == .Some(0i64)
+        assert (stub_res.stdout.to_str() ?? "") == "stub-d3"
+
+        fs_remove_tree(root)
+    }
+}
+
+struct ConcurrentSlot {
+    run: Run
+    delay_ns: u64
+    expect: u8
+}
+
+test "20 concurrent runs cancel and timeout 200 rounds" {
+    provide { std.sys.Host, std.os.Libc, ProcHost } {
+        let env = child_env(Vec.new<str>())
+        let seed = 1u64
+        for round in 0..200u64 {
+            let started = std.perf.now_ns()
+            let slots: Vec<ConcurrentSlot> = Vec.new_linear<ConcurrentSlot>()
+            for i in 0..20u64 {
+                seed = (seed * 17u64 + 13u64 + round + i) % 10007u64
+                let cancel = (seed % 2u64) == 0u64
+                let delay_ms = seed % 20u64
+                let timeout_ms = if cancel { 5000u64 } else { 5u64 + ((seed / 25u64) % 20u64) }
+                let argv: Vec<str> = ["sleep".clone(), "30".clone()]
+                let run = start(argv, RunOptions { cwd: "".clone(), env: env.clone(), timeout_ms: timeout_ms })
+                slots.push_linear(ConcurrentSlot {
+                    run
+                    delay_ns: delay_ms * 1_000_000u64
+                    expect: if cancel { 1u8 } else { 2u8 }
+                })
+            }
+            let remaining = 20u64
+            while remaining > 0u64 {
+                let now = std.perf.now_ns()
+                let i = 0u64
+                while i < slots.len() {
+                    let slot = match (try { slots.swap_remove(i)? }) {
+                        .Ok(s) => s,
+                        .Err(_) => {
+                            i += 1u64
+                            continue
+                        }
+                    }
+                    let ConcurrentSlot { run, delay_ns, expect } = slot
+                    if expect == 1u8 && now - started >= delay_ns {
+                        run.stop(KillReason.Cancel)
+                    }
+                    match run.poll() {
+                        .Done(res) => {
+                            if expect == 1u8 {
+                                assert res.killed == .Some(KillReason.Cancel)
+                            } else {
+                                assert res.killed == .Some(KillReason.Timeout)
+                            }
+                            assert res.exit_code is .None
+                            assert res.stdout.len() == 0u64
+                            assert res.stderr.len() == 0u64
+                            assert !res.held
+                            remaining -= 1u64
+                        }
+                        .Running(next) => {
+                            slots.push_linear(ConcurrentSlot { run: next, delay_ns: delay_ns, expect: expect })
+                            i += 1u64
+                        }
+                    }
+                }
+                if remaining > 0u64 {
+                    std.time.sleep(std.time.millis(1))
+                }
+            }
+            assert slots.len() == 0u64
+            slots.drain_with { move slot => {
+                let ConcurrentSlot { run, .. } = slot
+                run.stop(KillReason.Cancel)
+                let _res = drive(move run, 2000u64)
+            } }
+        }
+    }
 }
