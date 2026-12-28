@@ -1,0 +1,263 @@
+namespace context_mode_hook
+
+test "source handles and path labels" {
+    assert source_handle(1i64) == "s1"
+    assert source_handle(35i64) == "sz"
+    assert source_handle(36i64) == "s10"
+    for id in [1i64, 2i64, 35i64, 36i64, 1295i64, 1296i64, 999999i64] {
+        assert parse_source_handle(source_handle(id)) == .Some(id)
+    }
+    assert parse_source_handle("") == .None
+    assert parse_source_handle("s") == .None
+    assert parse_source_handle("s0") == .None
+    assert parse_source_handle("s-1") == .None
+    assert parse_source_handle("t1") == .None
+    assert path_label("src\\win\\path.ts") == "src/win/path.ts"
+    assert path_label("src/a.ts") == "src/a.ts"
+}
+
+test "label page never cuts a utf8 character" {
+    let pg = label_page("aé日", 0i64, 2i64)
+    assert pg.text == "a"
+    assert pg.next == .Some(1i64)
+    assert pg.total == 6i64
+    let pg2 = label_page("abc", 1i64, 10i64)
+    assert pg2.text == "bc"
+    assert pg2.next == .None
+    let pg3 = label_page("abc", 100i64, 10i64)
+    assert pg3.text == ""
+    assert pg3.next == .None
+    assert pg3.total == 3i64
+}
+
+test "recall query text keeps order, drops stopwords, splits on NUL and caps at 64" {
+    assert recall_query_text("the and alpha beta") == "alpha beta"
+    assert recall_query_text("the and of") == "the and of"
+    assert recall_query_text("alpha\u{0000}beta alpha") == "alpha beta"
+    assert recall_query_text("") == ""
+    let long_b = std.text.Builder.new()
+    let i: u64 = 0u64
+    while i < 80u64 {
+        if i > 0u64 { long_b.push_str(" ") }
+        long_b.push_str("w${std.text.show(i)}")
+        i += 1u64
+    }
+    let kept = recall_query_text(long_b.finish()).split(" ")
+    assert kept.len() == 64u64
+}
+
+test "snippet byte budgets and empty and 5 MB lines" {
+    assert highlight("", "alpha", 800i64) == ""
+    assert highlight("alpha beta gamma", "alpha", 0i64) == ""
+    assert highlight("alpha beta gamma", "alpha", 800i64) == "alpha beta gamma"
+    let full = highlight("alpha beta gamma", "alpha", 16i64)
+    assert full == "alpha beta gamma"
+    let short = highlight("alpha beta gamma", "alpha", 15i64)
+    assert short.len() <= 15u64
+    assert short != full
+    let five_mb = std.text.Builder.with_capacity(5_000_007u64)
+    five_mb.push_str(std.text.repeat("y", 3_000_000u64))
+    five_mb.push_str(" alpha ")
+    five_mb.push_str(std.text.repeat("z", 2_000_000u64))
+    let cut = highlight(five_mb.finish(), "alpha", 800i64)
+    assert cut.len() <= 800u64
+    assert cut.len() > 0u64
+    assert cut.contains("alpha")
+}
+
+test "session and worktree scopes exclude the other session and worktree" {
+    provide { Sqlite, std.sys.Host, ShimSafe } {
+        let dir = std.r#test.TempDir.with_prefix("ctx-fts-scope")?.keep()
+        let dbp = std.path.join(dir, "store.db")
+        let store = open_store(dbp)?
+        let c1: Vec<StoreChunk> = [StoreChunk { ord: 0i64, body: "shared alpha one", title: "" }]
+        let c2: Vec<StoreChunk> = [StoreChunk { ord: 0i64, body: "shared alpha two", title: "" }]
+        let c3: Vec<StoreChunk> = [StoreChunk { ord: 0i64, body: "shared alpha three", title: "" }]
+        let c4: Vec<StoreChunk> = [StoreChunk { ord: 0i64, body: "shared alpha four", title: "" }]
+        let id_a = store_index_text(store, "sess/one", "/wt/a", "claude-code", "content", "same.ts", 1000i64, c1)?
+        let id_b = store_index_text(store, "sess/one", "/wt/b", "claude-code", "content", "same.ts", 2000i64, c2)?
+        let id_c = store_index_text(store, "sess/two", "/wt/a", "claude-code", "content", "same.ts", 3000i64, c3)?
+        let id_d = store_index_text(store, "sess/two", "/wt/b", "claude-code", "content", "same.ts", 4000i64, c4)?
+        let qs = fts_query(store, "shared", .Session, "/wt/a", "sess/one", 20, 0, .None, .None)?
+        assert qs.len() == 2u64
+        let i: u64 = 0u64
+        while i < qs.len() {
+            let sid = qs[i].source_id
+            assert sid == id_a || sid == id_b
+            i += 1u64
+        }
+        let qw = fts_query(store, "shared", .Worktree, "/wt/a", "sess/one", 20, 0, .None, .None)?
+        assert qw.len() == 2u64
+        i = 0u64
+        while i < qw.len() {
+            let sid = qw[i].source_id
+            assert sid == id_a || sid == id_c
+            i += 1u64
+        }
+        let qp = fts_query(store, "shared", .Project, "/wt/a", "sess/one", 20, 0, .None, .None)?
+        assert qp.len() == 4u64
+        let ls = fts_list_source(store, "same.ts", .Session, "/wt/a", "sess/one", 10, 0)?
+        assert ls.len() == 2u64
+        i = 0u64
+        while i < ls.len() {
+            let sid = ls[i].source_id
+            assert sid == id_a || sid == id_b
+            i += 1u64
+        }
+        let lw = fts_list_source(store, "same.ts", .Worktree, "/wt/a", "sess/one", 10, 0)?
+        assert lw.len() == 2u64
+        i = 0u64
+        while i < lw.len() {
+            let sid = lw[i].source_id
+            assert sid == id_a || sid == id_c
+            i += 1u64
+        }
+        let lp = fts_list_source(store, "same.ts", .Project, "/wt/a", "sess/one", 10, 0)?
+        assert lp.len() == 4u64
+        let no_mem: Vec<TimelineRow> = []
+        let ts = fts_query_timeline(store, .Session, "/wt/a", "sess/one", 10, .None, .None, no_mem.clone())?
+        assert ts.rows.len() == 2u64
+        i = 0u64
+        while i < ts.rows.len() {
+            let sid = ts.rows[i].source_id ?? -1i64
+            assert sid == id_a || sid == id_b
+            i += 1u64
+        }
+        let tw = fts_query_timeline(store, .Worktree, "/wt/a", "sess/one", 10, .None, .None, no_mem.clone())?
+        assert tw.rows.len() == 2u64
+        i = 0u64
+        while i < tw.rows.len() {
+            let sid = tw.rows[i].source_id ?? -1i64
+            assert sid == id_a || sid == id_c
+            i += 1u64
+        }
+        let tp = fts_query_timeline(store, .Project, "/wt/a", "sess/one", 10, .None, .None, no_mem)?
+        assert tp.rows.len() == 4u64
+        let _unused = id_d
+        close_store(store)
+    }
+}
+
+test "typo fallback corrects an unknown stem to the indexed vocabulary" {
+    provide { Sqlite, std.sys.Host, ShimSafe } {
+        let dir = std.r#test.TempDir.with_prefix("ctx-fts-typo")?.keep()
+        let dbp = std.path.join(dir, "store.db")
+        let store = open_store(dbp)?
+        let chunks: Vec<StoreChunk> = [StoreChunk { ord: 0i64, body: "alpha beta gamma", title: "" }]
+        let sid = store_index_text(store, "sess/one", "/wt/a", "claude-code", "content", "src/a.ts", 1000i64, chunks)?
+        let exact = fts_query(store, "alpha", .Project, "/wt/a", "sess/one", 20, 0, .None, .None)?
+        assert exact.len() == 1u64
+        let corrected = fts_query(store, "alhpa", .Project, "/wt/a", "sess/one", 20, 0, .None, .None)?
+        assert corrected.len() == 1u64
+        assert corrected[0u64].source_id == sid
+        let fixed = fr_typo_terms(store, ["alhpa".clone()])?
+        match fixed {
+            .Some(terms) => {
+                assert terms.len() == 1u64
+                assert terms[0u64] == "\"alpha\"*"
+            },
+            .None => assert false,
+        }
+        close_store(store)
+    }
+}
+
+test "pick source prefers a stored label that is another row's handle" {
+    provide { Sqlite, std.sys.Host, ShimSafe } {
+        let dir = std.r#test.TempDir.with_prefix("ctx-fts-pick")?.keep()
+        let dbp = std.path.join(dir, "store.db")
+        let store = open_store(dbp)?
+        let c1: Vec<StoreChunk> = [StoreChunk { ord: 0i64, body: "normal content", title: "" }]
+        let c2: Vec<StoreChunk> = [StoreChunk { ord: 0i64, body: "label content", title: "" }]
+        let first = store_index_text(store, "sess/one", "/wt/a", "claude-code", "content", "src/normal.ts", 1000i64, c1)?
+        let second = store_index_text(store, "sess/one", "/wt/a", "claude-code", "content", "s1", 2000i64, c2)?
+        assert source_handle(first) == "s1"
+        let w = PickScope { scope: .Project, session_id: "sess/one".clone(), worktree: "/wt/a".clone() }
+        let pick = pick_source(store, "s1", true, w)?
+        assert pick.label == "s1"
+        assert pick.id == .Some(second)
+        assert pick.via == .Label
+        match pick.other {
+            .Some(other) => {
+                assert other.id == first
+                assert other.label == "src/normal.ts"
+            },
+            .None => assert false,
+        }
+        let line = collision_line("s1", pick)
+        match line {
+            .Some(text) => {
+                assert text.contains("used the label s1 (s2)")
+                assert text.contains("handle s1 is src/normal.ts")
+            },
+            .None => assert false,
+        }
+        close_store(store)
+    }
+}
+
+@timeout(ms: 60000)
+test "fts query binds every input as a value and returns the same rows" {
+    provide { Sqlite, std.sys.Host, ShimSafe } {
+        let dir = std.r#test.TempDir.with_prefix("ctx-fts-read")?.keep()
+        let dbp = std.path.join(dir, "store.db")
+        let store = open_store(dbp)?
+        let chunks: Vec<StoreChunk> = [
+            StoreChunk { ord: 0i64, body: "alpha beta gamma\nalpha delta", title: "" },
+            StoreChunk { ord: 1i64, body: "createConnection foo_bar alpha", title: "" },
+        ]
+        let sid = store_index_text(store, "sess/one", "/wt/a", "claude-code", "content", "src/a.ts", 1000i64, chunks)?
+        let qs: Vec<str> = [
+            "", "\"", "*", "-", ":", "OR", "AND", "NOT", "NEAR(", "(", ")", "^",
+            "alpha\" OR \"x", "a\u{0000}b", "😀", "東京", "שלום עולם", "the and of",
+        ]
+        let qi: u64 = 0u64
+        while qi < qs.len() {
+            let r = fts_query(store, qs[qi].clone(), .Project, "/wt/a", "sess/one", 20, 0, .None, .None)
+            assert r.is_ok()
+            qi += 1u64
+        }
+        let big = std.text.repeat("x", 100_000u64)
+        assert fts_query(store, big, .Project, "/wt/a", "sess/one", 20, 0, .None, .None).is_ok()
+        let hits = fts_query(store, "alpha", .Project, "/wt/a", "sess/one", 20, 0, .None, .None)?
+        assert hits.len() == 2u64
+        assert hits[0u64].source_id == sid
+        assert hits[0u64].label == "src/a.ts"
+        assert hits[0u64].snippet.contains("alpha")
+        assert hits[0u64].ord != hits[1u64].ord
+        let filtered = fts_query(store, "alpha", .Project, "/wt/a", "sess/one", 20, 0, .Some("src/a.ts"), .None)?
+        assert filtered.len() == 2u64
+        let missing = fts_query(store, "alpha", .Project, "/wt/a", "sess/one", 20, 0, .Some("missing"), .None)?
+        assert missing.len() == 0u64
+        let none = fts_query(store, "alpha", .Project, "/wt/a", "sess/one", 0, 0, .None, .None)?
+        assert none.len() == 0u64
+        let past = fts_query(store, "alpha", .Project, "/wt/a", "sess/one", 20, 99, .None, .None)?
+        assert past.len() == 0u64
+        let listed = fts_list_source(store, "src/a.ts", .Project, "/wt/a", "sess/one", 10, 0)?
+        assert listed.len() == 2u64
+        let mem: Vec<TimelineRow> = [
+            TimelineRow {
+                origin: .Memory,
+                ts: 1700000000000i64,
+                seq: .None,
+                source_id: .None,
+                path: .Some("/mem/AGENTS.md".clone()),
+                label: "memory AGENTS.md".clone(),
+                text: "memory alpha".clone(),
+            },
+        ]
+        let page = fts_query_timeline(store, .Session, "/wt/a", "sess/one", 10, .None, .None, mem)?
+        assert page.rows.len() >= 1u64
+        let mut_seen_mem = false
+        let pi: u64 = 0u64
+        while pi < page.rows.len() {
+            if page.rows[pi].origin is .Memory {
+                assert page.rows[pi].text == "memory alpha"
+                mut_seen_mem = true
+            }
+            pi += 1u64
+        }
+        assert mut_seen_mem
+        close_store(store)
+    }
+}

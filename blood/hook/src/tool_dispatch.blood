@@ -1,0 +1,63 @@
+namespace context_mode_hook
+
+// Tools the native binary serves itself. ctx_index is first; a later tool adds one branch here
+// and one line in tool_dispatch_owns.
+
+pub fn tool_dispatch_owns(name: str) -> bool {
+    name == "ctx_index"
+}
+
+pub fn tool_dispatch_url_request(tool_name: str, params_raw: str) -> Option<str> {
+    if tool_name == "ctx_index" {
+        return idx_ctx_index_url_request(params_raw)
+    }
+    .None
+}
+
+pub fn tool_dispatch_run(
+    tool_name: str,
+    params_raw: str,
+    agent: str,
+    server_id: str,
+    project_res: IdxProjectResult,
+    session_id: str,
+    node: str,
+    store: u64
+) -> IndexReply needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ShimSafe } {
+    if tool_name == "ctx_index" {
+        return idx_ctx_index_content(params_raw, agent, server_id, project_res, session_id, node, store)
+    }
+    IndexReply { text: "Unknown tool. Fix: run ctx_doctor.".clone(), is_error: true, sandbox_bytes: 0i64, outside_root: false }
+}
+
+pub fn tool_dispatch_url_start_failed(
+    tool_name: str,
+    params_raw: str,
+    agent: str,
+    server_id: str,
+    project_res: IdxProjectResult,
+    session_id: str,
+    store: u64
+) -> IndexReply needs { Sqlite, std.sys.Clock } {
+    if tool_name == "ctx_index" {
+        return idx_ctx_index_url_start_failed(params_raw, agent, server_id, project_res, session_id, store)
+    }
+    IndexReply { text: "Unknown tool. Fix: run ctx_doctor.".clone(), is_error: true, sandbox_bytes: 0i64, outside_root: false }
+}
+
+pub fn tool_dispatch_url_finish(
+    tool_name: str,
+    params_raw: str,
+    agent: str,
+    server_id: str,
+    project_res: IdxProjectResult,
+    session_id: str,
+    url: str,
+    helper_out: str,
+    store: u64
+) -> IndexReply needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ShimSafe } {
+    if tool_name == "ctx_index" {
+        return idx_ctx_index_url_finish(params_raw, agent, server_id, project_res, session_id, url, helper_out, store)
+    }
+    IndexReply { text: "Unknown tool. Fix: run ctx_doctor.".clone(), is_error: true, sandbox_bytes: 0i64, outside_root: false }
+}

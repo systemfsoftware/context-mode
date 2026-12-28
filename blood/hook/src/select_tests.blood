@@ -1,0 +1,220 @@
+namespace context_mode_hook
+
+test "more line names the intent and optional source" {
+    assert more_line("alpha", .None) == "ctx_search({queries:[\"alpha\"]})"
+    assert more_line("alpha beta", .Some("src/a.ts")) ==
+        "ctx_search({queries:[\"alpha beta\"], source:\"src/a.ts\"})"
+    let long = std.text.repeat("x", 257u64)
+    assert more_line(long, .Some("a\"b")) == "ctx_search({queries:[...], source:\"a\\\"b\"})"
+}
+
+test "select chunks orders by score, respects every byte budget and reads in ord order" {
+    provide { Sqlite } {
+        let chunks: Vec<SelectChunk> = [
+            SelectChunk { ord: 2i64, text: "alpha 333", bytes: 9i64 },
+            SelectChunk { ord: 0i64, text: "alpha 111", bytes: 9i64 },
+            SelectChunk { ord: 1i64, text: "alpha 222", bytes: 9i64 },
+        ]
+        let exact = select_chunks_in_memory(chunks.clone(), "alpha", 19i64, .Some("s.ts"), .None)?
+        assert exact.text == "alpha 222\nalpha 333"
+        assert exact.more == .Some("ctx_search({queries:[\"alpha\"], source:\"s.ts\"})")
+        let less = select_chunks_in_memory(chunks.clone(), "alpha", 18i64, .Some("s.ts"), .None)?
+        assert less.text == "alpha 333"
+        assert less.more == .Some("ctx_search({queries:[\"alpha\"], source:\"s.ts\"})")
+        let one = select_chunks_in_memory(chunks.clone(), "alpha", 1i64, .None, .None)?
+        assert one.text == ""
+        assert one.more == .Some("ctx_search({queries:[\"alpha\"]})")
+        let zero = select_chunks_in_memory(chunks.clone(), "alpha", 0i64, .None, .None)?
+        assert zero.text == ""
+        assert zero.more == .Some("ctx_search({queries:[\"alpha\"]})")
+        let empty: Vec<SelectChunk> = []
+        let none = select_chunks_in_memory(empty, "alpha", 100i64, .None, .None)?
+        assert none.text == ""
+        assert none.more == .None
+    }
+}
+
+test "select chunks rank query matches any word while more names the intent" {
+    provide { Sqlite } {
+        let chunks: Vec<SelectChunk> = [
+            SelectChunk { ord: 0i64, text: "alpha beta beta beta", bytes: 20i64 },
+            SelectChunk { ord: 1i64, text: "alpha gamma", bytes: 11i64 },
+            SelectChunk { ord: 2i64, text: "alpha only", bytes: 10i64 },
+        ]
+        let res = select_chunks_in_memory(chunks, "intent words", 32i64, .Some("s.ts"), .Some("beta gamma"))?
+        assert res.more == .Some("ctx_search({queries:[\"intent words\"], source:\"s.ts\"})")
+        assert res.text.contains("alpha beta beta beta")
+        assert res.text.contains("alpha gamma")
+        assert !res.text.contains("alpha only")
+    }
+}
+
+test "select chunks in db matches in-memory selection and label" {
+    provide { Sqlite, std.sys.Host, ShimSafe } {
+        let dir = std.r#test.TempDir.with_prefix("ctx-select")?.keep()
+        let dbp = std.path.join(dir, "store.db")
+        let store = open_store(dbp)?
+        let chunks: Vec<StoreChunk> = [
+            StoreChunk { ord: 0i64, body: "alpha beta gamma", title: "" },
+            StoreChunk { ord: 1i64, body: "alpha delta", title: "" },
+        ]
+        let sid = store_index_text(store, "sess/one", "/wt/a", "claude-code", "content", "src/a.ts", 1000i64, chunks)?
+        let dbres = select_chunks(store, sid, "alpha", 20i64)?
+        let mem: Vec<SelectChunk> = [
+            SelectChunk { ord: 0i64, text: "alpha beta gamma", bytes: 16i64 },
+            SelectChunk { ord: 1i64, text: "alpha delta", bytes: 11i64 },
+        ]
+        let memres = select_chunks_in_memory(mem, "alpha", 20i64, .Some("src/a.ts"), .None)?
+        assert dbres.text == memres.text
+        assert dbres.more == memres.more
+        assert dbres.text == "alpha delta"
+        assert dbres.more == .Some("ctx_search({queries:[\"alpha\"], source:\"src/a.ts\"})")
+        let missing = select_chunks(store, 999999i64, "alpha", 20i64)?
+        assert missing.text == ""
+        assert missing.more == .None
+        close_store(store)
+    }
+}
+
+test "json rows reject other shapes, keep first key order and last duplicate value" {
+    let rb = std.text.Builder.new()
+    rb.push_str("[")
+    let i: u64 = 0u64
+    while i < 20u64 {
+        if i > 0u64 { rb.push_str(",") }
+        rb.push_str("{\"a\":${std.text.show(i)},\"b\":1,\"a\":9}")
+        i += 1u64
+    }
+    rb.push_str("]")
+    let doc = rb.finish()
+    let parsed = json_rows(doc)
+    let .Some(rows) = parsed else { assert false; return }
+    assert rows.objs.len() == 20u64
+    assert rows.keys.len() == 2u64
+    assert rows.keys[0u64] == "a"
+    assert rows.keys[1u64] == "b"
+    assert sel_stringify(rows.objs[0u64]) == "{\"a\":9,\"b\":1}"
+    assert json_rows("[]") is .None
+    assert json_rows("[{\"a\":1},2]") is .None
+    assert json_rows("not json") is .None
+    assert json_rows("[") is .None
+}
+
+test "fit row keeps whole row, then skewed and named fields in own order" {
+    let nested: Vec<SelJson> = []
+    let nested_keys: Vec<str> = []
+    let vals: Vec<SelJson> = [.Num { value: 1.0 }, .Str { value: "ok".clone() }, .Obj { keys: nested_keys, values: nested }]
+    let keys: Vec<str> = ["id".clone(), "status".clone(), "nested".clone()]
+    let row = SelJson.Obj { keys, values: vals }
+    assert sel_stringify(row) == "{\"id\":1,\"status\":\"ok\",\"nested\":{}}"
+    let skewed: Vec<str> = ["status".clone()]
+    let named: Vec<str> = []
+    let whole = fit_row(row, skewed.clone(), named.clone(), 35i64)
+    assert whole == .Some("{\"id\":1,\"status\":\"ok\",\"nested\":{}}")
+    let tight = fit_row(row, skewed.clone(), named.clone(), 15i64)
+    assert tight == .Some("{\"status\":\"ok\"}")
+    let too_tight = fit_row(row, skewed.clone(), named.clone(), 14i64)
+    assert too_tight == .None
+    let missing_skew: Vec<str> = ["absent".clone()]
+    assert fit_row(row, missing_skew.clone(), named.clone(), 100i64) == .Some("{\"id\":1,\"status\":\"ok\",\"nested\":{}}")
+    assert fit_row(row, missing_skew, named, 10i64) == .None
+}
+
+test "json shape finds skewed values and applies the byte budget" {
+    provide { Sqlite } {
+        let jb = std.text.Builder.new()
+        jb.push_str("[")
+        let i: u64 = 0u64
+        while i < 20u64 {
+            if i > 0u64 { jb.push_str(",") }
+            let status = if i == 3u64 { "err".clone() } else if i == 17u64 { "fail".clone() } else { "ok".clone() }
+            jb.push_str("{\"id\":${std.text.show(i)},\"status\":\"${status}\"}")
+            i += 1u64
+        }
+        jb.push_str("]")
+        let doc = jb.finish()
+        let got = shape_digest(doc, "status", 800i64)?
+        let .Some(out) = got else { assert false; return }
+        assert out.contains("20 objects {id,status}, 2 rare:")
+        assert out.contains("[3] {\"id\":3,\"status\":\"err\"}")
+        assert out.contains("[17] {\"id\":17,\"status\":\"fail\"}")
+        assert shape_digest(doc, "status", 0i64)? is .None
+        assert shape_digest(doc, "", 800i64)? is .None
+        assert shape_digest(doc, "zzz", 800i64)? is .None
+        assert shape_digest("not json", "status", 800i64)? is .None
+    }
+}
+
+test "json extremes picks highest and lowest numeric row over twenty rows" {
+    provide { Sqlite } {
+        let jb = std.text.Builder.new()
+        jb.push_str("[")
+        let i: u64 = 0u64
+        while i < 20u64 {
+            if i > 0u64 { jb.push_str(",") }
+            let score: i64 = if i == 0u64 { 42i64 } else if i == 11u64 { -5i64 } else if i == 17u64 { 300i64 } else { i.to_i64() }
+            jb.push_str("{\"id\":${std.text.show(i)},\"score\":${std.text.show(score)},\"name\":\"row${std.text.show(i)}\"}")
+            i += 1u64
+        }
+        jb.push_str("]")
+        let doc = jb.finish()
+        let got = json_extremes(doc, "score")?
+        let .Some(sh) = got else { assert false; return }
+        assert sh.direct
+        assert sh.header == "20 objects {id,score,name}, extremes of score:"
+        assert sh.units.len() == 2u64
+        assert sh.units[0u64].pos == 17i64
+        assert sh.units[1u64].pos == 11i64
+        match sh.units[0u64].kind {
+            .JsonExtreme { row_index, key, .. } => {
+                assert row_index == 17i64
+                assert key == "score"
+            },
+            _ => assert false,
+        }
+        match sh.units[1u64].kind {
+            .JsonExtreme { row_index, key, .. } => {
+                assert row_index == 11i64
+                assert key == "score"
+            },
+            _ => assert false,
+        }
+        assert json_extremes(doc, "name")? is .None
+    }
+}
+
+test "line shape finds rare lines and rejects unstructured text" {
+    provide { Sqlite } {
+        let lb = std.text.Builder.new()
+        let i: u64 = 0u64
+        while i < 25u64 {
+            if i > 0u64 { lb.push_str("\n") }
+            if i == 4u64 {
+                lb.push_str("ERROR disk full")
+            } else {
+                lb.push_str("info request ${std.text.show(i)} ok")
+            }
+            i += 1u64
+        }
+        let doc = lb.finish()
+        let got = shape_digest(doc, "ERROR", 500i64)?
+        let .Some(out) = got else { assert false; return }
+        assert out.contains("25 lines, 1 rare:")
+        assert out.contains("5: ERROR disk full")
+        assert shape_digest(doc, "", 500i64)? is .None
+        assert shape_digest("a\nb\nc", "a", 500i64)? is .None
+    }
+}
+
+test "js number formatting matches JSON stringify" {
+    assert sel_f64_js(0.0) == "0"
+    assert sel_f64_js(-0.0) == "0"
+    assert sel_f64_js(1e21f64) == "1e+21"
+    assert sel_f64_js(1e20f64) == "100000000000000000000"
+    assert sel_f64_js(1e-6f64) == "0.000001"
+    assert sel_f64_js(1e-7f64) == "1e-7"
+    assert sel_f64_js(0.1f64) == "0.1"
+    assert sel_f64_js(0.30000000000000004f64) == "0.30000000000000004"
+    assert sel_f64_js(1.5e-10f64) == "1.5e-10"
+    assert sel_f64_js(123.456f64) == "123.456"
+}

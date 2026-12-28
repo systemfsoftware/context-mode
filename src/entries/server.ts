@@ -344,10 +344,11 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
       };
       // §5 step 6a, 7a: resolved lazily, at most once per call, never cached across calls.
       let project: ProjectContext | undefined;
+      const piCwd = agent === "pi" || agent === "omp" ? workspaceFromMeta(meta) : undefined;
       const projectOf = (): ProjectContext => {
         // D-1458-ZED-CWD-1: a known MCP-only host (UNSUPPORTED_HOSTS, e.g. Zed) has no --agent; its project is the spawn folder.
         if (agent === undefined && unsupportedHostOf({ clientName: server.server.getClientVersion()?.name }) === undefined) throw new CtxError("NO_PROJECT", { kind: "--agent" });
-        const src = { env, argv: callArgv, cwd: workspaceCwdOf(meta, process.cwd(), process.argv[1]), piCwd: undefined };
+        const src = { env, argv: callArgv, cwd: workspaceCwdOf(meta, process.cwd(), process.argv[1]), piCwd };
         project ??= agent === undefined ? resolveProjectFrom("spawn-cwd", "gemini", src) : resolveProject(agent, src);
         return project;
       };
@@ -356,6 +357,7 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
           return projectOf();
         },
         ...(agent === undefined ? {} : { agent }), // D-1410-DOCTOR-NO-PROJECT-1
+        ...(piCwd === undefined ? {} : { piCwd }),
         get hostRoots(): readonly string[] | undefined {
           return hostRootsOf(); // D-1398-HOST-ROOTS-1, D-1436-CC-SCRATCHPAD-1
         },
