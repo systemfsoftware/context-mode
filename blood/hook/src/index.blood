@@ -1,0 +1,586 @@
+namespace context_mode_hook
+
+// ctx_index in the native binary. Content runs here; the path, url, html and walk helpers
+// follow the same reply and journal contract.
+
+pub const ECHO_MAX_BYTES: i64 = 256i64
+pub const LABEL_PREVIEW_BYTES: i64 = 32i64
+pub const IDX_OUTPUT_CAP: i64 = 16384i64
+
+pub struct IndexReply {
+    pub text: str
+    pub is_error: bool
+    pub sandbox_bytes: i64
+    pub outside_root: bool
+}
+
+fn idx_err_db_gone() -> str { "context.db is gone and its WAL file is still in place. Fix: run ctx_doctor once; it keeps the WAL file in a dated folder and starts a new index.".clone() }
+fn idx_err_db_corrupt() -> str { "context.db failed integrity_check. Fix: run ctx_doctor.".clone() }
+fn idx_err_internal() -> str { "Internal error. Fix: run ctx_doctor.".clone() }
+
+pub fn idx_utf8_len(s: str) -> i64 {
+    std.bytes.of_str(s).len().to_i64()
+}
+
+pub fn idx_now_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000i64
+}
+
+fn idx_base36(n: i64) -> str {
+    let v: i64 = if n < 0i64 { 0i64 } else { n }
+    if v == 0i64 {
+        return "0".clone()
+    }
+    let digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let rev = std.bytes.Bytes.new()
+    let x: i64 = v
+    while x > 0i64 {
+        let d = (x % 36i64).to_u64()
+        rev.push_byte(digits.byte(d))
+        x = x / 36i64
+    }
+    let out = std.bytes.Bytes.new()
+    let len = rev.len()
+    let i: u64 = 0u64
+    while i < len {
+        out.push_byte(rev.byte(len - 1u64 - i))
+        i = i + 1u64
+    }
+    out.to_str() ?? "0"
+}
+
+pub fn idx_source_handle(id: i64) -> str {
+    "s${idx_base36(id)}"
+}
+
+fn idx_group_digits(n: i64) -> str {
+    let s = std.text.show(n)
+    let len = s.len()
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < len {
+        if i > 0u64 && (len - i) % 3u64 == 0u64 {
+            out.push_byte(',')
+        }
+        out.push_byte(s.byte(i))
+        i = i + 1u64
+    }
+    out.to_str() ?? s
+}
+
+fn idx_head_bytes(s: str, max: i64) -> str {
+    let bs = std.bytes.of_str(s)
+    let n = bs.len()
+    let mut_i: u64 = 0u64
+    let used: i64 = 0i64
+    while mut_i < n {
+        let b = bs[mut_i]
+        let cplen: i64 = if b < 0x80u8 { 1i64 } else if (b & 0xE0u8) == 0xC0u8 { 2i64 } else if (b & 0xF0u8) == 0xE0u8 { 3i64 } else { 4i64 }
+        if used + cplen > max {
+            break
+        }
+        used = used + cplen
+        mut_i = mut_i + cplen.to_u64()
+    }
+    if mut_i >= n {
+        return s.clone()
+    }
+    s[0u64..mut_i]
+}
+
+fn idx_is_long_label(label: str) -> bool {
+    idx_utf8_len(label.clone()) > ECHO_MAX_BYTES
+}
+
+fn idx_label_preview(label: str) -> str {
+    let bytes = idx_utf8_len(label.clone())
+    let head = idx_head_bytes(label, LABEL_PREVIEW_BYTES)
+    "label (${idx_group_digits(bytes)} B): ${head}\u{2026}"
+}
+
+fn idx_shown_label(label: str, id: Option<i64>) -> str {
+    if !idx_is_long_label(label.clone()) {
+        return label.clone()
+    }
+    let handle = match id {
+        .Some(v) => "${idx_source_handle(v)} ",
+        .None => "",
+    }
+    "${handle}[${idx_label_preview(label)}]"
+}
+
+fn idx_indexed_label_line(label: str, id: i64) -> str {
+    if !idx_is_long_label(label.clone()) {
+        return "Label: ${label}"
+    }
+    let bytes = idx_utf8_len(label.clone())
+    let head = idx_head_bytes(label, LABEL_PREVIEW_BYTES)
+    "Its label (${idx_group_digits(bytes)} B): ${head}\u{2026}; ctx_search({queries:[], source:\"${idx_source_handle(id)}\"}) reads it whole."
+}
+
+pub fn idx_cap_bytes(s: str, cap: i64) -> str {
+    let bs = std.bytes.of_str(s)
+    let n = bs.len()
+    let cap_u = if cap < 0i64 { 0u64 } else { cap.to_u64() }
+    if n <= cap_u {
+        return s.clone()
+    }
+    let mut_cut: u64 = cap_u
+    if mut_cut < n && (bs[mut_cut] & 0xC0u8) == 0x80u8 {
+        while mut_cut > 0u64 && (bs[mut_cut] & 0xC0u8) == 0x80u8 {
+            mut_cut = mut_cut - 1u64
+        }
+    }
+    s[0u64..mut_cut].clone()
+}
+
+fn idx_user_label(label: str) -> str {
+    if label == "decision" {
+        "decision (user)".clone()
+    } else {
+        label.clone()
+    }
+}
+
+fn idx_hex16(digest: [u8; 32]) -> str {
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let b = digest[i]
+        out.push_byte(hex.byte((b >> 4u8).to_u64()))
+        out.push_byte(hex.byte((b & 0x0Fu8).to_u64()))
+        i = i + 1u64
+    }
+    out.to_str() ?? ""
+}
+
+pub fn idx_sha256_prefix16(s: str) -> str {
+    let bs = std.bytes.of_str(s)
+    idx_hex16(std.crypto.sha256(bs.view_of()))
+}
+
+// ---- project resolution -------------------------------------------------------------
+
+pub struct IdxProject {
+    pub worktree: str
+    pub common_dir: Option<str>
+    pub project_key: str
+    pub config_dir: str
+    pub project_dir: str
+    pub db_path: str
+    pub containment_root: str
+    pub agent: str
+}
+
+pub enum IdxProjectErr {
+    NoProject(str),
+    NoGitDir(str),
+    NoHome(str),
+    Io,
+}
+
+fn idx_percent_decode(s: str) -> str {
+    let bs = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < bs.len() {
+        let b = bs[i]
+        if b == '%' && i + 2u64 < bs.len() {
+            let hi = idx_hex_nibble(bs[i + 1u64])
+            let lo = idx_hex_nibble(bs[i + 2u64])
+            match hi {
+                .Some(h) => match lo {
+                    .Some(l) => {
+                        out.push_byte((h << 4u8) | l)
+                        i = i + 3u64
+                        continue
+                    }
+                    .None => {}
+                },
+                .None => {}
+            }
+        }
+        out.push_byte(b)
+        i = i + 1u64
+    }
+    out.to_str() ?? s.clone()
+}
+
+fn idx_hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10u8) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10u8) }
+    else { .None }
+}
+
+fn idx_file_url_to_path(uri: str) -> Option<str> {
+    if !uri.starts_with("file:") {
+        return .None
+    }
+    let rest: str = pt_str_slice(uri.clone(), 5u64, uri.len())
+    if rest.starts_with("//") {
+        let after: str = pt_str_slice(rest.clone(), 2u64, rest.len())
+        if after.starts_with("/") {
+            return .Some(idx_percent_decode(after))
+        }
+        // file://host/path: non-local host names grant nothing here
+        return .None
+    }
+    .Some(idx_percent_decode(rest))
+}
+
+fn idx_meta_str(meta_raw: str, key: str) -> Option<str> {
+    let bytes = std.bytes.of_str(meta_raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    str_field(c, key)
+}
+
+fn idx_workspace_from_meta(meta_raw: str) -> Option<str> {
+    let bytes = std.bytes.of_str(meta_raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let state = match pt_jc_field(c, "codex/sandbox-state-meta") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let cwd = match pt_jc_field(state, "sandboxCwd") {
+        .Some(v) => match pt_jc_as_str(v) {
+            .Some(s) => s,
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    if cwd == "" {
+        return .None
+    }
+    if cwd.starts_with("file:") {
+        return idx_file_url_to_path(cwd)
+    }
+    .Some(cwd)
+}
+
+pub fn idx_workspace_cwd_of(meta_raw: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if idx_workspace_from_meta(meta_raw) is .Some(v) {
+        return v
+    }
+    let cwd = pt_cwd()
+    let script: Option<str> = try {
+        .Some(std.sys.Process.self_path()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match script {
+        .None => cwd,
+        .Some(sp) => {
+            if sp == "" {
+                return cwd
+            }
+            let dir = pt_dirname(sp)
+            let cwdr = match pt_real_existing(cwd.clone()) { .Some(r) => r, .None => cwd.clone() }
+            let dirr = match pt_real_existing(dir) { .Some(r) => r, .None => "".clone() }
+            if cwdr == dirr {
+                "".clone()
+            } else {
+                cwd
+            }
+        },
+    }
+}
+
+fn idx_source_kind(agent: str) -> str {
+    if agent == "claude-code" { "env:CLAUDE_PROJECT_DIR".clone() }
+    else if agent == "codex" || agent == "copilot-cli" || agent == "kiro" { "arg:--agent+cwd".clone() }
+    else if agent == "vscode" { "arg:workspaceFolder".clone() }
+    else if agent == "pi" || agent == "omp" { "pi:ctx.cwd".clone() }
+    else { "spawn-cwd".clone() }
+}
+
+fn idx_arg_value(args: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == flag {
+            if i + 1u64 < args.len() {
+                return .Some(args[i + 1u64].clone())
+            }
+            return .None
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn idx_is_unsupported_client(name: str) -> bool {
+    let n = std.text.lower(name)
+    if n == "antigravity" || n == "antigravity-client" || n == "antigravity-cli" || n == "agy" { return true }
+    if n == "cursor-vscode" || n == "kimi-code" || n == "kimi" || n == "kilo code" { return true }
+    if n == "zed" || n == "jetbrains client" || n == "intellij idea" || n == "pycharm" { return true }
+    false
+}
+
+fn idx_config_dir() -> Result<str, IdxProjectErr> needs { std.sys.Env, std.sys.Fs } {
+    let raw = match env_nonempty(DATA_DIR_ENV) {
+        .Some(v) => pt_path_resolve("", v),
+        .None => {
+            let home = match env_nonempty("HOME") {
+                .Some(v) => v,
+                .None => match env_nonempty("USERPROFILE") {
+                    .Some(v) => v,
+                    .None => return .Err(.NoHome("HOME".clone())),
+                },
+            }
+            std.path.join(home, ".context-mode")
+        },
+    }
+    let made: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(raw.clone())? }
+    match made {
+        .Ok(_) => {}
+        .Err(_) => return .Err(.Io),
+    }
+    match pt_real_existing(raw.clone()) {
+        .Some(r) => .Ok(r),
+        .None => .Ok(raw),
+    }
+}
+
+pub fn idx_resolve_project(agent: str, meta_raw: str, forward: Vec<str>, client_name: str) -> Result<IdxProject, IdxProjectErr> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cwd = idx_workspace_cwd_of(meta_raw)
+    let eff_agent: str = if agent == "" {
+        if idx_is_unsupported_client(client_name.clone()) {
+            "gemini".clone()
+        } else {
+            return .Err(.NoProject("--agent".clone()))
+        }
+    } else {
+        agent.clone()
+    }
+    if eff_agent == "pi" || eff_agent == "omp" {
+        return .Err(.NoProject("pi:ctx.cwd".clone()))
+    }
+    let ev_cwd: str = if eff_agent == "vscode" {
+        match idx_arg_value(forward, "--workspace-folder") {
+            .Some(v) => {
+                if v == "" || v == "$${workspaceFolder}" {
+                    return .Err(.NoProject("arg:workspaceFolder".clone()))
+                }
+                v
+            }
+            .None => return .Err(.NoProject("arg:workspaceFolder".clone())),
+        }
+    } else {
+        cwd.clone()
+    }
+    let src_kind = idx_source_kind(eff_agent.clone())
+    let resolved = match resolve_project(eff_agent.clone(), ev_cwd.clone()) {
+        .Ok(p) => p,
+        .NoProject => return .Err(.NoProject(src_kind)),
+        .NoGitDir => return .Err(.NoGitDir(if ev_cwd == "" { pt_cwd() } else { ev_cwd })),
+        .Error => return .Err(.Io),
+    }
+    let config_dir = match idx_config_dir() {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let common = match resolved.common_dir {
+        .Some(c) => c.clone(),
+        .None => resolved.worktree.clone(),
+    }
+    let key = idx_sha256_prefix16(common)
+    let project_dir = std.path.join(std.path.join(config_dir.clone(), "projects"), key.clone())
+    let db_path = std.path.join(project_dir.clone(), "context.db")
+    let contain = match resolved.common_dir {
+        .Some(_) => match containment_root(resolved.clone()) {
+            .Some(c) => c,
+            .None => resolved.worktree.clone(),
+        },
+        .None => resolved.worktree.clone(),
+    }
+    .Ok(IdxProject {
+        worktree: resolved.worktree.clone(),
+        common_dir: resolved.common_dir,
+        project_key: key,
+        config_dir,
+        project_dir,
+        db_path,
+        containment_root: contain,
+        agent: eff_agent,
+    })
+}
+
+pub fn idx_project_error_line(e: IdxProjectErr) -> str {
+    match e {
+        .NoProject(kind) => "Project source ${kind} is missing. Fix: run ctx_doctor.",
+        .NoGitDir(path) => "No git repository at ${path}. Fix: run context-mode inside a git repository.",
+        .NoHome(name) => "Env var ${name} is not set. Fix: set ${name} to your home directory.",
+        .Io => idx_err_internal(),
+    }
+}
+
+// ---- store holder ----------------------------------------------------------------
+
+/// Ensure the single shared store handle is open for `db_path`. Returns None on success.
+pub fn idx_ensure_store(store: Shared<Mutex<u64>>, mut paths: Vec<str>, db_path: str) -> Option<StoreError> needs { Sqlite, std.sys.Fs, std.sys.Clock, Shim } {
+    let current = store.with_mutex({ h => h })
+    if current != 0u64 {
+        if paths.len() > 0 && paths[0] != db_path {
+            return .Some(StoreError { code: 4i64, message: "context.db differs for this server".clone(), found: 0i64 })
+        }
+        return .None
+    }
+    if paths.len() > 0 {
+        if paths[0] != db_path {
+            return .Some(StoreError { code: 4i64, message: "context.db differs for this server".clone(), found: 0i64 })
+        }
+    } else {
+        paths.push(db_path.clone())
+    }
+    match open_store(db_path) {
+        .Ok(opened) => {
+            let db = opened.with_mutex({ h => h })
+            Shared.release_mutex(move opened)
+            store.with_mutex({ mut h =>
+                let _ = std.mem.replace(mut h, db)
+            })
+            .None
+        },
+        .Err(e) => .Some(e),
+    }
+}
+
+pub fn idx_store_error_line(e: StoreError) -> str {
+    if e.code == 1i64 { idx_err_db_gone() }
+    else if e.code == 2i64 { idx_err_db_corrupt() }
+    else if e.code == 3i64 { "context.db schema is version ${e.found}, expected 9. Fix: run ctx_doctor." }
+    else { idx_err_internal() }
+}
+
+pub fn idx_write_owner(config_dir: str, project_key: str, server_id: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let dir = std.path.join(std.path.join(std.path.join(config_dir, "projects"), project_key), "owners")
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let pid = "${std.sys.Process.pid()}"
+        let pid_bytes: Vec<u8> = std.bytes.of_str(pid)
+        std.sys.Fs.write(std.path.join(dir, "${server_id}.pid"), pid_bytes)?
+    }
+    match res {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+// ---- ctx_index content -----------------------------------------------------------
+
+fn idx_error_reply(text: str) -> IndexReply {
+    IndexReply { text: text.clone(), is_error: true, sandbox_bytes: 0i64, outside_root: false }
+}
+
+fn idx_parse_args(params_raw: str) -> str {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    match raw_field(pc, "arguments") {
+        .Some(v) => if v == "null" { "{}".clone() } else { v },
+        .None => "{}".clone(),
+    }
+}
+
+fn idx_meta_raw_of(params_raw: str) -> str {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    match raw_field(pc, "_meta") {
+        .Some(v) => if v == "null" { "{}".clone() } else { v },
+        .None => "{}".clone(),
+    }
+}
+
+pub fn idx_ctx_index_content(
+    params_raw: str,
+    agent: str,
+    server_id: str,
+    forward: Vec<str>,
+    client_name: str,
+    store: Shared<Mutex<u64>>,
+    mut store_paths: Vec<str>
+) -> IndexReply needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, Shim } {
+    let args_raw = idx_parse_args(params_raw.clone())
+    let ab = std.bytes.of_str(args_raw.clone())
+    let ac = std.json.Cursor.new(ab.view_of())
+    let meta_raw = idx_meta_raw_of(params_raw.clone())
+    let session_id = session_id_of(meta_raw.clone(), agent.clone(), server_id.clone())
+    let turn = meta_turn(meta_raw.clone())
+    let call_id = meta_call_id(meta_raw.clone(), agent.clone())
+    if !pt_jc_is_obj(ac) {
+        return idx_error_reply("ctx_index: Invalid input: expected object.")
+    }
+    let has_path = pt_jc_has(ac, "path")
+    let has_content = pt_jc_has(ac, "content")
+    let has_url = pt_jc_has(ac, "url")
+    let mut_given: i64 = 0i64
+    if has_path { mut_given = mut_given + 1i64 }
+    if has_content { mut_given = mut_given + 1i64 }
+    if has_url { mut_given = mut_given + 1i64 }
+    if mut_given != 1i64 {
+        return idx_error_reply("Pass exactly one of path, content, url. Fix: drop the extra field.")
+    }
+    if has_path || has_url {
+        return idx_error_reply("Indexed 0 source(s), 0 chunk(s). path and url are not wired yet.")
+    }
+    let content = match pt_jc_str(ac, "content") {
+        .Some(v) => v,
+        .None => return idx_error_reply("ctx_index: Invalid input: expected string for content. Correct call: ctx_index({content:\"text\"})"),
+    }
+    let source_opt = pt_jc_str(ac, "source")
+    if pt_jc_has(ac, "source") && source_opt.is_none() {
+        return idx_error_reply("ctx_index: Invalid input: expected string for source. Correct call: ctx_index({content:\"text\"})")
+    }
+    let project = match idx_resolve_project(agent.clone(), meta_raw.clone(), forward, client_name) {
+        .Ok(p) => p,
+        .Err(e) => return idx_error_reply(idx_project_error_line(e)),
+    }
+    match idx_ensure_store(store, mut store_paths, project.db_path.clone()) {
+        .Some(err) => return idx_error_reply(idx_ensure_error_line(err)),
+        .None => {}
+    }
+    if !idx_write_owner(project.config_dir.clone(), project.project_key.clone(), server_id.clone()) {
+        return idx_error_reply(idx_err_internal())
+    }
+    let label = idx_user_label(match source_opt.clone() {
+        .Some(v) => v,
+        .None => "content".clone(),
+    })
+    let kind = if has_md_structure(content.clone()) { "md".clone() } else { "text".clone() }
+    let created_ms = idx_now_ms()
+    let stored = match store_text(store, session_id.clone(), project.worktree.clone(), project.agent.clone(), "content", label.clone(), created_ms, content.clone(), kind) {
+        .Ok(v) => v,
+        .Err(e) => return idx_error_reply(idx_store_error_line(e)),
+    }
+    let sandbox_bytes = idx_utf8_len(content.clone())
+    let head = "Indexed 1 source(s), ${stored.chunks} chunk(s) from "
+    let handle = idx_source_handle(stored.source_id)
+    let first = "${head}${handle}. ${idx_indexed_label_line(label.clone(), stored.source_id)}"
+    let text = idx_cap_bytes(first, IDX_OUTPUT_CAP)
+    let row = JournalRow {
+        session_id,
+        worktree: project.worktree.clone(),
+        agent: project.agent.clone(),
+        kind: "index".clone(),
+        tool: "ctx_index".clone(),
+        key: .Some(label.clone()),
+        path: .Some(label.clone()),
+        ok: 1i64,
+        bytes: sandbox_bytes,
+        body: text.clone(),
+        turn,
+        sandbox_bytes,
+        returned_bytes: idx_utf8_len(text.clone()),
+        created_ms: idx_now_ms(),
+        call_id,
+    }
+    match store_append_call(store, row) {
+        .Ok(_) => {}
+        .Err(e) => return idx_error_reply(idx_store_error_line(e)),
+    }
+    IndexReply { text, is_error: false, sandbox_bytes, outside_root: false }
+}
+
+fn idx_ensure_error_line(e: StoreError) -> str {
+    idx_store_error_line(e)
+}

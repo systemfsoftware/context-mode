@@ -585,6 +585,18 @@ fn bind_int64_checked(db: u64, stmt: u64, idx: i32, value: i64) -> Result<(), St
     if rc == 0i32 { .Ok(()) } else { .Err(sqlite_error(db, rc)) }
 }
 
+fn bind_null_checked(db: u64, stmt: u64, idx: i32) -> Result<(), StoreError> needs { Sqlite } {
+    let rc = Sqlite.bind_null(stmt, idx)
+    if rc == 0i32 { .Ok(()) } else { .Err(sqlite_error(db, rc)) }
+}
+
+fn bind_text_opt(db: u64, stmt: u64, idx: i32, value: Option<str>) -> Result<(), StoreError> needs { Sqlite } {
+    match value {
+        .Some(v) => bind_text_checked(db, stmt, idx, v),
+        .None => bind_null_checked(db, stmt, idx),
+    }
+}
+
 fn iso_time(ms: i64) -> str {
     let secs = ms / 1000i64
     let rem = ms % 1000i64
@@ -648,6 +660,80 @@ pub fn store_index_text(
         }
     }
   })
+}
+
+pub struct JournalRow {
+    pub session_id: str
+    pub worktree: str
+    pub agent: str
+    pub kind: str
+    pub tool: str
+    pub key: Option<str>
+    pub path: Option<str>
+    pub ok: i64
+    pub bytes: i64
+    pub body: str
+    pub turn: i64
+    pub sandbox_bytes: i64
+    pub returned_bytes: i64
+    pub created_ms: i64
+    pub call_id: Option<str>
+}
+
+const INSERT_JOURNAL: str = "INSERT INTO events(session_id, worktree, agent, kind, tool, key, path, ok, exit_code, bytes, body, turn, sandbox_bytes, returned_bytes, created_at, accessed_at, subagent, call_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11, ?12, ?13, ?14, ?14, NULL, ?15)"
+
+/// One ctx_* call's journal row, written in its own transaction like src/core/journal/append.ts.
+pub fn store_append_call(store: Shared<Mutex<u64>>, row: JournalRow) -> Result<i64, StoreError> needs { Sqlite } {
+    store.with_mutex({ mut h =>
+        let db = h
+        match db_exec(db, "BEGIN IMMEDIATE") {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e),
+        }
+        let result = append_call_tx(db, row)
+        match result {
+            .Ok(v) => match db_exec(db, "COMMIT") {
+                .Ok(_) => .Ok(v),
+                .Err(e) => {
+                    let _ = db_exec(db, "ROLLBACK")
+                    .Err(e)
+                }
+            },
+            .Err(e) => {
+                let _ = db_exec(db, "ROLLBACK")
+                .Err(e)
+            }
+        }
+    })
+}
+
+fn append_call_tx(db: u64, row: JournalRow) -> Result<i64, StoreError> needs { Sqlite } {
+    let stmt = db_prepare(db, INSERT_JOURNAL)?
+    bind_text_checked(db, stmt, 1i32, row.session_id.clone())?
+    bind_text_checked(db, stmt, 2i32, row.worktree.clone())?
+    bind_text_checked(db, stmt, 3i32, row.agent.clone())?
+    bind_text_checked(db, stmt, 4i32, row.kind.clone())?
+    bind_text_checked(db, stmt, 5i32, row.tool.clone())?
+    bind_text_opt(db, stmt, 6i32, row.key)?
+    bind_text_opt(db, stmt, 7i32, row.path)?
+    bind_int64_checked(db, stmt, 8i32, row.ok)?
+    bind_int64_checked(db, stmt, 9i32, row.bytes)?
+    bind_text_checked(db, stmt, 10i32, row.body.clone())?
+    bind_int64_checked(db, stmt, 11i32, row.turn)?
+    bind_int64_checked(db, stmt, 12i32, row.sandbox_bytes)?
+    bind_int64_checked(db, stmt, 13i32, row.returned_bytes)?
+    bind_int64_checked(db, stmt, 14i32, row.created_ms)?
+    bind_text_opt(db, stmt, 15i32, row.call_id)?
+    let rc = Sqlite.step(stmt)
+    if rc != SQLITE_DONE {
+        let err = sqlite_error(db, rc)
+        stmt_finalize(stmt)
+        return .Err(err)
+    }
+    let seq = Sqlite.last_insert_rowid(db)
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(db, frc)) }
+    .Ok(seq)
 }
 
 pub struct StoredSource {

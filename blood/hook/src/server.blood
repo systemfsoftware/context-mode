@@ -71,7 +71,7 @@ pub fn session_id_of(meta_raw: str, agent: str, server_id: str) -> str needs { s
     "mcp:$server_id"
 }
 
-fn meta_turn(meta_raw: str) -> i64 {
+pub fn meta_turn(meta_raw: str) -> i64 {
     let bytes = std.bytes.of_str(meta_raw)
     let c = std.json.Cursor.new(bytes.view_of())
     match i64_field(c, "turn") {
@@ -80,7 +80,7 @@ fn meta_turn(meta_raw: str) -> i64 {
     }
 }
 
-fn meta_call_id(meta_raw: str, agent: str) -> Option<str> {
+pub fn meta_call_id(meta_raw: str, agent: str) -> Option<str> {
     if agent != "claude-code" {
         return .None
     }
@@ -198,6 +198,34 @@ fn inject_session_id(params_raw: str, sid: str) -> str {
     }
 }
 
+const CAPS_JSON: str = "{\"experimental\":{\"codex/sandbox-state-meta\":{}},\"tools\":{\"listChanged\":true}}"
+const SERVER_INFO_JSON: str = "{\"name\":\"context-mode\",\"version\":\"dev\"}"
+const SERVER_INFO_META_JSON: str = "{\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"context-mode\",\"version\":\"dev\"}}}"
+
+fn params_is_modern(params_raw: str) -> bool {
+    let bytes = std.bytes.of_str(params_raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    match pt_jc_field(c, "_meta") {
+        .Some(meta) => match pt_jc_field(meta, "io.modelcontextprotocol/protocolVersion") {
+            .Some(v) => pt_jc_as_str(v) is .Some(_),
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+fn client_name_of(client_raw: str) -> str {
+    if client_raw == "null" || client_raw == "" {
+        return "".clone()
+    }
+    let bytes = std.bytes.of_str(client_raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    match str_field(c, "name") {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+}
+
 fn handle_initialize(lock: Shared<Mutex<u64>>, id_raw: str, params_raw: str, mut state: Vec<str>) -> () needs { std.sys.Stdio } {
     let bytes = std.bytes.of_str(params_raw)
     let c = std.json.Cursor.new(bytes.view_of())
@@ -209,19 +237,62 @@ fn handle_initialize(lock: Shared<Mutex<u64>>, id_raw: str, params_raw: str, mut
         .Some(v) => v,
         .None => "null".clone(),
     }
+    let cname = client_name_of(client_raw.clone())
     let _ = std.mem.replace(mut state[0], proto.clone())
     let _ = std.mem.replace(mut state[1], client_raw)
     let _ = std.mem.replace(mut state[2], params_raw.clone())
-    let result = "{\"protocolVersion\":${quote_json(proto)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"context-mode\",\"version\":\"dev\"},\"instructions\":\"\"}"
+    let _ = std.mem.replace(mut state[3], cname)
+    let result = "{\"protocolVersion\":${quote_json(proto)},\"capabilities\":${CAPS_JSON},\"serverInfo\":${SERVER_INFO_JSON},\"instructions\":${quote_json(INSTRUCTIONS)}}"
     write_json_line(lock, "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result}")
 }
 
-fn handle_tools_call(id_raw: str, params_raw: str, agent: str, server_id: str, state: Vec<str>, ctl: std.sync.Sink<str>) -> () needs { std.sys.Env } {
+fn handle_server_discover(lock: Shared<Mutex<u64>>, id_raw: str) -> () needs { std.sys.Stdio } {
+    let result = "{\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":${CAPS_JSON},\"instructions\":${quote_json(INSTRUCTIONS)},\"resultType\":\"complete\",\"ttlMs\":3600000,\"cacheScope\":\"public\",${SERVER_INFO_META_JSON}}"
+    write_json_line(lock, "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result}")
+}
+
+fn handle_tools_list(lock: Shared<Mutex<u64>>, id_raw: str, params_raw: str) -> () needs { std.sys.Stdio } {
+    let result = if params_is_modern(params_raw.clone()) {
+        "{\"tools\":${TOOLS_JSON},\"resultType\":\"complete\",\"ttlMs\":3600000,\"cacheScope\":\"public\",${SERVER_INFO_META_JSON}}"
+    } else {
+        "{\"tools\":${TOOLS_JSON}}"
+    }
+    write_json_line(lock, "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result}")
+}
+
+fn handle_tools_call(
+    lock: Shared<Mutex<u64>>,
+    id_raw: str,
+    params_raw: str,
+    agent: str,
+    server_id: str,
+    state: Vec<str>,
+    ctl: std.sync.Sink<str>,
+    store: Shared<Mutex<u64>>,
+    mut store_paths: Vec<str>,
+    forward: Vec<str>
+) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, Shim, Sqlite } {
     let bytes = std.bytes.of_str(params_raw)
     let c = std.json.Cursor.new(bytes.view_of())
     let meta_raw = match raw_field(c, "_meta") {
         .Some(v) => v,
         .None => "null".clone(),
+    }
+    let name = match str_field(c, "name") {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    if name == "ctx_index" {
+        let modern = params_is_modern(params_raw.clone())
+        let reply = idx_ctx_index_content(params_raw.clone(), agent, server_id, clone_strs(forward), state[3].clone(), store, mut store_paths)
+        let is_err = if reply.is_error { "true" } else { "false" }
+        let result = if modern {
+            "{\"content\":[{\"type\":\"text\",\"text\":${quote_json(reply.text)}}],\"isError\":${is_err},\"resultType\":\"complete\",${SERVER_INFO_META_JSON}}"
+        } else {
+            "{\"content\":[{\"type\":\"text\",\"text\":${quote_json(reply.text)}}],\"isError\":${is_err}}"
+        }
+        write_json_line(lock, "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result}")
+        return
     }
     let sid = session_id_of(meta_raw, agent, server_id)
     let params_with_session = inject_session_id(params_raw, sid)
@@ -247,7 +318,7 @@ fn handle_host_reply(ctl: std.sync.Sink<str>, line: [u8]) -> () {
     }
 }
 
-priv fn handle_request(lock: Shared<Mutex<u64>>, ctl: std.sync.Sink<str>, agent: str, server_id: str, mut state: Vec<str>, msg: McpMessage, line: [u8]) -> () needs { std.sys.Stdio, std.sys.Env } {
+priv fn handle_request(lock: Shared<Mutex<u64>>, ctl: std.sync.Sink<str>, agent: str, server_id: str, mut state: Vec<str>, msg: McpMessage, line: [u8], store: Shared<Mutex<u64>>, mut store_paths: Vec<str>, forward: Vec<str>) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, Shim, Sqlite } {
     if !msg.has_method {
         if msg.has_id {
             handle_host_reply(ctl, line)
@@ -273,20 +344,29 @@ priv fn handle_request(lock: Shared<Mutex<u64>>, ctl: std.sync.Sink<str>, agent:
     if msg.method == "notifications/initialized" || !msg.has_id {
         return
     }
+    if msg.method == "server/discover" {
+        if msg.has_id {
+            handle_server_discover(lock, msg.id_raw)
+        }
+        return
+    }
     if msg.method == "tools/list" {
-        let line_out = "{\"kind\":\"mcp\",\"hostIdRaw\":${msg.id_raw},\"method\":\"tools/list\",\"params\":${msg.params_raw},\"initParams\":${state[2].clone()}}"
-        let _ = ctl.try_send(line_out)
+        if msg.has_id {
+            handle_tools_list(lock, msg.id_raw, msg.params_raw)
+        }
         return
     }
     if msg.method == "tools/call" {
-        handle_tools_call(msg.id_raw, msg.params_raw, agent, server_id, state, ctl)
+        handle_tools_call(lock, msg.id_raw, msg.params_raw, agent, server_id, state, ctl, store, mut store_paths, forward)
         return
     }
     emit_error(lock, msg.id_raw, -32601, "Method not found")
 }
 
-priv fn stdin_loop(ctl: std.sync.Sink<str>, lock: Shared<Mutex<u64>>, agent: str, server_id: str) -> () needs { std.sys.Stdio, std.sys.Env } {
-    let state: Vec<str> = ["2024-11-05".clone(), "null".clone(), "null".clone()]
+priv fn stdin_loop(ctl: std.sync.Sink<str>, lock: Shared<Mutex<u64>>, agent: str, server_id: str, forward: Vec<str>) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, Shim, Sqlite } {
+    let state: Vec<str> = ["2024-11-05".clone(), "null".clone(), "null".clone(), "".clone()]
+    let store_holder = Shared.new_mutex<u64>(0)
+    let store_paths: Vec<str> = []
     let pending = std.bytes.Bytes.new()
     let chunk = std.bytes.Bytes.with_capacity(65536)
     loop {
@@ -310,7 +390,7 @@ priv fn stdin_loop(ctl: std.sync.Sink<str>, lock: Shared<Mutex<u64>>, agent: str
                                 write_json_line(lock, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}")
                             }
                         }
-                        .Some(msg) => handle_request(lock, ctl, agent, server_id, mut state, msg, line),
+                        .Some(msg) => handle_request(lock, ctl, agent, server_id, mut state, msg, line, store_holder, mut store_paths, clone_strs(forward.clone())),
                     }
                     let rest_len = pending.len() - (nl + 1)
                     if rest_len == 0 {
@@ -329,6 +409,11 @@ priv fn stdin_loop(ctl: std.sync.Sink<str>, lock: Shared<Mutex<u64>>, agent: str
     if !std.sys.Stdio.is_tty(0) {
         let _ = ctl.try_send("{\"kind\":\"shutdown\"}")
     }
+    let db = store_holder.with_mutex({ h => h })
+    if db != 0u64 {
+        let _ = Sqlite.close(db)
+    }
+    Shared.release_mutex(move store_holder)
 }
 
 // ---- child MCP client manager ---------------------------------------------------------------------
@@ -749,9 +834,14 @@ fn server_script_beside_binary() -> Option<str> needs { std.sys.Process } {
     .Some(std.path.join(parent, "server.mjs"))
 }
 
-pub fn server_main(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Shim, std.tasks.Tasks } {
+pub fn server_main(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Shim, Sqlite, std.tasks.Tasks } {
     let server_id = new_uuid()
     let parsed = parse_args(args)
+    let agent = if parsed.agent == "" && env_nonempty("CLAUDE_PROJECT_DIR") is .Some(_) {
+        "claude-code".clone()
+    } else {
+        parsed.agent.clone()
+    }
     let script = match server_script_beside_binary() {
         .Some(p) => p,
         .None => "server.mjs".clone(),
@@ -768,7 +858,7 @@ pub fn server_main(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
             let t = fork { child_manager(rx.share(), ol.share()) }
             let sink = ctl_sink.share()
             let lock = out_lock.share()
-            stdin_loop(sink, lock, parsed.agent.clone(), server_id.clone())
+            stdin_loop(sink, lock, agent.clone(), server_id.clone(), clone_strs(parsed.forward.clone()))
             sink.release()
             Shared.release_mutex(move lock)
             let _ = t.join_ok()
