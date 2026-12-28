@@ -12,6 +12,7 @@ const HF_CLAUDE_TMP_DEFAULT: str = "/tmp"
 const HF_CLAUDE_USER_PREFIX: str = "claude-"
 const HF_SCRATCHPAD_DIR: str = "scratchpad"
 const HF_FILE_PREFIX: str = "file:"
+const HF_ROOT_URI_PREFIX: str = "file://"
 
 /// Internal job parameter carrying host-granted roots the server resolved itself (Claude Code scratchpad).
 pub const HOST_ROOTS_FIELD: str = "_cm_host_roots"
@@ -81,6 +82,10 @@ pub fn host_input_roots_present(params_raw: str) -> bool {
     }
     if !pt_jc_is_obj(entry) {
         return false
+    }
+    match pt_jc_str(entry, "action".clone()) {
+        .Some(a) => if a == "accept" || a == "decline" || a == "cancel" { return false },
+        .None => {}
     }
     match pt_jc_field(entry, "roots".clone()) {
         .Some(v) => pt_jc_is_arr(v),
@@ -264,6 +269,7 @@ fn hf_percent_decode_path(path: str) -> Option<str> {
 }
 
 fn hf_normalize_url_path(path: str) -> str {
+    let trailing_slash = path.len() > 1u64 && path.ends_with("/")
     let parts = pt_components(path)
     let stack: Vec<str> = []
     let i: u64 = 0u64
@@ -293,7 +299,10 @@ fn hf_normalize_url_path(path: str) -> str {
         out.push_str(stack[j].clone())
         j = j + 1u64
     }
-    if parts.len() > 0u64 && parts[parts.len() - 1u64] == ".." && out.len() > 1u64 {
+    if parts.len() > 0u64 && parts[parts.len() - 1u64] == ".." && out.len() > 1u64 && !trailing_slash {
+        out.push_byte('/')
+    }
+    if trailing_slash && out.len() > 1u64 {
         out.push_byte('/')
     }
     out.to_str() ?? "/"
@@ -374,7 +383,11 @@ pub fn host_scratchpad_of(agent: str, meta_raw: str) -> Option<str> needs { std.
     let meta_bytes = std.bytes.of_str(meta_raw)
     let meta_c = std.json.Cursor.new(meta_bytes.view_of())
     let from_meta: Option<str> = pt_jc_str(meta_c, HF_CLAUDE_SESSION_META.clone())
-    let sid = match from_meta {
+    let meta_sid: Option<str> = match from_meta {
+        .Some(v) => if v == "" { .None } else { .Some(v) },
+        .None => .None,
+    }
+    let sid = match meta_sid {
         .Some(v) => v,
         .None => match std.sys.Env.var("CLAUDE_CODE_SESSION_ID".clone()) {
             .Some(v) => if v == "" { return .None } else { v },
@@ -409,12 +422,18 @@ pub fn host_scratchpad_of(agent: str, meta_raw: str) -> Option<str> needs { std.
     .None
 }
 
-/// The first file root in a `roots/list` result, as a path; None on error, malformed result or no file root.
+/// The old server's SDK validates the whole `roots/list` result (RootSchema: uri starts
+/// with `file://`, optional string name, optional object _meta) before the first root is used.
+/// One invalid entry rejects the whole answer.
 pub fn host_workspace_from_roots_result(result_raw: str) -> Option<str> {
     let bytes = std.bytes.of_str(result_raw)
     let c = std.json.Cursor.new(bytes.view_of())
     if !pt_jc_is_obj(c) {
         return .None
+    }
+    match pt_jc_field(c, "_meta".clone()) {
+        .Some(m) => if !pt_jc_is_obj(m) { return .None },
+        .None => {}
     }
     let roots = match pt_jc_field(c, "roots".clone()) {
         .Some(r) => r,
@@ -423,6 +442,7 @@ pub fn host_workspace_from_roots_result(result_raw: str) -> Option<str> {
     if !pt_jc_is_arr(roots) {
         return .None
     }
+    let first_uri: Option<str> = .None
     let i: u64 = 0u64
     while pt_jc_at(roots, i) is .Some(item) {
         if !pt_jc_is_obj(item) {
@@ -432,12 +452,27 @@ pub fn host_workspace_from_roots_result(result_raw: str) -> Option<str> {
             .Some(v) => v,
             .None => return .None,
         }
-        if uri.starts_with(HF_FILE_PREFIX.clone()) {
-            return host_file_url_to_path(uri)
+        if !uri.starts_with(HF_ROOT_URI_PREFIX.clone()) {
+            return .None
+        }
+        match pt_jc_field(item, "name".clone()) {
+            .Some(name) => if pt_jc_as_str(name).is_none() { return .None },
+            .None => {}
+        }
+        match pt_jc_field(item, "_meta".clone()) {
+            .Some(m) => if !pt_jc_is_obj(m) { return .None },
+            .None => {}
+        }
+        match first_uri {
+            .Some(_) => {}
+            .None => { let _ = std.mem.replace(mut first_uri, .Some(uri)); }
         }
         i = i + 1u64
     }
-    .None
+    match first_uri {
+        .Some(u) => host_file_url_to_path(u),
+        .None => .None,
+    }
 }
 
 /// Extract the first file root path from a host JSON-RPC response line.
