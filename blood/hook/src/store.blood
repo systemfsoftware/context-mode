@@ -1339,15 +1339,25 @@ pub struct HookRow {
     pub exit_code: Option<i64>
     pub bytes: i64
     pub body: str
-    pub turn: i64
+    pub turn: f64
     pub sandbox_bytes: i64
     pub returned_bytes: i64
     pub subagent: Option<str>
     pub call_id: Option<str>
 }
 
-const INSERT_HOOK_ROW: str = "INSERT INTO events(session_id, worktree, agent, kind, tool, key, path, ok, exit_code, bytes, body, turn, sandbox_bytes, returned_bytes, created_at, accessed_at, subagent, call_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15, ?16, ?17)"
-const INSERT_HOOK_ROW_COST: str = "INSERT OR IGNORE INTO events(session_id, worktree, agent, kind, tool, key, path, ok, exit_code, bytes, body, turn, sandbox_bytes, returned_bytes, created_at, accessed_at, subagent, call_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15, ?16, ?17)"
+const INSERT_HOOK_ROW: str = "INSERT INTO events(session_id, worktree, agent, kind, tool, key, path, ok, exit_code, bytes, body, turn, sandbox_bytes, returned_bytes, created_at, accessed_at, subagent, call_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, CASE WHEN typeof(?12) = 'text' THEN CAST(?12 AS REAL) ELSE ?12 END, ?13, ?14, ?15, ?15, ?16, ?17)"
+const INSERT_HOOK_ROW_COST: str = "INSERT OR IGNORE INTO events(session_id, worktree, agent, kind, tool, key, path, ok, exit_code, bytes, body, turn, sandbox_bytes, returned_bytes, created_at, accessed_at, subagent, call_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, CASE WHEN typeof(?12) = 'text' THEN CAST(?12 AS REAL) ELSE ?12 END, ?13, ?14, ?15, ?15, ?16, ?17)"
+
+fn bind_hook_turn(db: u64, stmt: u64, idx: i32, turn: f64) -> Result<(), StoreError> needs { Sqlite } {
+    let i = turn.to_i64()
+    let back = i.to_f64()
+    if back == turn && turn >= -9007199254740992.0 && turn <= 9007199254740992.0 {
+        bind_int64_checked(db, stmt, idx, i)
+    } else {
+        bind_text_checked(db, stmt, idx, pt_f64_to_str(turn))
+    }
+}
 
 fn append_hook_row_tx(db: u64, row: HookRow, at: i64) -> Result<i64, StoreError> needs { Sqlite } {
     let is_cost = row.kind == "cost"
@@ -1408,7 +1418,7 @@ fn append_hook_row_tx(db: u64, row: HookRow, at: i64) -> Result<i64, StoreError>
         stmt_finalize(stmt)
         return .Err(e11)
     }
-    let bound = bind_int64_checked(db, stmt, 12i32, row.turn)
+    let bound = bind_hook_turn(db, stmt, 12i32, row.turn)
     if bound is .Err(e12) {
         stmt_finalize(stmt)
         return .Err(e12)
@@ -1449,13 +1459,13 @@ fn append_hook_row_tx(db: u64, row: HookRow, at: i64) -> Result<i64, StoreError>
     let frc = Sqlite.finalize(stmt)
     if frc != 0i32 { return .Err(sqlite_error(db, frc)) }
     if is_cost && changes == 0i64 {
-        let q = db_prepare(db, "SELECT seq FROM events WHERE kind = 'cost' AND session_id = ?1 AND turn = ?2")?
+        let q = db_prepare(db, "SELECT seq FROM events WHERE kind = 'cost' AND session_id = ?1 AND turn = CASE WHEN typeof(?2) = 'text' THEN CAST(?2 AS REAL) ELSE ?2 END")?
         let b1 = bind_text_checked(db, q, 1i32, row.session_id.clone())
         if b1 is .Err(e18) {
             stmt_finalize(q)
             return .Err(e18)
         }
-        let b2 = bind_int64_checked(db, q, 2i32, row.turn)
+        let b2 = bind_hook_turn(db, q, 2i32, row.turn)
         if b2 is .Err(e19) {
             stmt_finalize(q)
             return .Err(e19)
@@ -1472,6 +1482,10 @@ fn append_hook_row_tx(db: u64, row: HookRow, at: i64) -> Result<i64, StoreError>
         return .Ok(kept)
     }
     .Ok(seq)
+}
+
+pub fn store_append_hook_row_in_tx(store: u64, row: HookRow, at: i64) -> Result<i64, StoreError> needs { Sqlite } {
+    append_hook_row_tx(store, row, at)
 }
 
 pub fn store_append_hook_row(store: u64, row: HookRow, at: i64) -> Result<i64, StoreError> needs { Sqlite } {
@@ -1495,35 +1509,85 @@ pub fn store_append_hook_row(store: u64, row: HookRow, at: i64) -> Result<i64, S
     }
 }
 
+fn tag_subagent_tx(store: u64, call_id: str, agent: str, subagent: str) -> Result<i64, StoreError> needs { Sqlite } {
+    let stmt = db_prepare(store, "UPDATE events SET subagent = ?1 WHERE call_id = ?2 AND agent = ?3 AND subagent IS NULL")?
+    match bind_text_checked(store, stmt, 1i32, subagent) {
+        .Ok(_) => {}
+        .Err(e) => {
+            stmt_finalize(stmt)
+            return .Err(e)
+        }
+    }
+    match bind_text_checked(store, stmt, 2i32, call_id) {
+        .Ok(_) => {}
+        .Err(e) => {
+            stmt_finalize(stmt)
+            return .Err(e)
+        }
+    }
+    match bind_text_checked(store, stmt, 3i32, agent) {
+        .Ok(_) => {}
+        .Err(e) => {
+            stmt_finalize(stmt)
+            return .Err(e)
+        }
+    }
+    let rc = Sqlite.step(stmt)
+    if rc != SQLITE_DONE {
+        let err = sqlite_error(store, rc)
+        stmt_finalize(stmt)
+        return .Err(err)
+    }
+    let changes = Sqlite.changes(store)
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(store, frc)) }
+    .Ok(changes)
+}
+
+pub fn store_tag_subagent_in_tx(store: u64, call_id: str, agent: str, subagent: str) -> Result<i64, StoreError> needs { Sqlite } {
+    tag_subagent_tx(store, call_id, agent, subagent)
+}
+
 pub fn store_tag_subagent(store: u64, call_id: str, agent: str, subagent: str) -> Result<i64, StoreError> needs { Sqlite } {
     match store_tx_begin(store) {
         .Ok(_) => {}
         .Err(e) => return .Err(e),
     }
-    let stmt = match db_prepare(store, "UPDATE events SET subagent = ?1 WHERE call_id = ?2 AND agent = ?3 AND subagent IS NULL") {
+    let result = tag_subagent_tx(store, call_id, agent, subagent)
+    match result {
+        .Ok(v) => match store_tx_commit(store) {
+            .Ok(_) => .Ok(v),
+            .Err(e) => {
+                let _ = store_tx_rollback(store)
+                .Err(e)
+            }
+        },
+        .Err(e) => {
+            let _ = store_tx_rollback(store)
+            .Err(e)
+        }
+    }
+}
+
+pub fn store_meta_delete(store: u64, key: str) -> Result<(), StoreError> needs { Sqlite } {
+    match store_tx_begin(store) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    let stmt = match db_prepare(store, "DELETE FROM meta WHERE key = ?1") {
         .Ok(s) => s,
         .Err(e) => {
             let _ = store_tx_rollback(store)
             return .Err(e)
         }
     }
-    let b1 = bind_text_checked(store, stmt, 1i32, subagent)
-    if b1 is .Err(e1) {
-        stmt_finalize(stmt)
-        let _ = store_tx_rollback(store)
-        return .Err(e1)
-    }
-    let b2 = bind_text_checked(store, stmt, 2i32, call_id)
-    if b2 is .Err(e2) {
-        stmt_finalize(stmt)
-        let _ = store_tx_rollback(store)
-        return .Err(e2)
-    }
-    let b3 = bind_text_checked(store, stmt, 3i32, agent)
-    if b3 is .Err(e3) {
-        stmt_finalize(stmt)
-        let _ = store_tx_rollback(store)
-        return .Err(e3)
+    match bind_text_checked(store, stmt, 1i32, key) {
+        .Ok(_) => {}
+        .Err(e) => {
+            stmt_finalize(stmt)
+            let _ = store_tx_rollback(store)
+            return .Err(e)
+        }
     }
     let rc = Sqlite.step(stmt)
     if rc != SQLITE_DONE {
@@ -1532,17 +1596,452 @@ pub fn store_tag_subagent(store: u64, call_id: str, agent: str, subagent: str) -
         let _ = store_tx_rollback(store)
         return .Err(err)
     }
-    let changes = Sqlite.changes(store)
     let frc = Sqlite.finalize(stmt)
     if frc != 0i32 {
         let _ = store_tx_rollback(store)
         return .Err(sqlite_error(store, frc))
     }
     match store_tx_commit(store) {
-        .Ok(_) => .Ok(changes),
+        .Ok(_) => .Ok(()),
         .Err(e) => {
             let _ = store_tx_rollback(store)
             .Err(e)
         }
     }
+}
+
+pub fn store_spool_marker_get(store: u64, name: str) -> Result<bool, StoreError> needs { Sqlite } {
+    let key = "spool_done:${name}"
+    let stmt = db_prepare(store, "SELECT 1 FROM meta WHERE key = ?1 LIMIT 1")?
+    match bind_text_checked(store, stmt, 1i32, key) {
+        .Ok(_) => {}
+        .Err(e) => {
+            stmt_finalize(stmt)
+            return .Err(e)
+        }
+    }
+    let rc = Sqlite.step(stmt)
+    if rc == SQLITE_ROW {
+        let frc = Sqlite.finalize(stmt)
+        if frc != 0i32 { return .Err(sqlite_error(store, frc)) }
+        return .Ok(true)
+    }
+    if rc == SQLITE_DONE {
+        let frc = Sqlite.finalize(stmt)
+        if frc != 0i32 { return .Err(sqlite_error(store, frc)) }
+        return .Ok(false)
+    }
+    let err = sqlite_error(store, rc)
+    stmt_finalize(stmt)
+    .Err(err)
+}
+
+pub fn store_spool_marker_put_tx(store: u64, name: str) -> Result<(), StoreError> needs { Sqlite } {
+    store_meta_put_tx(store, "spool_done:${name}", "1")
+}
+
+pub fn store_spool_marker_keys(store: u64) -> Result<Vec<str>, StoreError> needs { Sqlite } {
+    let out: Vec<str> = []
+    let stmt = db_prepare(store, "SELECT key FROM meta WHERE key >= 'spool_done:' AND key < 'spool_done;' ORDER BY key")?
+    loop {
+        let rc = Sqlite.step(stmt)
+        if rc == SQLITE_ROW {
+            out.push(column_text_string(stmt, 0i32))
+        } else if rc == SQLITE_DONE {
+            break
+        } else {
+            let err = sqlite_error(store, rc)
+            stmt_finalize(stmt)
+            return .Err(err)
+        }
+    }
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(store, frc)) }
+    .Ok(out)
+}
+
+// ---------- Spool src op ----------
+
+struct HookUnit {
+    ord: i64
+    body: str
+}
+
+struct HookUnitStack {
+    indent: i64
+    line: str
+    bytes: i64
+}
+
+fn hook_build_units(text: str) -> Vec<HookUnit> {
+    let out: Vec<HookUnit> = []
+    let bs = std.bytes.of_str(text.clone())
+    let n = bs.len()
+    let lines: Vec<str> = []
+    let mut_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if bs[i] == '\n' {
+            lines.push(text[mut_start..i].clone())
+            mut_start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    lines.push(text[mut_start..n].clone())
+    let stack: Vec<HookUnitStack> = []
+    let mut_left = 8i64 * n.to_i64()
+    let li: u64 = 0u64
+    while li < lines.len() {
+        let raw = lines[li].clone()
+        let line = if raw.ends_with("\r") {
+            raw[0u64..raw.len() - 1u64].clone()
+        } else {
+            raw.clone()
+        }
+        let mut_indent: u64 = 0u64
+        while mut_indent < line.len() && (line.byte(mut_indent) == ' ' || line.byte(mut_indent) == '\t') {
+            mut_indent = mut_indent + 1u64
+        }
+        let indent = mut_indent.to_i64()
+        if indent == line.len().to_i64() {
+            li = li + 1u64
+            continue
+        }
+        while stack.len() > 0u64 {
+            if stack[stack.len() - 1u64].indent < indent {
+                break
+            }
+            let popped: bool = try {
+                let _ = stack.pop()?;
+                true
+            } catch {
+                std.NotFound { .. } => false,
+            }
+            let _ = popped
+        }
+        let bytes = std.bytes.of_str(line.clone()).len().to_i64()
+        let mut_size = bytes
+        let mut_from = stack.len()
+        while mut_from > 0u64 {
+            let add = stack[mut_from - 1u64].bytes + 1i64
+            if mut_size + add > 2048i64 || mut_size - bytes + add > mut_left {
+                break
+            }
+            mut_size = mut_size + add
+            mut_from = mut_from - 1u64
+        }
+        mut_left = mut_left - (mut_size - bytes)
+        let bb = std.bytes.Bytes.new()
+        let j: u64 = mut_from
+        while j < stack.len() {
+            if j > mut_from {
+                bb.push_byte('\n')
+            }
+            bb.push_str(stack[j].line.clone())
+            j = j + 1u64
+        }
+        if mut_from < stack.len() {
+            bb.push_byte('\n')
+        }
+        bb.push_str(line.clone())
+        out.push(HookUnit { ord: li.to_i64(), body: bb.to_str() ?? "" })
+        stack.push(HookUnitStack { indent: indent, line: line.clone(), bytes: bytes })
+        li = li + 1u64
+    }
+    out
+}
+
+fn hook_source_exists(db: u64, id: i64) -> Result<bool, StoreError> needs { Sqlite } {
+    let stmt = db_prepare(db, "SELECT 1 FROM sources WHERE id = ?1 LIMIT 1")?
+    match bind_int64_checked(db, stmt, 1i32, id) {
+        .Ok(_) => {}
+        .Err(e) => {
+            stmt_finalize(stmt)
+            return .Err(e)
+        }
+    }
+    let rc = Sqlite.step(stmt)
+    if rc == SQLITE_ROW {
+        let frc = Sqlite.finalize(stmt)
+        if frc != 0i32 { return .Err(sqlite_error(db, frc)) }
+        return .Ok(true)
+    }
+    if rc == SQLITE_DONE {
+        let frc = Sqlite.finalize(stmt)
+        if frc != 0i32 { return .Err(sqlite_error(db, frc)) }
+        return .Ok(false)
+    }
+    let err = sqlite_error(db, rc)
+    stmt_finalize(stmt)
+    .Err(err)
+}
+
+fn hook_delete_chunks_tx(db: u64, id: i64) -> Result<(), StoreError> needs { Sqlite } {
+    let _ = db_exec_int(db, "INSERT INTO chunks_tri(chunks_tri, rowid, body, title) SELECT 'delete', rowid, body, title FROM chunks WHERE source_id = ?1", id)?
+    let _ = db_exec_int(db, "DELETE FROM line_units WHERE source_id = ?1", id)?
+    let _ = db_exec_int(db, "UPDATE sources SET unit_lo = NULL, unit_hi = NULL WHERE id = ?1", id)?
+    let _ = db_exec_int(db, "DELETE FROM chunks WHERE source_id = ?1", id)?
+    .Ok(())
+}
+
+fn hook_insert_source_row_tx(
+    db: u64,
+    session_id: str,
+    worktree: str,
+    agent: str,
+    kind: str,
+    label: str,
+    created_ms: i64,
+    bytes_total: i64,
+    chunk_count: i64
+) -> Result<i64, StoreError> needs { Sqlite } {
+    let stmt = db_prepare(db, INSERT_SOURCE)?
+    let created_at = iso_time(created_ms)
+    match bind_text_checked(db, stmt, 1i32, session_id.clone()) {
+        .Ok(_) => {}
+        .Err(e) => { stmt_finalize(stmt); return .Err(e) }
+    }
+    match bind_text_checked(db, stmt, 2i32, worktree.clone()) {
+        .Ok(_) => {}
+        .Err(e) => { stmt_finalize(stmt); return .Err(e) }
+    }
+    match bind_text_checked(db, stmt, 3i32, agent.clone()) {
+        .Ok(_) => {}
+        .Err(e) => { stmt_finalize(stmt); return .Err(e) }
+    }
+    match bind_text_checked(db, stmt, 4i32, kind.clone()) {
+        .Ok(_) => {}
+        .Err(e) => { stmt_finalize(stmt); return .Err(e) }
+    }
+    match bind_text_checked(db, stmt, 5i32, label.clone()) {
+        .Ok(_) => {}
+        .Err(e) => { stmt_finalize(stmt); return .Err(e) }
+    }
+    match bind_int64_checked(db, stmt, 6i32, bytes_total) {
+        .Ok(_) => {}
+        .Err(e) => { stmt_finalize(stmt); return .Err(e) }
+    }
+    match bind_int64_checked(db, stmt, 7i32, chunk_count) {
+        .Ok(_) => {}
+        .Err(e) => { stmt_finalize(stmt); return .Err(e) }
+    }
+    match bind_int64_checked(db, stmt, 8i32, created_ms) {
+        .Ok(_) => {}
+        .Err(e) => { stmt_finalize(stmt); return .Err(e) }
+    }
+    match bind_text_checked(db, stmt, 9i32, created_at) {
+        .Ok(_) => {}
+        .Err(e) => { stmt_finalize(stmt); return .Err(e) }
+    }
+    match bind_int64_checked(db, stmt, 10i32, created_ms) {
+        .Ok(_) => {}
+        .Err(e) => { stmt_finalize(stmt); return .Err(e) }
+    }
+    let rc = Sqlite.step(stmt)
+    if rc != SQLITE_ROW {
+        let err = sqlite_error(db, rc)
+        stmt_finalize(stmt)
+        return .Err(err)
+    }
+    let id = Sqlite.column_int64(stmt, 0i32)
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(db, frc)) }
+    .Ok(id)
+}
+
+fn hook_insert_chunks_tx(
+    db: u64,
+    source_id: i64,
+    session_id: str,
+    worktree: str,
+    agent: str,
+    chunks: Vec<StoreChunk>
+) -> Result<(), StoreError> needs { Sqlite } {
+    if chunks.len() == 0u64 { return .Ok(()) }
+    let chunk_stmt = db_prepare(db, INSERT_CHUNK)?
+    let tri_stmt = match db_prepare(db, INSERT_TRI) {
+        .Ok(s) => s,
+        .Err(e) => {
+            stmt_finalize(chunk_stmt)
+            return .Err(e)
+        }
+    }
+    let i: u64 = 0u64
+    while i < chunks.len() {
+        let ord = chunks[i].ord
+        let body = chunks[i].body.clone()
+        let title = chunks[i].title.clone()
+        if bind_int64_checked(db, chunk_stmt, 1i32, source_id) is .Err(e1) {
+            stmt_finalize(chunk_stmt)
+            stmt_finalize(tri_stmt)
+            return .Err(e1)
+        }
+        if bind_text_checked(db, chunk_stmt, 2i32, session_id.clone()) is .Err(e2) {
+            stmt_finalize(chunk_stmt)
+            stmt_finalize(tri_stmt)
+            return .Err(e2)
+        }
+        if bind_text_checked(db, chunk_stmt, 3i32, worktree.clone()) is .Err(e3) {
+            stmt_finalize(chunk_stmt)
+            stmt_finalize(tri_stmt)
+            return .Err(e3)
+        }
+        if bind_text_checked(db, chunk_stmt, 4i32, agent.clone()) is .Err(e4) {
+            stmt_finalize(chunk_stmt)
+            stmt_finalize(tri_stmt)
+            return .Err(e4)
+        }
+        if bind_int64_checked(db, chunk_stmt, 5i32, ord) is .Err(e5) {
+            stmt_finalize(chunk_stmt)
+            stmt_finalize(tri_stmt)
+            return .Err(e5)
+        }
+        if bind_text_checked(db, chunk_stmt, 6i32, body.clone()) is .Err(e6) {
+            stmt_finalize(chunk_stmt)
+            stmt_finalize(tri_stmt)
+            return .Err(e6)
+        }
+        if bind_text_checked(db, chunk_stmt, 7i32, title.clone()) is .Err(e7) {
+            stmt_finalize(chunk_stmt)
+            stmt_finalize(tri_stmt)
+            return .Err(e7)
+        }
+        let crc = Sqlite.step(chunk_stmt)
+        if crc != SQLITE_DONE {
+            let err = sqlite_error(db, crc)
+            stmt_finalize(chunk_stmt)
+            stmt_finalize(tri_stmt)
+            return .Err(err)
+        }
+        let rowid = Sqlite.last_insert_rowid(db)
+        let _ = Sqlite.reset(chunk_stmt)
+        if bind_int64_checked(db, tri_stmt, 1i32, rowid) is .Err(e8) {
+            stmt_finalize(chunk_stmt)
+            stmt_finalize(tri_stmt)
+            return .Err(e8)
+        }
+        if bind_text_checked(db, tri_stmt, 2i32, body) is .Err(e9) {
+            stmt_finalize(chunk_stmt)
+            stmt_finalize(tri_stmt)
+            return .Err(e9)
+        }
+        if bind_text_checked(db, tri_stmt, 3i32, title) is .Err(e10) {
+            stmt_finalize(chunk_stmt)
+            stmt_finalize(tri_stmt)
+            return .Err(e10)
+        }
+        let trc = Sqlite.step(tri_stmt)
+        if trc != SQLITE_DONE {
+            let err = sqlite_error(db, trc)
+            stmt_finalize(chunk_stmt)
+            stmt_finalize(tri_stmt)
+            return .Err(err)
+        }
+        let _ = Sqlite.reset(tri_stmt)
+        i = i + 1u64
+    }
+    let cfin = Sqlite.finalize(chunk_stmt)
+    let tfin = Sqlite.finalize(tri_stmt)
+    if cfin != 0i32 { return .Err(sqlite_error(db, cfin)) }
+    if tfin != 0i32 { return .Err(sqlite_error(db, tfin)) }
+    .Ok(())
+}
+
+fn hook_insert_units_tx(db: u64, source_id: i64, session_id: str, units: Vec<HookUnit>) -> Result<(), StoreError> needs { Sqlite } {
+    if units.len() == 0u64 { return .Ok(()) }
+    let stmt = db_prepare(db, "INSERT INTO line_units(body, source_id, session_id, ord) VALUES (?1, ?2, ?3, ?4)")?
+    let mut_lo: i64 = 9223372036854775807i64
+    let mut_hi: i64 = 0i64
+    let i: u64 = 0u64
+    while i < units.len() {
+        if bind_text_checked(db, stmt, 1i32, units[i].body.clone()) is .Err(e1) { stmt_finalize(stmt); return .Err(e1) }
+        if bind_int64_checked(db, stmt, 2i32, source_id) is .Err(e2) { stmt_finalize(stmt); return .Err(e2) }
+        if bind_text_checked(db, stmt, 3i32, session_id.clone()) is .Err(e3) { stmt_finalize(stmt); return .Err(e3) }
+        if bind_int64_checked(db, stmt, 4i32, units[i].ord) is .Err(e4) { stmt_finalize(stmt); return .Err(e4) }
+        let rc = Sqlite.step(stmt)
+        if rc != SQLITE_DONE {
+            let err = sqlite_error(db, rc)
+            stmt_finalize(stmt)
+            return .Err(err)
+        }
+        let rid = Sqlite.last_insert_rowid(db)
+        if rid < mut_lo { mut_lo = rid }
+        if rid > mut_hi { mut_hi = rid }
+        let _ = Sqlite.reset(stmt)
+        i = i + 1u64
+    }
+    let sf = Sqlite.finalize(stmt)
+    if sf != 0i32 { return .Err(sqlite_error(db, sf)) }
+    let up = db_prepare(db, "UPDATE sources SET unit_lo = min(coalesce(unit_lo, ?1), ?2), unit_hi = max(coalesce(unit_hi, ?3), ?4) WHERE id = ?5")?
+    if bind_int64_checked(db, up, 1i32, mut_lo) is .Err(e5) { stmt_finalize(up); return .Err(e5) }
+    if bind_int64_checked(db, up, 2i32, mut_lo) is .Err(e6) { stmt_finalize(up); return .Err(e6) }
+    if bind_int64_checked(db, up, 3i32, mut_hi) is .Err(e7) { stmt_finalize(up); return .Err(e7) }
+    if bind_int64_checked(db, up, 4i32, mut_hi) is .Err(e8) { stmt_finalize(up); return .Err(e8) }
+    if bind_int64_checked(db, up, 5i32, source_id) is .Err(e9) { stmt_finalize(up); return .Err(e9) }
+    let urc = Sqlite.step(up)
+    if urc != SQLITE_DONE {
+        let err = sqlite_error(db, urc)
+        stmt_finalize(up)
+        return .Err(err)
+    }
+    let uf = Sqlite.finalize(up)
+    if uf != 0i32 { return .Err(sqlite_error(db, uf)) }
+    .Ok(())
+}
+
+/// Apply one spooled "src" op inside the caller's open transaction.
+pub fn store_hook_src_tx(
+    db: u64,
+    op_id: Option<i64>,
+    session_id: str,
+    worktree: str,
+    agent: str,
+    kind: str,
+    label: str,
+    created_ms: i64,
+    text: str,
+    max_bytes: i64,
+    with_units: bool
+) -> Result<(), StoreError> needs { Sqlite } {
+    let ics = chunk_text(text.clone(), "text".clone(), max_bytes)
+    let chunks: Vec<StoreChunk> = []
+    let ci: u64 = 0u64
+    while ci < ics.len() {
+        chunks.push(StoreChunk { ord: ics[ci].ord, body: ics[ci].text.clone(), title: ics[ci].title.clone() })
+        ci = ci + 1u64
+    }
+    let id: i64 = match op_id {
+        .Some(v) => {
+            if !hook_source_exists(db, v)? {
+                return .Ok(())
+            }
+            hook_delete_chunks_tx(db, v)?
+            v
+        },
+        .None => {
+            let mut_total: i64 = 0i64
+            let bi: u64 = 0u64
+            while bi < ics.len() {
+                mut_total = mut_total + ics[bi].bytes
+                bi = bi + 1u64
+            }
+            hook_insert_source_row_tx(
+                db,
+                session_id.clone(),
+                worktree.clone(),
+                agent.clone(),
+                kind.clone(),
+                label.clone(),
+                created_ms,
+                mut_total,
+                ics.len().to_i64()
+            )?
+        },
+    }
+    hook_insert_chunks_tx(db, id, session_id.clone(), worktree.clone(), agent.clone(), chunks)?
+    if with_units {
+        let us = hook_build_units(text)
+        hook_insert_units_tx(db, id, session_id, us)?
+    }
+    .Ok(())
 }

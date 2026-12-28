@@ -59,19 +59,100 @@ pub fn hook_resolve_project(agent: str, session_id: str, ev_cwd: str) -> HookPro
     }
 }
 
+fn hook_errno_label(code: i32) -> str {
+    let c = if code < 0 { -code } else { code }
+    if c == 1 { return "EPERM".clone() }
+    if c == 2 { return "ENOENT".clone() }
+    if c == 5 { return "EIO".clone() }
+    if c == 12 { return "ENOMEM".clone() }
+    if c == 13 { return "EACCES".clone() }
+    if c == 17 { return "EEXIST".clone() }
+    if c == 20 { return "ENOTDIR".clone() }
+    if c == 21 { return "EISDIR".clone() }
+    if c == 22 { return "EINVAL".clone() }
+    if c == 23 { return "ENFILE".clone() }
+    if c == 24 { return "EMFILE".clone() }
+    if c == 28 { return "ENOSPC".clone() }
+    if c == 30 { return "EROFS".clone() }
+    if c == 36 { return "ENAMETOOLONG".clone() }
+    if c == 39 { return "ENOTEMPTY".clone() }
+    if c == 32 { return "EPIPE".clone() }
+    if c == 11 { return "EAGAIN".clone() }
+    "EIO".clone()
+}
+
+fn hook_errno_desc(code: i32) -> str {
+    let c = if code < 0 { -code } else { code }
+    if c == 1 { return "operation not permitted".clone() }
+    if c == 2 { return "no such file or directory".clone() }
+    if c == 5 { return "input/output error".clone() }
+    if c == 12 { return "cannot allocate memory".clone() }
+    if c == 13 { return "permission denied".clone() }
+    if c == 17 { return "file already exists".clone() }
+    if c == 20 { return "not a directory".clone() }
+    if c == 21 { return "is a directory".clone() }
+    if c == 22 { return "invalid argument".clone() }
+    if c == 23 { return "too many open files in system".clone() }
+    if c == 24 { return "too many open files".clone() }
+    if c == 28 { return "no space left on device".clone() }
+    if c == 30 { return "read-only file system".clone() }
+    if c == 36 { return "file name too long".clone() }
+    if c == 39 { return "directory not empty".clone() }
+    if c == 32 { return "broken pipe".clone() }
+    if c == 11 { return "resource temporarily unavailable".clone() }
+    "input/output error".clone()
+}
+
 fn hook_io_label(kind: std.sys.IoKind) -> str {
     match kind {
-        .NotFound => "ENOENT",
-        .NotPermitted => "EACCES",
-        .Denied => "EPERM",
-        .Exists => "EEXIST",
-        _ => "EIO",
+        .NotFound => "ENOENT".clone(),
+        .Denied => "EACCES".clone(),
+        .NotPermitted => "EPERM".clone(),
+        .Exists => "EEXIST".clone(),
+        .NotDir => "ENOTDIR".clone(),
+        .IsDir => "EISDIR".clone(),
+        .Invalid => "EINVAL".clone(),
+        .NotEmpty => "ENOTEMPTY".clone(),
+        .TimedOut => "ETIMEDOUT".clone(),
+        .BrokenPipe => "EPIPE".clone(),
+        .WouldBlock => "EAGAIN".clone(),
+        .UnexpectedEof => "EIO".clone(),
+        .Other { code } => hook_errno_label(code),
+    }
+}
+
+fn hook_io_desc(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "no such file or directory".clone(),
+        .Denied => "permission denied".clone(),
+        .NotPermitted => "operation not permitted".clone(),
+        .Exists => "file already exists".clone(),
+        .NotDir => "not a directory".clone(),
+        .IsDir => "is a directory".clone(),
+        .Invalid => "invalid argument".clone(),
+        .NotEmpty => "directory not empty".clone(),
+        .TimedOut => "timed out".clone(),
+        .BrokenPipe => "broken pipe".clone(),
+        .WouldBlock => "resource temporarily unavailable".clone(),
+        .UnexpectedEof => "unexpected end of file".clone(),
+        .Other { code } => hook_errno_desc(code),
     }
 }
 
 fn hook_io_error(kind: std.sys.IoKind, op: str, path: str) -> HookStoreError {
-    let detail = std.sys.IoKind.message(kind)
-    HookStoreError { label: hook_io_label(kind), message: "${detail}, ${op} '${path}'", busy: false }
+    let label = hook_io_label(kind)
+    let detail = hook_io_desc(kind)
+    HookStoreError { label: label.clone(), message: "${label}: ${detail}, ${op} '${path}'", busy: false }
+}
+
+fn hook_shim_error(rc: i32, op: str, path1: str, path2: Option<str>) -> HookStoreError {
+    let label = hook_errno_label(rc)
+    let detail = hook_errno_desc(rc)
+    let where_text = match path2 {
+        .Some(p2) => "'${path1}' -> '${p2}'",
+        .None => "'${path1}'",
+    }
+    HookStoreError { label: label.clone(), message: "${label}: ${detail}, ${op} ${where_text}", busy: false }
 }
 
 pub fn hook_config_dir() -> Result<str, HookStoreError> needs { std.sys.Env, std.sys.Fs } {
@@ -172,7 +253,7 @@ pub struct HookEvent {
     pub agent: str
     pub session_id: str
     pub cwd: str
-    pub turn: i64
+    pub turn: f64
 }
 
 fn hs_js_string_depth(c: std.json.Cursor, depth: u64) -> str {
@@ -241,20 +322,20 @@ fn hs_field_str(c: std.json.Cursor, key: str) -> Option<str> {
     }
 }
 
-fn hs_turn_of(c: std.json.Cursor) -> i64 {
+fn hs_turn_of(c: std.json.Cursor) -> f64 {
     match pt_jc_field(c, "turn") {
         .Some(v) => match pt_jc_kind(v) {
             .Some(k) => if k is .Number {
                 match pt_jc_as_f64(v) {
-                    .Some(n) => n.to_i64(),
-                    .None => 0i64,
+                    .Some(n) => n,
+                    .None => 0.0,
                 }
             } else {
-                0i64
+                0.0
             }
-            .None => 0i64,
+            .None => 0.0,
         },
-        .None => 0i64,
+        .None => 0.0,
     }
 }
 
@@ -274,7 +355,7 @@ pub fn hook_decode_event(agent: str, root: std.json.Cursor) -> Option<HookEvent>
                 agent: agent.clone(),
                 session_id: hs_field_js(root, "sessionId"),
                 cwd: hs_field_js(root, "cwd"),
-                turn: 0i64,
+                turn: 0.0,
             })
         }
         if pt_jc_has(root, "hook_event_name") {
@@ -288,7 +369,7 @@ pub fn hook_decode_event(agent: str, root: std.json.Cursor) -> Option<HookEvent>
                     agent: agent.clone(),
                     session_id: hs_field_js(root, "session_id"),
                     cwd: hs_field_js(root, "cwd"),
-                    turn: 0i64,
+                    turn: 0.0,
                 })
             }
             return .None
@@ -302,7 +383,7 @@ pub fn hook_decode_event(agent: str, root: std.json.Cursor) -> Option<HookEvent>
                         agent: agent.clone(),
                         session_id: hs_field_js(root, "sessionId"),
                         cwd: hs_field_js(root, "cwd"),
-                        turn: 0i64,
+                        turn: 0.0,
                     })
                 }
                 return .None
@@ -318,7 +399,7 @@ pub fn hook_decode_event(agent: str, root: std.json.Cursor) -> Option<HookEvent>
                     agent: agent.clone(),
                     session_id: hs_field_js(root, "session_id"),
                     cwd: hs_field_js(root, "cwd"),
-                    turn: 0i64,
+                    turn: 0.0,
                 })
             },
             .None => {}
@@ -336,7 +417,7 @@ pub fn hook_decode_event(agent: str, root: std.json.Cursor) -> Option<HookEvent>
                 agent: agent.clone(),
                 session_id: hs_field_js(root, "sessionID"),
                 cwd: hs_field_js(root, "directory"),
-                turn: 0i64,
+                turn: 0.0,
             })
         }
         if native == "step-finish" {
@@ -421,7 +502,7 @@ pub fn hook_precompact_answer(agent: str, session_id: str, cwd: str) -> Answer n
 
 // ---------- Usage ----------
 
-fn hook_usage_row(agent: str, project: HookProject, session_id: str, turn: i64) -> HookRow {
+fn hook_usage_row(agent: str, project: HookProject, session_id: str, turn: f64) -> HookRow {
     HookRow {
         session_id: session_id.clone(),
         worktree: project.worktree.clone(),
@@ -447,21 +528,708 @@ fn hook_journal_fault(message: str) -> Answer needs { std.sys.Stdio } {
     allow_answer()
 }
 
-pub fn hook_usage_answer(agent: str, session_id: str, cwd: str, turn: i64) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, ShimSafe, Sqlite } {
+// ---------- spool: files, compatible with src/core/hooks/spool.ts ----------
+
+const SPOOL_DIR_NAME: str = "pending"
+const SPOOL_OP_SUFFIX: str = ".json"
+const SPOOL_CLAIM_SUFFIX: str = ".claim"
+const SPOOL_BAD_SUFFIX: str = ".bad"
+const SPOOL_CLAIM_STALE_MS: i64 = 30000i64
+const SPOOL_DRAIN_MS: i64 = 1000i64
+const SPOOL_DONE_PREFIX: str = "spool_done:"
+
+enum SpoolSeenVal {
+    Num { v: f64 }
+    Str { v: str }
+}
+
+enum SpoolOp {
+    Row { row: HookRow, at: Option<i64> }
+    Src {
+        id: Option<i64>,
+        session_id: str,
+        worktree: str,
+        agent: str,
+        kind: str,
+        label: str,
+        created_ms: i64,
+        text: str,
+        max_bytes: i64,
+        units: bool,
+    }
+    Seen { key: str, add: Vec<SpoolSeenVal> }
+    Sub { call_id: str, agent: str, subagent: str }
+}
+
+enum HookApplyResult {
+    Ok,
+    Busy,
+    Failed { message: str }
+}
+
+fn hs_jstr(s: str) -> str {
+    std.json.encode<str>(s.clone())
+}
+
+fn hs_opt_str_json(v: Option<str>) -> str {
+    match v {
+        .Some(s) => hs_jstr(s),
+        .None => "null".clone(),
+    }
+}
+
+fn hs_opt_i_json(v: Option<i64>) -> str {
+    match v {
+        .Some(n) => "${n}",
+        .None => "null".clone(),
+    }
+}
+
+fn hs_pad_left(s: str, width: u64, ch: u8) -> str {
+    if s.len() >= width {
+        return s.clone()
+    }
+    let b = std.bytes.Bytes.new()
+    let pad = width - s.len()
+    let i: u64 = 0u64
+    while i < pad {
+        b.push_byte(ch)
+        i = i + 1u64
+    }
+    b.push_str(s.clone())
+    b.to_str() ?? ""
+}
+
+fn hs_str_or(c: std.json.Cursor, key: str) -> str {
+    match hs_field_str(c, key) {
+        .Some(v) => v.clone(),
+        .None => "".clone(),
+    }
+}
+
+fn hs_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    match hs_field_str(c, key) {
+        .Some(v) => .Some(v.clone()),
+        .None => .None,
+    }
+}
+
+fn hs_num_opt(c: std.json.Cursor, key: str) -> Option<f64> {
+    match pt_jc_field(c, key) {
+        .Some(v) => match pt_jc_kind(v) {
+            .Some(k) => if k is .Number { pt_jc_as_f64(v) } else { .None },
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn hs_i64_or(c: std.json.Cursor, key: str, fallback: i64) -> i64 {
+    match hs_num_opt(c, key) {
+        .Some(n) => n.to_i64(),
+        .None => fallback,
+    }
+}
+
+fn hs_i64_opt(c: std.json.Cursor, key: str) -> Option<i64> {
+    match pt_jc_field(c, key) {
+        .Some(v) => match pt_jc_kind(v) {
+            .Some(k) => if k is .Number {
+                match pt_jc_as_f64(v) {
+                    .Some(n) => .Some(n.to_i64()),
+                    .None => .None,
+                }
+            } else if k is .Null {
+                .None
+            } else {
+                .None
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn hs_bool_or(c: std.json.Cursor, key: str, fallback: bool) -> bool {
+    match pt_jc_field(c, key) {
+        .Some(v) => match pt_jc_as_bool(v) {
+            .Some(b) => b,
+            .None => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+fn hook_row_op_json(row: HookRow, at: i64) -> str {
+    let sid = hs_jstr(row.session_id.clone())
+    let wt = hs_jstr(row.worktree.clone())
+    let ag = hs_jstr(row.agent.clone())
+    let kd = hs_jstr(row.kind.clone())
+    let tool = hs_opt_str_json(row.tool.clone())
+    let key = hs_opt_str_json(row.key.clone())
+    let path = hs_opt_str_json(row.path.clone())
+    let exit_code = hs_opt_i_json(row.exit_code)
+    let body = hs_jstr(row.body.clone())
+    let turn = pt_f64_to_str(row.turn)
+    let mut_out = "{\"t\":\"row\",\"row\":{\"session_id\":${sid},\"worktree\":${wt},\"agent\":${ag},\"kind\":${kd},\"tool\":${tool},\"key\":${key},\"path\":${path},\"ok\":${row.ok},\"exit_code\":${exit_code},\"bytes\":${row.bytes},\"body\":${body},\"turn\":${turn},\"sandbox_bytes\":${row.sandbox_bytes},\"returned_bytes\":${row.returned_bytes}"
+    match row.subagent {
+        .Some(s) => mut_out = "${mut_out},\"subagent\":${hs_jstr(s)}",
+        .None => {}
+    }
+    match row.call_id {
+        .Some(s) => mut_out = "${mut_out},\"call_id\":${hs_jstr(s)}",
+        .None => {}
+    }
+    "${mut_out}},\"at\":${at}}"
+}
+
+fn hook_spool_row(rec: HookStoreRef, row: HookRow, at: i64) -> Result<(), HookStoreError> needs { std.sys.Fs, std.sys.Clock, ShimSafe } {
+    let dir = std.path.join(rec.project_dir.clone(), SPOOL_DIR_NAME)
+    let made: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(dir.clone())? }
+    match made {
+        .Ok(_) => {}
+        .Err(e) => return .Err(hook_io_error(e.kind, "mkdir", dir)),
+    }
+    let ms = std.time.wall_ns() / 1_000_000i64
+    let padded = hs_pad_left(std.text.show(ms), 15u64, '0')
+    let base = "${padded}-${new_uuid()}-000000"
+    let tmp = std.path.join(dir.clone(), "${base}.tmp")
+    let finalp = std.path.join(dir, "${base}${SPOOL_OP_SUFFIX}")
+    let text = hook_row_op_json(row, at)
+    let opened: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Fs.open(tmp.clone(), .Truncate)? }
+    let fd = match opened {
+        .Ok(f) => f,
+        .Err(e) => return .Err(hook_io_error(e.kind, "open", tmp)),
+    }
+    let wrote: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, text)?
+    }
+    match wrote {
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err(hook_io_error(e.kind, "write", tmp))
+        },
+        .Ok(_) => {},
+    }
+    std.sys.Fs.close_quiet(move fd)
+    let tb = std.bytes.of_str(tmp.clone())
+    let fb = std.bytes.of_str(finalp.clone())
+    let rc = ShimSafe.rename(tb.view_of(), fb.view_of())
+    if rc != 0i32 {
+        return .Err(hook_shim_error(rc, "rename", tmp, Option.Some(finalp)))
+    }
+    .Ok(())
+}
+
+fn hs_parse_row(c: std.json.Cursor) -> HookRow {
+    HookRow {
+        session_id: hs_str_or(c, "session_id"),
+        worktree: hs_str_or(c, "worktree"),
+        agent: hs_str_or(c, "agent"),
+        kind: hs_str_or(c, "kind"),
+        tool: hs_opt_str(c, "tool"),
+        key: hs_opt_str(c, "key"),
+        path: hs_opt_str(c, "path"),
+        ok: hs_i64_or(c, "ok", 0i64),
+        exit_code: hs_i64_opt(c, "exit_code"),
+        bytes: hs_i64_or(c, "bytes", 0i64),
+        body: hs_str_or(c, "body"),
+        turn: match hs_num_opt(c, "turn") { .Some(v) => v, .None => 0.0 },
+        sandbox_bytes: hs_i64_or(c, "sandbox_bytes", 0i64),
+        returned_bytes: hs_i64_or(c, "returned_bytes", 0i64),
+        subagent: hs_opt_str(c, "subagent"),
+        call_id: hs_opt_str(c, "call_id"),
+    }
+}
+
+fn hs_parse_seen_vals(c: std.json.Cursor) -> Vec<SpoolSeenVal> {
+    let out: Vec<SpoolSeenVal> = []
+    let i: u64 = 0u64
+    loop {
+        match pt_jc_at(c, i) {
+            .Some(e) => {
+                match pt_jc_kind(e) {
+                    .Some(k) => {
+                        if k is .Str {
+                            match pt_jc_as_str(e) {
+                                .Some(s) => out.push(SpoolSeenVal.Str { v: s.clone() }),
+                                .None => {}
+                            }
+                        } else if k is .Number {
+                            match pt_jc_as_f64(e) {
+                                .Some(n) => out.push(SpoolSeenVal.Num { v: n }),
+                                .None => {}
+                            }
+                        }
+                    },
+                    .None => {}
+                }
+            },
+            .None => break,
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+fn hs_parse_seen_list(value: Option<str>) -> Vec<SpoolSeenVal> {
+    let text = match value {
+        .Some(v) => v,
+        .None => return [],
+    }
+    let bytes = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let ok: bool = try {
+        let scan = c
+        scan.skip_value()?
+        scan.at_end() && pt_jc_is_arr(c)
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !ok {
+        return []
+    }
+    hs_parse_seen_vals(c)
+}
+
+fn hs_seen_eq(a: SpoolSeenVal, b: SpoolSeenVal) -> bool {
+    match a {
+        .Num { v: x } => match b {
+            .Num { v: y } => x == y,
+            .Str { .. } => false,
+        },
+        .Str { v: x } => match b {
+            .Num { .. } => false,
+            .Str { v: y } => x == y,
+        },
+    }
+}
+
+fn hs_seen_contains(list: Vec<SpoolSeenVal>, value: SpoolSeenVal) -> bool {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if hs_seen_eq(list[i], value) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn hs_seen_json(vals: Vec<SpoolSeenVal>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('[')
+    let i: u64 = 0u64
+    while i < vals.len() {
+        if i > 0u64 {
+            b.push_byte(',')
+        }
+        match vals[i] {
+            .Num { v } => b.push_str(pt_f64_to_str(v)),
+            .Str { v } => b.push_str(std.json.encode<str>(v.clone())),
+        }
+        i = i + 1u64
+    }
+    b.push_byte(']')
+    b.to_str() ?? "[]"
+}
+
+fn hs_parse_src(root: std.json.Cursor) -> Result<SpoolOp, str> {
+    let sc = match pt_jc_field(root, "src") {
+        .Some(v) => if pt_jc_is_obj(v) { v } else { return .Err("src is not an object".clone()) },
+        .None => return .Err("missing src".clone()),
+    }
+    let text = match hs_field_str(root, "text") {
+        .Some(v) => v.clone(),
+        .None => return .Err("text is not a string".clone()),
+    }
+    let id: Option<i64> = match pt_jc_field(root, "id") {
+        .Some(v) => {
+            let inner: Option<i64> = match pt_jc_kind(v) {
+                .Some(k) => if k is .Null {
+                    .None
+                } else if k is .Number {
+                    match pt_jc_as_f64(v) { .Some(n) => .Some(n.to_i64()), .None => .None }
+                } else {
+                    .None
+                },
+                .None => .None,
+            }
+            inner
+        },
+        .None => .None,
+    }
+    let max_bytes = hs_i64_or(root, "max", 4096i64)
+    .Ok(SpoolOp.Src {
+        id: id,
+        session_id: hs_str_or(sc, "sessionId"),
+        worktree: hs_str_or(sc, "worktree"),
+        agent: hs_str_or(sc, "agent"),
+        kind: hs_str_or(sc, "kind"),
+        label: hs_str_or(sc, "label"),
+        created_ms: hs_i64_or(sc, "createdAt", 0i64),
+        text: text,
+        max_bytes: max_bytes,
+        units: hs_bool_or(root, "units", false),
+    })
+}
+
+fn hs_parse_spool(root: std.json.Cursor) -> Result<SpoolOp, str> {
+    let t = hs_str_or(root, "t")
+    if t == "row" {
+        let rc = match pt_jc_field(root, "row") {
+            .Some(v) => if pt_jc_is_obj(v) { v } else { return .Err("row is not an object".clone()) },
+            .None => return .Err("missing row".clone()),
+        }
+        return .Ok(SpoolOp.Row { row: hs_parse_row(rc), at: hs_i64_opt(root, "at") })
+    }
+    if t == "sub" {
+        return .Ok(SpoolOp.Sub {
+            call_id: hs_str_or(root, "callId"),
+            agent: hs_str_or(root, "agent"),
+            subagent: hs_str_or(root, "subagent"),
+        })
+    }
+    if t == "seen" {
+        let key = hs_str_or(root, "key")
+        let add: Vec<SpoolSeenVal> = match pt_jc_field(root, "add") {
+            .Some(v) => if pt_jc_is_arr(v) { hs_parse_seen_vals(v) } else { [] },
+            .None => [],
+        }
+        return .Ok(SpoolOp.Seen { key: key, add: add })
+    }
+    hs_parse_src(root)
+}
+
+fn store_err_busy(e: StoreError) -> bool {
+    e.kind is .Sqlite && e.code == 5i64
+}
+
+fn hook_apply_seen_tx(db: u64, key: str, add: Vec<SpoolSeenVal>) -> Result<(), StoreError> needs { Sqlite } {
+    let existing = store_meta_get(db, key.clone())?
+    let mut_have = hs_parse_seen_list(existing)
+    let mut_out: Vec<SpoolSeenVal> = []
+    let hi: u64 = 0u64
+    while hi < mut_have.len() {
+        mut_out.push(mut_have[hi].clone())
+        hi = hi + 1u64
+    }
+    let added: bool = false
+    let mut_count = false
+    let ai: u64 = 0u64
+    while ai < add.len() {
+        let v = add[ai].clone()
+        if !hs_seen_contains(mut_out.clone(), v.clone()) {
+            mut_out.push(v)
+            mut_count = true
+        }
+        ai = ai + 1u64
+    }
+    let _ = added
+    if mut_count {
+        let _ = store_meta_put_tx(db, key, hs_seen_json(mut_out))?
+    }
+    .Ok(())
+}
+
+fn hook_apply_op_tx(db: u64, op: SpoolOp, now_ms: i64) -> Result<(), StoreError> needs { Sqlite } {
+    match op {
+        SpoolOp.Row { row, at } => {
+            let ts = match at { .Some(v) => v, .None => now_ms }
+            let _ = store_append_hook_row_in_tx(db, row, ts)?
+            .Ok(())
+        },
+        SpoolOp.Sub { call_id, agent, subagent } => {
+            let _ = store_tag_subagent_in_tx(db, call_id, agent, subagent)?
+            .Ok(())
+        },
+        SpoolOp.Seen { key, add } => hook_apply_seen_tx(db, key, add),
+        SpoolOp.Src { id, session_id, worktree, agent, kind, label, created_ms, text, max_bytes, units } => {
+            store_hook_src_tx(db, id, session_id, worktree, agent, kind, label, created_ms, text, max_bytes, units)
+        },
+    }
+}
+
+fn hook_apply_result(e: StoreError) -> HookApplyResult {
+    if store_err_busy(e) {
+        .Busy
+    } else {
+        .Failed { message: e.message.clone() }
+    }
+}
+
+fn hook_drain_apply(db: u64, name: str, op: SpoolOp, now_ms: i64) -> HookApplyResult needs { Sqlite } {
+    match store_tx_begin(db) {
+        .Ok(_) => {}
+        .Err(e) => return hook_apply_result(e),
+    }
+    match store_spool_marker_get(db, name.clone()) {
+        .Ok(already) => if already {
+            let _ = store_tx_rollback(db)
+            return .Ok
+        },
+        .Err(e) => {
+            let _ = store_tx_rollback(db)
+            return hook_apply_result(e)
+        },
+    }
+    match hook_apply_op_tx(db, op, now_ms) {
+        .Ok(_) => {},
+        .Err(e) => {
+            let _ = store_tx_rollback(db)
+            return hook_apply_result(e)
+        },
+    }
+    match store_spool_marker_put_tx(db, name) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let _ = store_tx_rollback(db)
+            return hook_apply_result(e)
+        },
+    }
+    match store_tx_commit(db) {
+        .Ok(_) => .Ok,
+        .Err(e) => {
+            let _ = store_tx_rollback(db)
+            hook_apply_result(e)
+        },
+    }
+}
+
+fn hs_sort_names(mut names: Vec<str>) {
+    let mut_i: u64 = 1u64
+    while mut_i < names.len() {
+        let key = names[mut_i].clone()
+        let mut_j = mut_i
+        while mut_j > 0u64 && names[mut_j - 1u64] > key {
+            names[mut_j] = names[mut_j - 1u64].clone()
+            mut_j = mut_j - 1u64
+        }
+        names[mut_j] = key
+        mut_i = mut_i + 1u64
+    }
+}
+
+fn hook_cleanup_markers(dir: str, db: u64) needs { std.sys.Fs, Sqlite } {
+    let keys = match store_spool_marker_keys(db) {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let key = keys[i].clone()
+        if key.starts_with(SPOOL_DONE_PREFIX) && key.len() > SPOOL_DONE_PREFIX.len() {
+            let name = key[SPOOL_DONE_PREFIX.len()..key.len()].clone()
+            let f1 = std.path.join(dir.clone(), name.clone())
+            let f2 = "${f1}${SPOOL_CLAIM_SUFFIX}"
+            if !pt_exists(f1) && !pt_exists(f2) {
+                let _ = store_meta_delete(db, key)
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+fn hook_rewrite_file(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let opened: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Fs.open(path.clone(), .Truncate)? }
+    let fd = match opened {
+        .Ok(f) => f,
+        .Err(_) => return false,
+    }
+    let wrote: Result<(), std.sys.IoError> = try { std.sys.Fs.write_all(fd, bytes.view_of())? }
+    std.sys.Fs.close_quiet(move fd)
+    match wrote { .Ok(_) => true, .Err(_) => false }
+}
+
+pub fn hook_drain(rec: HookStoreRef, db: u64) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite } {
+    let dir = std.path.join(rec.project_dir.clone(), SPOOL_DIR_NAME)
+    let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { std.sys.Fs.list(dir.clone())? }
+    let entries = match listed {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let names: Vec<str> = []
+    let ei: u64 = 0u64
+    while ei < entries.len() {
+        names.push(entries[ei].name.clone())
+        ei = ei + 1u64
+    }
+    hook_cleanup_markers(dir.clone(), db)
+    hs_sort_names(mut names)
+    let sorted = names
+    let start_ms = std.time.wall_ns() / 1_000_000i64
+    let si: u64 = 0u64
+    while si < sorted.len() {
+        let now_ms = std.time.wall_ns() / 1_000_000i64
+        if now_ms - start_ms > SPOOL_DRAIN_MS {
+            return false
+        }
+        let name = sorted[si].clone()
+        si = si + 1u64
+        let is_claim = name.ends_with(".json.claim")
+        let is_op = name.ends_with(".json")
+        if !is_claim && !is_op {
+            continue
+        }
+        let base = if is_claim {
+            name[0u64..name.len() - SPOOL_CLAIM_SUFFIX.len()].clone()
+        } else {
+            name.clone()
+        }
+        let finalp = std.path.join(dir.clone(), base.clone())
+        let claimp = "${finalp}${SPOOL_CLAIM_SUFFIX}"
+        if is_claim {
+            let curp = std.path.join(dir.clone(), name.clone())
+            let marker = match store_spool_marker_get(db, base.clone()) {
+                .Ok(v) => v,
+                .Err(_) => false,
+            }
+            if marker {
+                let pb = std.bytes.of_str(curp.clone())
+                let _ = ShimSafe.unlink(pb.view_of())
+                let _ = store_meta_delete(db, "${SPOOL_DONE_PREFIX}${base.clone()}")
+                continue
+            }
+            let lst = try { std.sys.Fs.lstat(curp.clone())? }
+            let stale = match lst {
+                .Ok(st) => (now_ms - st.modified.ns / 1_000_000i64) >= SPOOL_CLAIM_STALE_MS,
+                .Err(_) => continue,
+            }
+            if !stale {
+                continue
+            }
+            let ab = std.bytes.of_str(curp.clone())
+            let bb = std.bytes.of_str(finalp.clone())
+            let rrc = ShimSafe.rename(ab.view_of(), bb.view_of())
+            if rrc != 0i32 {
+                continue
+            }
+        }
+        let fb = std.bytes.of_str(finalp.clone())
+        let cb = std.bytes.of_str(claimp.clone())
+        let rc = ShimSafe.rename(fb.view_of(), cb.view_of())
+        if rc != 0i32 {
+            continue
+        }
+        let raw = match pt_read_bytes(claimp.clone()) {
+            .Some(v) => v,
+            .None => {
+                std.sys.Stdio.eprintln("hooks: pending write unreadable: cannot read pending file")
+                let a = std.bytes.of_str(claimp.clone())
+                let b = std.bytes.of_str("${finalp}${SPOOL_BAD_SUFFIX}")
+                let _ = ShimSafe.rename(a.view_of(), b.view_of())
+                continue
+            },
+        }
+        let lst2 = try { std.sys.Fs.lstat(claimp.clone())? }
+        let touch = match lst2 {
+            .Ok(st) => (now_ms - st.modified.ns / 1_000_000i64) >= SPOOL_CLAIM_STALE_MS,
+            .Err(_) => false,
+        }
+        if touch {
+            let _ = hook_rewrite_file(claimp.clone(), raw.clone())
+        }
+        let root = match valid_json_root(raw.view_of()) {
+            .Some(r) => r,
+            .None => {
+                std.sys.Stdio.eprintln("hooks: pending write unreadable: Unexpected token in JSON")
+                let a = std.bytes.of_str(claimp.clone())
+                let b = std.bytes.of_str("${finalp}${SPOOL_BAD_SUFFIX}")
+                let _ = ShimSafe.rename(a.view_of(), b.view_of())
+                continue
+            },
+        }
+        let op = match hs_parse_spool(root) {
+            .Ok(v) => v,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("hooks: pending write failed: ${msg}")
+                let a = std.bytes.of_str(claimp.clone())
+                let b = std.bytes.of_str("${finalp}${SPOOL_BAD_SUFFIX}")
+                let _ = ShimSafe.rename(a.view_of(), b.view_of())
+                continue
+            },
+        }
+        let res = hook_drain_apply(db, base.clone(), op, now_ms)
+        match res {
+            .Ok => {
+                let a = std.bytes.of_str(claimp.clone())
+                let urc = ShimSafe.unlink(a.view_of())
+                if urc == 0i32 {
+                    let _ = store_meta_delete(db, "${SPOOL_DONE_PREFIX}${base.clone()}")
+                }
+            },
+            .Busy => {
+                let a = std.bytes.of_str(claimp.clone())
+                let b = std.bytes.of_str(finalp.clone())
+                let _ = ShimSafe.rename(a.view_of(), b.view_of())
+                return true
+            },
+            .Failed { message } => {
+                std.sys.Stdio.eprintln("hooks: pending write failed: ${message}")
+                let a = std.bytes.of_str(claimp.clone())
+                let b = std.bytes.of_str("${finalp}${SPOOL_BAD_SUFFIX}")
+                let _ = ShimSafe.rename(a.view_of(), b.view_of())
+            },
+        }
+    }
+    hook_cleanup_markers(dir, db)
+    false
+}
+
+pub fn hook_usage_answer(agent: str, session_id: str, cwd: str, turn: f64) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, ShimSafe, Sqlite } {
     let project = match hook_project_of(agent.clone(), session_id.clone(), cwd) {
         .Ok(p) => p,
         .Err(ans) => return ans,
     }
-    let at = std.time.wall_ns() / 1_000_000i64
-    let db = match hook_open_store(project.clone()) {
-        .Ok(v) => v,
+    let rec = match hook_store_ref(project.clone()) {
+        .Ok(r) => r,
         .Err(e) => return hook_journal_fault(e.message),
     }
+    let at = std.time.wall_ns() / 1_000_000i64
     let row = hook_usage_row(agent.clone(), project, session_id, turn)
-    let result = store_append_hook_row(db, row, at)
-    close_store(db)
+    let opened = open_store(rec.db_path.clone())
+    let db = match opened {
+        .Ok(v) => v,
+        .Err(e) => {
+            let he = hook_store_error(e)
+            if he.busy {
+                let sp = hook_spool_row(rec, row, at)
+                return match sp {
+                    .Ok(_) => allow_answer(),
+                    .Err(se) => hook_journal_fault(se.message),
+                }
+            }
+            return hook_journal_fault(he.message)
+        },
+    }
+    let _ = store_busy_timeout(db, HOOK_BUSY_MS)
+    if hook_drain(rec.clone(), db) {
+        let sp = hook_spool_row(rec, row, at)
+        close_store(db)
+        return match sp {
+            .Ok(_) => allow_answer(),
+            .Err(se) => hook_journal_fault(se.message),
+        }
+    }
+    let result = store_append_hook_row(db, row.clone(), at)
     match result {
-        .Ok(_) => allow_answer(),
-        .Err(e) => hook_journal_fault(hook_store_error(e).message),
+        .Ok(_) => {
+            close_store(db)
+            allow_answer()
+        },
+        .Err(e) => {
+            let he = hook_store_error(e)
+            if he.busy {
+                let sp = hook_spool_row(rec, row, at)
+                close_store(db)
+                match sp {
+                    .Ok(_) => allow_answer(),
+                    .Err(se) => hook_journal_fault(se.message),
+                }
+            } else {
+                close_store(db)
+                hook_journal_fault(he.message)
+            }
+        },
     }
 }
