@@ -69,7 +69,46 @@ const BUNDLES = Object.freeze([
   { name: "cli", entry: "src/entries/cli.ts", out: "cli.mjs", banner: { js: "#!/usr/bin/env node" } },
 ]);
 
-// ADR-0026 (D-OMP-MANIFEST-1): OMP reads package.json "omp".extensions. One bundle serves Pi and OMP: this wrapper
+  // Short-lived helper the native binary starts for URL fetches and HTML-to-readable text. Built
+  // from the existing TypeScript modules, with no entry file under src/.
+  const HELPER_BUNDLE = "helper.mjs";
+  const HELPER_ENTRY = [
+    'import { readFileSync } from "node:fs";',
+    'import { safeFetch } from "./src/core/sandbox/fetch.ts";',
+    'import { htmlToReadable } from "./src/core/index/html-text.ts";',
+    'const req = JSON.parse(readFileSync(process.argv[2], "utf8") || "{}");',
+    'const write = (v) => process.stdout.write(JSON.stringify(v));',
+    'if (req.op === "fetch") {',
+    '  try {',
+    '    const res = await safeFetch(String(req.url ?? ""), AbortSignal.timeout(Number(req.timeoutMs ?? 600000)));',
+    '    const body = res.body.toString("utf8");',
+    '    const media = String(res.contentType).split(";")[0].trim().toLowerCase();',
+    '    let readable;',
+    '    if (media === "text/html") { try { readable = htmlToReadable(body, res.finalUrl); } catch {} }',
+    '    write({ ok: true, finalUrl: res.finalUrl, contentType: res.contentType, body, readable });',
+    '  } catch (err) {',
+    '    write({ ok: false, message: typeof err?.toLine === "function" ? err.toLine() : "Internal error. Fix: run ctx_doctor." });',
+    '  }',
+    '} else if (req.op === "html") {',
+    '  const items = [];',
+    '  for (const it of Array.isArray(req.items) ? req.items : []) {',
+    '    try { const r = htmlToReadable(String(it.html ?? ""), it.base); items.push({ ok: true, text: r.text, words: r.words, sparse: r.sparse }); }',
+    '    catch { items.push({ ok: false }); }',
+    '  }',
+    '  write({ ok: true, items });',
+    '} else { write({ ok: false, message: "helper: unknown op" }); }',
+    'process.exit(0);',
+  ].join("\n");
+  async function buildHelper(outDir, define) {
+    try {
+      await esbuild.build({ ...ESBUILD_COMMON, ...{ banner: {} }, define, stdin: { contents: HELPER_ENTRY, resolveDir: REPO_ROOT, sourcefile: "helper.ts", loader: "ts" }, outfile: path.join(outDir, HELPER_BUNDLE) });
+    } catch (err) {
+      const first = err && Array.isArray(err.errors) && err.errors.length > 0 ? err.errors[0] : undefined;
+      throw new BuildError(`helper: ${first ? first.text : String(err)}`);
+    }
+  }
+
+  // ADR-0026 (D-OMP-MANIFEST-1): OMP reads package.json "omp".extensions. One bundle serves Pi and OMP: this wrapper
 // imports the Pi factory and runs it with the agent id omp (D-OMP-ENTRY-1), so the package grows by under 1 KB.
 const OMP_WRAPPER_OUT = path.join("omp", "index.js");
 const OMP_WRAPPER = [
@@ -345,26 +384,27 @@ async function main(outDir, sha, version) {
   try {
     await writeGeneratedPrompt();
     for (const bundle of BUNDLES) await buildBundle(bundle, outDir, define);
+    await buildHelper(outDir, define);
     writeOmpWrapper(outDir); // D-OMP-MANIFEST-1: after pi/index.js, which it imports
+    generateManifests(outDir, version); // §2.2 step 4: manifests + hook configs from adapters/table.ts (impl/13 §3)
+    const sqliteDir = process.env.SQLITE_AMALGAMATION;
+    if (sqliteDir === undefined || !existsSync(path.join(sqliteDir, "sqlite3.c")) || !existsSync(path.join(sqliteDir, "sqlite3.h"))) {
+      throw new BuildError("SQLITE_AMALGAMATION must point to the SQLite 3.55.0 amalgamation; run the build inside `nix develop`");
+    }
+    // Blood keeps package C sources inside the package; the SQLite amalgamation stays in the
+    // toolchain folder and the compiler wrapper finds it through the C include search path.
+    process.env.NIX_CFLAGS_COMPILE = `${process.env.NIX_CFLAGS_COMPILE ?? ""} -isystem ${sqliteDir}`.trim();
+    process.env.CPATH = process.env.CPATH === undefined ? sqliteDir : `${process.env.CPATH}${path.delimiter}${sqliteDir}`;
+    await buildHookBinary(outDir); // non-JS native hook binary; --generated-only skips this
+    copyFixture(outDir); // §2.2 step 5
+    copySkills(outDir); // §2.2 step 6
+    copyPackageDocs(outDir, version); // D-NPM-README-1, D-NPM-README-2
+    writeHashes(outDir); // §2.2 step 8: last, so SHA256SUMS covers the full tree
+    assertOutTree(outDir); // read-only check of the finished tree (ADR-0019 D1)
   } finally {
     if (!keep) rmSync(GENERATED, { force: true });
     if (!keepBlood) rmSync(PROMPT_GEN, { force: true });
   }
-  generateManifests(outDir, version); // §2.2 step 4: manifests + hook configs from adapters/table.ts (impl/13 §3)
-  const sqliteDir = process.env.SQLITE_AMALGAMATION;
-  if (sqliteDir === undefined || !existsSync(path.join(sqliteDir, "sqlite3.c")) || !existsSync(path.join(sqliteDir, "sqlite3.h"))) {
-    throw new BuildError("SQLITE_AMALGAMATION must point to the SQLite 3.55.0 amalgamation; run the build inside `nix develop`");
-  }
-  // Blood keeps package C sources inside the package; the SQLite amalgamation stays in the
-  // toolchain folder and the compiler wrapper finds it through the C include search path.
-  process.env.NIX_CFLAGS_COMPILE = `${process.env.NIX_CFLAGS_COMPILE ?? ""} -isystem ${sqliteDir}`.trim();
-  process.env.CPATH = process.env.CPATH === undefined ? sqliteDir : `${process.env.CPATH}${path.delimiter}${sqliteDir}`;
-  await buildHookBinary(outDir); // non-JS native hook binary; --generated-only skips this
-  copyFixture(outDir); // §2.2 step 5
-  copySkills(outDir); // §2.2 step 6
-  copyPackageDocs(outDir, version); // D-NPM-README-1, D-NPM-README-2
-  writeHashes(outDir); // §2.2 step 8: last, so SHA256SUMS covers the full tree
-  assertOutTree(outDir); // read-only check of the finished tree (ADR-0019 D1)
 }
 
 try {

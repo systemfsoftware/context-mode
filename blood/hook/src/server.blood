@@ -284,7 +284,7 @@ fn handle_tools_call(
     }
     if name == "ctx_index" {
         let modern = params_is_modern(params_raw.clone())
-        let reply = idx_ctx_index_content(params_raw.clone(), agent, server_id, clone_strs(forward), state[3].clone(), store, mut store_paths)
+        let reply = idx_ctx_index_content(params_raw.clone(), agent, server_id, clone_strs(forward), state[3].clone(), state[4].clone(), store, mut store_paths)
         let is_err = if reply.is_error { "true" } else { "false" }
         let result = if modern {
             "{\"content\":[{\"type\":\"text\",\"text\":${quote_json(reply.text)}}],\"isError\":${is_err},\"resultType\":\"complete\",${SERVER_INFO_META_JSON}}"
@@ -363,8 +363,8 @@ priv fn handle_request(lock: Shared<Mutex<u64>>, ctl: std.sync.Sink<str>, agent:
     emit_error(lock, msg.id_raw, -32601, "Method not found")
 }
 
-priv fn stdin_loop(ctl: std.sync.Sink<str>, lock: Shared<Mutex<u64>>, agent: str, server_id: str, forward: Vec<str>) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, Shim, Sqlite } {
-    let state: Vec<str> = ["2024-11-05".clone(), "null".clone(), "null".clone(), "".clone()]
+priv fn stdin_loop(ctl: std.sync.Sink<str>, lock: Shared<Mutex<u64>>, agent: str, server_id: str, forward: Vec<str>, node: str) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, Shim, Sqlite } {
+    let state: Vec<str> = ["2024-11-05".clone(), "null".clone(), "null".clone(), "".clone(), node.clone()]
     let store_holder = Shared.new_mutex<u64>(0)
     let store_paths: Vec<str> = []
     let pending = std.bytes.Bytes.new()
@@ -858,7 +858,7 @@ pub fn server_main(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
             let t = fork { child_manager(rx.share(), ol.share()) }
             let sink = ctl_sink.share()
             let lock = out_lock.share()
-            stdin_loop(sink, lock, agent.clone(), server_id.clone(), clone_strs(parsed.forward.clone()))
+            stdin_loop(sink, lock, agent.clone(), server_id.clone(), clone_strs(parsed.forward.clone()), parsed.node.clone())
             sink.release()
             Shared.release_mutex(move lock)
             let _ = t.join_ok()

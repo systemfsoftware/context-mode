@@ -21,6 +21,7 @@ release-out/
 /result
 /result-*
 src/prompt/_generated.ts
+blood/hook/src/prompt_gen.blood
 packages/*/dist/
 *.tsbuildinfo
 .DS_Store

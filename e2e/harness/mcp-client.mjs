@@ -32,11 +32,10 @@ function childEnv(env) {
 }
 
 export function spawnBundle(bundlePath, env, args = [], opts = {}) {
-  // The native server front is the only program a host starts; the bundle stays beside it
-  // for the unported tools it proxies to.
+  // The native server front is the only program a host starts; a missing binary fails the case.
   const native = path.join(path.dirname(bundlePath), "hook");
-  const useNative = path.basename(bundlePath) === "server.mjs" && existsSync(native);
-  const child = spawn(useNative ? native : process.execPath, useNative ? ["server", ...args] : [bundlePath, ...args], {
+  if (!existsSync(native)) throw new Error(`mcp-client: native server binary missing: ${native}`);
+  const child = spawn(native, ["server", ...args], {
     stdio: ["pipe", "pipe", "pipe"],
     env: childEnv(env),
     ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }),

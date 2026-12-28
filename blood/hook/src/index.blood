@@ -497,6 +497,7 @@ pub fn idx_ctx_index_content(
     server_id: str,
     forward: Vec<str>,
     client_name: str,
+    node: str,
     store: Shared<Mutex<u64>>,
     mut store_paths: Vec<str>
 ) -> IndexReply needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, Shim } {
@@ -529,7 +530,7 @@ pub fn idx_ctx_index_content(
         if pt_jc_has(ac, "source") && source_opt.is_none() {
             return idx_error_reply("ctx_index: Invalid input: expected string for source. Correct call: ctx_index({path:\"file.md\"})")
         }
-        return idx_ctx_index_path(params_raw, agent, server_id, forward, client_name, store, mut store_paths, path, source_opt)
+        return idx_ctx_index_path(params_raw, agent, server_id, forward, client_name, node, store, mut store_paths, path, source_opt)
     }
     if has_url {
         return idx_error_reply("Indexed 0 source(s), 0 chunk(s). url is not wired yet.")
@@ -1236,6 +1237,7 @@ pub fn idx_ctx_index_path(
     server_id: str,
     forward: Vec<str>,
     client_name: str,
+    node: str,
     store: Shared<Mutex<u64>>,
     mut store_paths: Vec<str>,
     path_input: str,
