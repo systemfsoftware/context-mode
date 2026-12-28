@@ -1,0 +1,1752 @@
+namespace context_mode_hook
+
+// ctx_stats: the report of what this project's store saved (port of src/core/tools/stats.ts).
+// Reads one snapshot of the open store handle; opens and closes nothing on its own.
+
+const STATS_WIDTH: u64 = 80u64
+const STATS_BYTES_PER_TOKEN: f64 = 4.0f64
+const STATS_MAX_TOOL_ROWS: u64 = 12u64
+const STATS_LABEL_W: u64 = 21u64
+const STATS_LABEL_MAX: u64 = 20u64
+const STATS_CALLS_W: u64 = 7u64
+const STATS_NUM_W: u64 = 11u64
+const STATS_PCT_W: u64 = 8u64
+const STATS_KIND_W: u64 = 9u64
+const STATS_HEAD_BAR: u64 = 40u64
+const STATS_ROW_BAR: u64 = 8u64
+const STATS_KIND_BAR: u64 = 20u64
+const STATS_KIB: f64 = 1024.0f64
+const STATS_MILLION: f64 = 1000000.0f64
+const STATS_MS_PER_MINUTE: f64 = 60000.0f64
+const STATS_MINUTES_PER_HOUR: f64 = 60.0f64
+const STATS_HOURS_PER_DAY: f64 = 24.0f64
+const STATS_CLOCK_DIGITS: u64 = 2u64
+const STATS_THOUSAND: f64 = 1000.0f64
+const STATS_WHOLE_FROM: f64 = 10.0f64
+const STATS_WINDOW_TOKENS: f64 = 200000.0f64
+const STATS_DAYS: i64 = 7i64
+const STATS_TOP_OUTPUTS: u64 = 3u64
+const STATS_CARD_W: u64 = 19u64
+const STATS_DAY_BAR: u64 = 48u64
+const STATS_PER_DAY: i64 = 86400000i64
+const STATS_OUTPUT_CAP: i64 = 16384i64
+const STATS_RUN_PREFIX: str = "run.mjs:"
+const STATS_SQLITE_NULL: i32 = 5i32
+
+const STATS_REPORT_TITLE: str = "context-mode stats"
+const STATS_NO_DATA: str = "no data — no tool calls recorded yet"
+const STATS_UNKNOWN_FIELD_LINE: str = "ctx_stats: unknown field — this tool takes no arguments."
+const STATS_TOKEN_NOTE: str = "  (at 4 bytes per token; a Claude context window is 200K tokens)"
+const STATS_FOOTER_URL: str = "https://contextmode.ai/?utm_source=ctx_stats&utm_medium=stats&utm_content=footer"
+const STATS_REPO_LINE: str = "github.com/mksglu/context-mode"
+const STATS_EMPTY_LINE1: str = "Ready. Your savings show up here after the first tool call."
+const STATS_EMPTY_LINE2: str = "Large outputs from ctx_execute, ctx_batch and ctx_index stay in the"
+const STATS_EMPTY_LINE3: str = "sandbox, and only the short answer goes to the chat."
+const STATS_UNITS: [str; 4] = ["KB", "MB", "GB", "TB"]
+const STATS_TOKEN_UNITS: [str; 4] = ["K", "M", "B", "T"]
+const STATS_WAY_CHARS: [str; 4] = ["█", "▓", "▒", "░"]
+const STATS_WAY_NAMES: [str; 4] = ["sandbox run", "index + search", "hook sent to sandbox", "hook cut down"]
+const STATS_KIND_KEYS: [str; 6] = ["index", "edit", "toolerr", "decision", "cmd", "prompt"]
+const STATS_KIND_NAMES: [str; 6] = ["Content indexed", "File edits", "Issues kept", "Your decisions", "Other tool calls", "Your prompts"]
+const STATS_JOURNAL_HINTS: [str; 2] = [
+    "ctx_resume brings back your last task, files changed and open issues",
+    "after a compact or a restart; ctx_search finds indexed content by words.",
+]
+
+@derive(Copy)
+struct STTotals {
+    calls: f64
+    produced: f64
+    returned: f64
+    saved: f64
+}
+
+struct STGroup {
+    session: str
+    agent: str
+    subagent: Option<str>
+    t: STTotals
+}
+
+struct STNamed {
+    name: str
+    t: STTotals
+}
+
+struct STSubRef {
+    agent: str
+    name: str
+}
+
+struct STSubRow {
+    agent: str
+    name: str
+    t: STTotals
+}
+
+@derive(Copy)
+struct STKindCounts {
+    session: f64
+    project: f64
+}
+
+@derive(Copy)
+struct STDay {
+    day: i64
+    calls: f64
+    sandbox: f64
+    index: f64
+    redirect: f64
+    replace: f64
+}
+
+struct STFacts {
+    groups: Vec<STGroup>
+    tools: Vec<STNamed>
+    kinds: Map<str, STKindCounts>
+    span: f64
+    sessions: f64
+    agents: f64
+    days: f64
+    src_count: f64
+    src_chunks: f64
+    src_bytes: f64
+    db_bytes: f64
+    top: Vec<STNamed>
+    replaced: f64
+    redirected: f64
+    week: Vec<STDay>
+    host_map: Map<str, STTotals>
+    host_rows: Vec<STNamed>
+    sub_rows: Vec<STSubRow>
+}
+
+fn st_empty() -> STTotals {
+    STTotals { calls: 0.0f64, produced: 0.0f64, returned: 0.0f64, saved: 0.0f64 }
+}
+
+fn st_totals(calls: f64, produced: f64, returned: f64) -> STTotals {
+    let diff = produced - returned
+    let saved = if diff > 0.0f64 { diff } else { 0.0f64 }
+    STTotals { calls, produced, returned, saved }
+}
+
+fn st_add(a: STTotals, b: STTotals) -> STTotals {
+    STTotals {
+        calls: a.calls + b.calls,
+        produced: a.produced + b.produced,
+        returned: a.returned + b.returned,
+        saved: a.saved + b.saved,
+    }
+}
+
+// ---- JavaScript-compatible text and number formatting ----
+
+fn st_pad2(n: i64) -> str {
+    if n < 10i64 {
+        "0${n}"
+    } else {
+        "${n}"
+    }
+}
+
+fn st_pad_zeros(n: u64, width: u64) -> str {
+    let digits = "${n}"
+    if digits.len() >= width {
+        return digits
+    }
+    let out = std.bytes.Bytes.with_capacity(width)
+    let missing = width - digits.len()
+    let i: u64 = 0u64
+    while i < missing {
+        out.push_byte('0')
+        i += 1u64
+    }
+    out.push_str(digits)
+    out.to_str() ?? digits
+}
+
+// JS Date#toISOString year rule: 0000..9999 without a sign, else signed six digits.
+fn st_iso_year(y: i64) -> str {
+    if y >= 0i64 && y <= 9999i64 {
+        return st_pad_zeros(y.to_u64(), 4u64)
+    }
+    if y < 0i64 {
+        return "-${st_pad_zeros((-y).to_u64(), 6u64)}"
+    }
+    "+${st_pad_zeros(y.to_u64(), 6u64)}"
+}
+
+fn st_ymd(day: i64) -> str {
+    let z = day + 719468i64
+    let era = std.i64.div_floor(z, 146097i64)
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y0 = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m0 = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let y = if m0 <= 2i64 { y0 + 1i64 } else { y0 }
+    "${st_iso_year(y)}-${st_pad2(m0)}-${st_pad2(d)}"
+}
+
+fn st_mmdd(day: i64) -> str {
+    let s = st_ymd(day)
+    if s.len() <= 5u64 {
+        return "".clone()
+    }
+    s[5u64..s.len()].clone()
+}
+
+fn st_utf16_len(s: str) -> u64 {
+    let n = s.len()
+    let i: u64 = 0u64
+    let units: u64 = 0u64
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        units += if d.c >= 0x10000u32 { 2u64 } else { 1u64 }
+        i += d.len
+    }
+    units
+}
+
+fn st_cp_cmp_utf16(a: u32, b: u32) -> std.Ordering {
+    let a_sup = a >= 0x10000u32
+    let b_sup = b >= 0x10000u32
+    if a_sup == b_sup {
+        if a < b { return .Less }
+        if a > b { return .Greater }
+        return .Equal
+    }
+    if a_sup {
+        let h = 0xD800u32 + ((a - 0x10000u32) >> 10u32)
+        if h < b { .Less } else if h > b { .Greater } else { .Equal }
+    } else {
+        let h = 0xD800u32 + ((b - 0x10000u32) >> 10u32)
+        if a < h { .Less } else if a > h { .Greater } else { .Equal }
+    }
+}
+
+fn st_cmp_utf16(a: str, b: str) -> std.Ordering {
+    let la = a.len()
+    let lb = b.len()
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+    while ia < la && ib < lb {
+        let da = std.text.decode_char(a, ia)
+        let db = std.text.decode_char(b, ib)
+        match st_cp_cmp_utf16(da.c, db.c) {
+            .Less => return .Less,
+            .Greater => return .Greater,
+            .Equal => {}
+        }
+        ia += da.len
+        ib += db.len
+    }
+    if ia < la { return .Greater }
+    if ib < lb { return .Less }
+    .Equal
+}
+
+fn st_take_codepoints(s: str, count: u64) -> str {
+    if count == 0u64 {
+        return "".clone()
+    }
+    let n = s.len()
+    let i: u64 = 0u64
+    let seen: u64 = 0u64
+    while i < n {
+        if seen == count {
+            break
+        }
+        let d = std.text.decode_char(s, i)
+        i += d.len
+        seen += 1u64
+    }
+    s[0u64..i].clone()
+}
+
+fn st_pad_end(s: str, width: u64) -> str {
+    let len = st_utf16_len(s)
+    if len >= width {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len() + (width - len))
+    out.push_str(s)
+    let i: u64 = 0u64
+    while i < width - len {
+        out.push_byte(' ')
+        i += 1u64
+    }
+    out.to_str() ?? s.clone()
+}
+
+fn st_pad_start(s: str, width: u64) -> str {
+    let len = st_utf16_len(s)
+    if len >= width {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len() + (width - len))
+    let i: u64 = 0u64
+    while i < width - len {
+        out.push_byte(' ')
+        i += 1u64
+    }
+    out.push_str(s)
+    out.to_str() ?? s.clone()
+}
+
+fn st_trim_end_spaces(s: str) -> str {
+    let n = s.len()
+    while n > 0u64 && s.byte(n - 1u64) == ' ' {
+        n -= 1u64
+    }
+    s[0u64..n].clone()
+}
+
+fn st_repeat(s: str, count: u64) -> str {
+    std.text.repeat(s, count)
+}
+
+// JS Math.round for non-negative and negative finite values (ties toward +infinity).
+fn st_js_round(x: f64) -> f64 {
+    if x != x {
+        return x
+    }
+    if x >= 4503599627370496.0f64 || x <= -4503599627370496.0f64 {
+        return x
+    }
+    let f = std.f64.floor(x)
+    let frac = x - f
+    if frac >= 0.5f64 {
+        f + 1.0f64
+    } else {
+        if f == 0.0f64 && x < 0.0f64 {
+            std.f64.from_bits(0x8000000000000000u64)
+        } else {
+            f
+        }
+    }
+}
+
+// Expand the compiler's shortest float text into plain decimal digits (like JS Number#toString below 1e21).
+fn st_expand_decimal(raw: str) -> str {
+    let n = raw.len()
+    let mut_e: i64 = -1i64
+    let ei: u64 = 0u64
+    while ei < n {
+        let b = raw.byte(ei)
+        if b == 'e' || b == 'E' {
+            mut_e = ei.to_i64()
+            break
+        }
+        ei += 1u64
+    }
+    let mant = if mut_e >= 0i64 { raw[0u64..mut_e.to_u64()].clone() } else { raw.clone() }
+    let mut_exp: i64 = 0i64
+    if mut_e >= 0i64 && mut_e.to_u64() + 1u64 < n {
+        let ex = raw[mut_e.to_u64() + 1u64..n].clone()
+        mut_exp = try { std.text.parse_i64(ex)? } catch {
+            std.Malformed { .. } => 0i64,
+            std.Overflow { .. } => 0i64,
+        }
+    }
+    let mn = mant.len()
+    let mut_dot: i64 = -1i64
+    let di: u64 = 0u64
+    while di < mn {
+        if mant.byte(di) == '.' {
+            mut_dot = di.to_i64()
+            break
+        }
+        di += 1u64
+    }
+    let int_part = if mut_dot >= 0i64 { mant[0u64..mut_dot.to_u64()].clone() } else { mant.clone() }
+    let frac_part = if mut_dot >= 0i64 && mut_dot.to_u64() + 1u64 < mn {
+        mant[mut_dot.to_u64() + 1u64..mn].clone()
+    } else {
+        "".clone()
+    }
+    let digits = std.bytes.Bytes.with_capacity(int_part.len() + frac_part.len())
+    digits.push_str(int_part)
+    digits.push_str(frac_part)
+    let digit_s = digits.to_str() ?? ""
+    let pos = int_part.len().to_i64() + mut_exp
+    let dlen = digit_s.len().to_i64()
+    let out = std.bytes.Bytes.new()
+    if pos <= 0i64 {
+        out.push_str("0.")
+        let zeros = (-pos).to_u64()
+        let zi: u64 = 0u64
+        while zi < zeros {
+            out.push_byte('0')
+            zi += 1u64
+        }
+        out.push_str(digit_s)
+    } else if pos >= dlen {
+        out.push_str(digit_s)
+        let zeros = (pos - dlen).to_u64()
+        let zi: u64 = 0u64
+        while zi < zeros {
+            out.push_byte('0')
+            zi += 1u64
+        }
+    } else {
+        out.push_str(digit_s[0u64..pos.to_u64()].clone())
+        out.push_byte('.')
+        out.push_str(digit_s[pos.to_u64()..digit_s.len()].clone())
+    }
+    let joined = out.to_str() ?? raw.clone()
+    if std.text.contains(joined, ".") {
+        let mut_end = joined.len()
+        let mut_saw_dot = false
+        let si: u64 = 0u64
+        while si < joined.len() {
+            if joined.byte(si) == '.' {
+                mut_saw_dot = true
+                let _ = si
+            }
+            si += 1u64
+        }
+        if mut_saw_dot {
+            while mut_end > 0u64 && joined.byte(mut_end - 1u64) == '0' {
+                mut_end -= 1u64
+            }
+            if mut_end > 0u64 && joined.byte(mut_end - 1u64) == '.' {
+                mut_end -= 1u64
+            }
+            return joined[0u64..mut_end].clone()
+        }
+    }
+    let _ = joined
+    joined
+}
+
+// Decimal digits of a non-negative integer-valued f64, matching JS Number#toString.
+fn st_js_integer_digits(x: f64) -> str {
+    if x == 0.0f64 {
+        return "0".clone()
+    }
+    let raw = std.text.show(x)
+    st_expand_decimal(raw)
+}
+
+fn st_group_digits(digits: str) -> str {
+    let n = digits.len()
+    let out = std.bytes.Bytes.with_capacity(n + n / 3u64)
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 && (n - i) % 3u64 == 0u64 {
+            out.push_byte(',')
+        }
+        out.push_byte(digits.byte(i))
+        i += 1u64
+    }
+    out.to_str() ?? digits.clone()
+}
+
+// Intl.NumberFormat("en-US", { maximumFractionDigits: 0 }).format(Math.round(n))
+fn st_int(n: f64) -> str {
+    let r = st_js_round(n)
+    if r == 0.0f64 {
+        if (std.f64.to_bits(r) >> 63u64) != 0u64 {
+            return "-0".clone()
+        }
+        return "0".clone()
+    }
+    let neg = r < 0.0f64
+    let abs = if neg { -r } else { r }
+    let grouped = st_group_digits(st_js_integer_digits(abs))
+    if neg {
+        "-${grouped}"
+    } else {
+        grouped
+    }
+}
+
+// JS Number#toString for a finite number whose value is an integer (table cells).
+fn st_js_int_str(x: f64) -> str {
+    if x == 0.0f64 {
+        if (std.f64.to_bits(x) >> 63u64) != 0u64 {
+            return "0".clone()
+        }
+        return "0".clone()
+    }
+    let neg = x < 0.0f64
+    let abs = if neg { -x } else { x }
+    let digits = st_js_integer_digits(abs)
+    if neg {
+        "-${digits}"
+    } else {
+        digits
+    }
+}
+
+// Fallback for huge magnitudes where x * 10 does not fit u64; report byte values stay far below.
+fn st_fixed1_huge(x: f64) -> str {
+    let raw = st_expand_decimal(std.text.show(x))
+    let parts = raw.split(".")
+    if parts.len() < 2u64 {
+        return "${raw}.0"
+    }
+    let frac = parts[1].clone()
+    if frac.len() == 0u64 {
+        return "${parts[0]}.0"
+    }
+    if frac.len() == 1u64 {
+        return raw
+    }
+    // Round half up on the first dropped digit; at these magnitudes doubles hold only .0 or .5.
+    "${parts[0]}.${frac[0u64..1u64].clone()}"
+}
+
+fn st_fixed1(x: f64) -> str {
+    if x != x {
+        return "NaN".clone()
+    }
+    let bits = std.f64.to_bits(x)
+    let sign = (bits >> 63u64) != 0u64
+    if sign && x != 0.0f64 {
+        return "-${st_fixed1(-x)}"
+    }
+    if x == 0.0f64 {
+        return "0.0".clone()
+    }
+    let exp_bits = (bits >> 52u64) & 0x7ffu64
+    if exp_bits == 0x7ffu64 {
+        return "Infinity".clone()
+    }
+    let mantissa = bits & 0xfffffffffffffu64
+    let m: u64 = if exp_bits == 0u64 { mantissa } else { (1u64 << 52u64) | mantissa }
+    let e: i64 = if exp_bits == 0u64 { -1074i64 } else { exp_bits.to_i64() - 1075i64 }
+    let a = m * 5u64
+    let p = e + 1i64
+    let n: u64 = if p >= 0i64 {
+        if p > 7i64 {
+            return st_fixed1_huge(x)
+        }
+        let shift = p.to_u64()
+        let max_a = std.u64.MAX >> shift
+        if a > max_a {
+            return st_fixed1_huge(x)
+        }
+        a << shift
+    } else {
+        let k = (-p).to_u64()
+        if k >= 64u64 {
+            0u64
+        } else {
+            let q = a >> k
+            let mask = (1u64 << k) - 1u64
+            let rem = a & mask
+            let half = 1u64 << (k - 1u64)
+            if rem >= half { q + 1u64 } else { q }
+        }
+    }
+    let int_part = n / 10u64
+    let frac = n % 10u64
+    "${int_part}.${frac}"
+}
+
+fn st_whole(v: f64) -> str {
+    if v >= STATS_WHOLE_FROM {
+        st_int(v)
+    } else {
+        st_fixed1(v)
+    }
+}
+
+fn st_pct(t: STTotals) -> str {
+    let denom = if t.produced > 1.0f64 { t.produced } else { 1.0f64 }
+    let val = (t.saved * 100.0f64) / denom
+    "${st_fixed1(val)}%"
+}
+
+fn st_reduction_pct_str(t: STTotals) -> str {
+    if t.calls == 0.0f64 {
+        return "0".clone()
+    }
+    let denom = if t.produced > 1.0f64 { t.produced } else { 1.0f64 }
+    let val = (t.saved * 100.0f64) / denom
+    let s = st_fixed1(val)
+    if s.ends_with(".0") {
+        s[0u64..s.len() - 2u64].clone()
+    } else {
+        s
+    }
+}
+
+fn st_bytes(n: f64) -> str {
+    if n < 0.0f64 {
+        return "-${st_bytes(-n)}"
+    }
+    if n < STATS_KIB {
+        return "${st_int(n)} B"
+    }
+    let v0 = n / STATS_KIB
+    let mut_v = v0
+    let mut_u: u64 = 0u64
+    while mut_v >= STATS_KIB && mut_u < STATS_UNITS.len() - 1u64 {
+        mut_v = mut_v / STATS_KIB
+        mut_u += 1u64
+    }
+    "${st_fixed1(mut_v)} ${STATS_UNITS[mut_u]}"
+}
+
+fn st_count(n: f64) -> str {
+    if n < STATS_MILLION {
+        st_int(n)
+    } else {
+        "${st_fixed1(n / STATS_MILLION)}M"
+    }
+}
+
+fn st_plural(n: f64, word: str) -> str {
+    let suffix = if n == 1.0f64 { "" } else { "s" }
+    "${st_int(n)} ${word}${suffix}"
+}
+
+fn st_tokens(n: f64) -> str {
+    if n < STATS_THOUSAND {
+        return st_int(n)
+    }
+    let v0 = n / STATS_THOUSAND
+    let mut_v = v0
+    let mut_u: u64 = 0u64
+    while mut_v >= STATS_THOUSAND && mut_u < STATS_TOKEN_UNITS.len() - 1u64 {
+        mut_v = mut_v / STATS_THOUSAND
+        mut_u += 1u64
+    }
+    "${st_whole(mut_v)}${STATS_TOKEN_UNITS[mut_u]}"
+}
+
+fn st_span(ms: f64) -> str {
+    let min = std.f64.floor(ms / STATS_MS_PER_MINUTE)
+    if min < 1.0f64 {
+        return "<1m".clone()
+    }
+    if min < STATS_MINUTES_PER_HOUR {
+        return "${st_js_int_str(min)}m"
+    }
+    let h = std.f64.floor(min / STATS_MINUTES_PER_HOUR)
+    if h < STATS_HOURS_PER_DAY {
+        let rem = min % STATS_MINUTES_PER_HOUR
+        let rem_s = st_pad_zeros(rem.to_u64(), STATS_CLOCK_DIGITS)
+        return "${st_js_int_str(h)}h ${rem_s}m"
+    }
+    let d = std.f64.floor(h / STATS_HOURS_PER_DAY)
+    let remh = h % STATS_HOURS_PER_DAY
+    "${st_js_int_str(d)}d ${st_js_int_str(remh)}h"
+}
+
+fn st_label(s: str) -> str {
+    let chars = std.text.char_count(s)
+    let cut = if chars > STATS_LABEL_MAX {
+        "${st_take_codepoints(s, STATS_LABEL_MAX - 1u64)}…"
+    } else {
+        s.clone()
+    }
+    st_pad_end(cut, STATS_LABEL_W)
+}
+
+fn st_right(v: str, width: u64) -> str {
+    " ${st_pad_start(v, width - 1u64)}"
+}
+
+fn st_bar(value: f64, max: f64, width: u64, fill: str, rest: str) -> str {
+    let mut_n: u64 = 0u64
+    if value > 0.0f64 && max > 0.0f64 {
+        let scaled = (value / max) * width.to_f64()
+        let rounded = st_js_round(scaled)
+        let clamped = if rounded < 1.0f64 { 1.0f64 } else if rounded > width.to_f64() { width.to_f64() } else { rounded }
+        mut_n = clamped.to_u64()
+    }
+    let out = std.bytes.Bytes.with_capacity(fill.len() * mut_n + rest.len() * (width - mut_n))
+    let i: u64 = 0u64
+    while i < mut_n {
+        out.push_str(fill)
+        i += 1u64
+    }
+    let j: u64 = mut_n
+    while j < width {
+        out.push_str(rest)
+        j += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+fn st_stack(sandbox: f64, index: f64, redirect: f64, replace: f64, max: f64, width: u64) -> str {
+    let parts: [f64; 4] = [sandbox, index, redirect, replace]
+    let mut_total = 0.0f64
+    let mut_at: u64 = 0u64
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 4u64 {
+        mut_total += parts[i]
+        let end_f = if max <= 0.0f64 { 0.0f64 } else { st_js_round((mut_total / max) * width.to_f64()) }
+        let end = if end_f < 0.0f64 { 0u64 } else if end_f > width.to_f64() { width } else { end_f.to_u64() }
+        if end > mut_at {
+            let k: u64 = 0u64
+            while k < end - mut_at {
+                out.push_str(STATS_WAY_CHARS[i])
+                k += 1u64
+            }
+            mut_at = end
+        }
+        i += 1u64
+    }
+    if out.len() == 0u64 && mut_total > 0.0f64 {
+        let mut_best = parts[0]
+        let mut_idx: u64 = 0u64
+        let j: u64 = 1u64
+        while j < 4u64 {
+            if parts[j] > mut_best {
+                mut_best = parts[j]
+                mut_idx = j
+            }
+            j += 1u64
+        }
+        out.push_str(STATS_WAY_CHARS[mut_idx])
+    }
+    out.to_str() ?? ""
+}
+
+fn st_cards(cells: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("  ")
+    for c in cells {
+        out.push_str(st_pad_end(c, STATS_CARD_W))
+    }
+    let s = out.to_str() ?? ""
+    st_trim_end_spaces(s)
+}
+
+fn st_window_line(saved: f64) -> str {
+    let t = saved / STATS_BYTES_PER_TOKEN
+    let share = t / STATS_WINDOW_TOKENS
+    let win = "a ${st_tokens(STATS_WINDOW_TOKENS)} window"
+    let head = "  about ${st_tokens(t)} tokens kept out"
+    if share >= 1.0f64 {
+        return "${head}, ${st_whole(share)} times ${win}"
+    }
+    let p = share * 100.0f64
+    if p * STATS_WHOLE_FROM < 1.0f64 {
+        head
+    } else {
+        "${head}, ${st_whole(p)}% of ${win}"
+    }
+}
+
+// ---- aggregation, sorting and tables ----
+
+fn st_add_group(acc: STTotals, g: STGroup) -> STTotals {
+    st_add(acc, g.t)
+}
+
+fn st_sum_groups(groups: Vec<STGroup>) -> STTotals {
+    let acc = st_empty()
+    for g in groups {
+        acc = st_add(acc, g.t)
+    }
+    acc
+}
+
+fn st_sum_session(groups: Vec<STGroup>, sid: str) -> STTotals {
+    let acc = st_empty()
+    for g in groups {
+        if g.session == sid {
+            acc = st_add(acc, g.t)
+        }
+    }
+    acc
+}
+
+fn st_tool_name(tool: str) -> str {
+    if tool.starts_with("ctx_") {
+        tool.clone()
+    } else {
+        "hook ${tool}"
+    }
+}
+
+fn st_is_index_tool(name: str) -> bool {
+    name == "ctx_index" || name == "ctx_search"
+}
+
+fn st_by_saved(a: STNamed, b: STNamed) -> std.Ordering {
+    if a.t.saved > b.t.saved { return .Less }
+    if a.t.saved < b.t.saved { return .Greater }
+    if a.t.produced > b.t.produced { return .Less }
+    if a.t.produced < b.t.produced { return .Greater }
+    if a.t.returned < b.t.returned { return .Less }
+    if a.t.returned > b.t.returned { return .Greater }
+    st_cmp_utf16(a.name, b.name)
+}
+
+fn st_sum_named(items: Vec<STNamed>) -> STTotals {
+    let acc = st_empty()
+    for x in items {
+        acc = st_add(acc, x.t)
+    }
+    acc
+}
+
+fn st_join_index(move tools: Vec<STNamed>) -> Vec<STNamed> {
+    let mut_count: u64 = 0u64
+    let mut_total = st_empty()
+    let i: u64 = 0u64
+    while i < tools.len() {
+        if st_is_index_tool(tools[i].name) {
+            mut_count += 1u64
+            mut_total = st_add(mut_total, tools[i].t)
+        }
+        i += 1u64
+    }
+    if mut_count <= 1u64 {
+        return tools
+    }
+    let name = "ctx_index + ctx_search".replace(" + ctx_", " + ")
+    let diff = mut_total.produced - mut_total.returned
+    let saved = if diff > 0.0f64 { diff } else { 0.0f64 }
+    let one = STNamed { name, t: STTotals { calls: mut_total.calls, produced: mut_total.produced, returned: mut_total.returned, saved } }
+    let out: Vec<STNamed> = []
+    let k: u64 = 0u64
+    while k < tools.len() {
+        if !st_is_index_tool(tools[k].name) {
+            out.push(STNamed { name: tools[k].name.clone(), t: tools[k].t })
+        }
+        k += 1u64
+    }
+    out.push(one)
+    out
+}
+
+fn st_tool_rows(tools: Vec<STNamed>) -> Vec<STNamed> {
+    let mapped: Vec<STNamed> = []
+    for t in tools {
+        let diff = t.t.produced - t.t.returned
+        let saved = if diff > 0.0f64 { diff } else { 0.0f64 }
+        mapped.push(STNamed { name: t.name.clone(), t: STTotals { calls: t.t.calls, produced: t.t.produced, returned: t.t.returned, saved } })
+    }
+    let joined = st_join_index(move mapped)
+    let named: Vec<STNamed> = []
+    for t in joined {
+        named.push(STNamed { name: st_tool_name(t.name), t: t.t })
+    }
+    named.sort_by({ (a: STNamed, b: STNamed) -> std.Ordering => st_by_saved(a, b) })
+    let zero: Vec<STNamed> = []
+    let positive: Vec<STNamed> = []
+    for t in move named {
+        if t.t.saved <= 0.0f64 {
+            zero.push(move t)
+        } else {
+            positive.push(move t)
+        }
+    }
+    let fold_zeros = zero.len() > 1u64
+    let keep: Vec<STNamed> = []
+    for t in move positive {
+        keep.push(move t)
+    }
+    let fold: Vec<STNamed> = []
+    if fold_zeros {
+        for z in move zero {
+            fold.push(move z)
+        }
+    } else {
+        for z in move zero {
+            keep.push(move z)
+        }
+    }
+    let room = if fold.len() > 0u64 { STATS_MAX_TOOL_ROWS - 1u64 } else { STATS_MAX_TOOL_ROWS }
+    let over = keep.len() > room
+    let shown: Vec<STNamed> = []
+    let rest: Vec<STNamed> = []
+    let i: u64 = 0u64
+    let cut = STATS_MAX_TOOL_ROWS - 1u64
+    for k in move keep {
+        if over && i >= cut {
+            rest.push(move k)
+        } else {
+            shown.push(move k)
+        }
+        i += 1u64
+    }
+    if fold_zeros {
+        for z in move fold {
+            rest.push(move z)
+        }
+    }
+    let out = shown
+    if rest.len() == 0u64 {
+        return out
+    }
+    let total = st_sum_named(rest)
+    let label = "other (${st_plural(rest.len().to_f64(), "tool")})"
+    out.push(STNamed { name: label, t: total })
+    out
+}
+
+fn st_table_row(label: str, t: STTotals) -> str {
+    let last = if t.calls == 0.0f64 { STATS_NO_DATA.clone() } else { st_reduction_pct_str(t) }
+    "| ${label} | ${st_js_int_str(t.produced)} B | ${st_js_int_str(t.returned)} B | ${st_js_int_str(t.saved)} B | ${last} |"
+}
+
+fn st_table(title: str, rows: Vec<STNamed>) -> Vec<str> {
+    let mut_max = 0.0f64
+    for r in rows {
+        if r.t.saved > mut_max {
+            mut_max = r.t.saved
+        }
+    }
+    let out: Vec<str> = []
+    let head = "  ${st_pad_end(title, STATS_LABEL_W)}${st_right("Calls", STATS_CALLS_W)}${st_right("Made", STATS_NUM_W)}${st_right("Sent", STATS_NUM_W)}${st_right("Kept out", STATS_NUM_W)}${st_right("%", STATS_PCT_W)}"
+    out.push(head)
+    for r in rows {
+        let line = "  ${st_label(r.name)}${st_right(st_count(r.t.calls), STATS_CALLS_W)}${st_right(st_bytes(r.t.produced), STATS_NUM_W)}${st_right(st_bytes(r.t.returned), STATS_NUM_W)}${st_right(st_bytes(r.t.saved), STATS_NUM_W)}${st_right(st_pct(r.t), STATS_PCT_W)} ${st_bar(r.t.saved, mut_max, STATS_ROW_BAR, "█", "")}"
+        out.push(st_trim_end_spaces(line))
+    }
+    out
+}
+
+// ---- SQLite reads ----
+
+fn st_col_text(stmt: u64, col: i32) -> str needs { Sqlite } {
+    if Sqlite.column_type(stmt, col) == STATS_SQLITE_NULL {
+        return "null".clone()
+    }
+    let n = Sqlite.column_bytes(stmt, col)
+    if n <= 0i64 {
+        return "".clone()
+    }
+    let len = n.to_u64()
+    let buf: Vec<u8> = Vec.filled<u8>(len, 0u8)
+    let got = Sqlite.column_text(stmt, col, mut buf.items.slice_mut(0u64, len))
+    let m = if got <= 0i64 {
+        0u64
+    } else {
+        let g = got.to_u64()
+        if g > len { len } else { g }
+    }
+    let view = buf.view_of()
+    std.text.from_utf8_lossy(view[0u64..m])
+}
+
+fn st_col_text_opt(stmt: u64, col: i32) -> Option<str> needs { Sqlite } {
+    if Sqlite.column_type(stmt, col) == STATS_SQLITE_NULL {
+        .None
+    } else {
+        .Some(st_col_text(stmt, col))
+    }
+}
+
+fn st_col_f64(stmt: u64, col: i32) -> f64 needs { Sqlite } {
+    Sqlite.column_double(stmt, col)
+}
+
+fn st_way_of(tool: str) -> u64 {
+    if st_is_index_tool(tool) {
+        1u64
+    } else if tool.starts_with("ctx_") {
+        0u64
+    } else {
+        3u64
+    }
+}
+
+fn st_read_week(store: u64, last_ms: f64) -> Result<Vec<STDay>, StoreError> needs { Sqlite } {
+    let last_f = std.f64.floor(last_ms / STATS_PER_DAY.to_f64())
+    let first_f = last_f - (STATS_DAYS - 1i64).to_f64()
+    let first = first_f.to_i64()
+    let threshold = (first_f * STATS_PER_DAY.to_f64()).to_i64()
+    let calls: [f64; 7] = [0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64]
+    let net: [f64; 28] = [
+        0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64,
+        0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64,
+        0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64,
+        0.0f64, 0.0f64, 0.0f64, 0.0f64,
+    ]
+    let redirect: [f64; 7] = [0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64]
+
+    let week_sql = "SELECT created_at / ${STATS_PER_DAY} AS day, tool, COUNT(*) AS calls, COALESCE(SUM(sandbox_bytes), 0) AS produced, COALESCE(SUM(returned_bytes), 0) AS returned FROM events WHERE ${ST_CALLS} AND created_at >= ?1 GROUP BY day, tool"
+    let stmt = db_prepare(store, week_sql)?
+    if Sqlite.bind_int64(stmt, 1i32, threshold) != 0i32 {
+        let err = sqlite_error(store, Sqlite.errcode(store))
+        stmt_finalize(stmt)
+        return .Err(err)
+    }
+    loop {
+        let rc = Sqlite.step(stmt)
+        if rc == SQLITE_ROW {
+            let day_v = st_col_f64(stmt, 0i32)
+            let diff = day_v - first_f
+            if diff < 0.0f64 || diff >= 7.0f64 || diff != std.f64.floor(diff) {
+                continue
+            }
+            let di = diff.to_u64()
+            let tool = st_col_text(stmt, 1i32)
+            let n_calls = st_col_f64(stmt, 2i32)
+            let produced = st_col_f64(stmt, 3i32)
+            let returned = st_col_f64(stmt, 4i32)
+            calls[di] = calls[di] + n_calls
+            let wi = st_way_of(tool)
+            let ni = di * 4u64 + wi
+            net[ni] = net[ni] + produced - returned
+        } else if rc == SQLITE_DONE {
+            break
+        } else {
+            let err = sqlite_error(store, rc)
+            stmt_finalize(stmt)
+            return .Err(err)
+        }
+    }
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(store, frc)) }
+
+    let runs_sql = "SELECT created_ts / ${STATS_PER_DAY} AS day, COUNT(*) AS calls, COALESCE(SUM(MAX(0, bytes_total - ${STATS_OUTPUT_CAP})), 0) AS saved FROM sources WHERE substr(label, 1, ?1) = ?2 AND created_ts >= ?3 GROUP BY day"
+    let rstmt = db_prepare(store, runs_sql)?
+    let plen = STATS_RUN_PREFIX.len().to_i64()
+    if Sqlite.bind_int64(rstmt, 1i32, plen) != 0i32 {
+        let err = sqlite_error(store, Sqlite.errcode(store))
+        stmt_finalize(rstmt)
+        return .Err(err)
+    }
+    match bind_text_checked(store, rstmt, 2i32, STATS_RUN_PREFIX.clone()) {
+        .Ok(_) => {}
+        .Err(e) => {
+            stmt_finalize(rstmt)
+            return .Err(e)
+        }
+    }
+    if Sqlite.bind_int64(rstmt, 3i32, threshold) != 0i32 {
+        let err = sqlite_error(store, Sqlite.errcode(store))
+        stmt_finalize(rstmt)
+        return .Err(err)
+    }
+    loop {
+        let rc = Sqlite.step(rstmt)
+        if rc == SQLITE_ROW {
+            let day_v = st_col_f64(rstmt, 0i32)
+            let diff = day_v - first_f
+            if diff < 0.0f64 || diff >= 7.0f64 || diff != std.f64.floor(diff) {
+                continue
+            }
+            let di = diff.to_u64()
+            calls[di] = calls[di] + st_col_f64(rstmt, 1i32)
+            redirect[di] = redirect[di] + st_col_f64(rstmt, 2i32)
+        } else if rc == SQLITE_DONE {
+            break
+        } else {
+            let err = sqlite_error(store, rc)
+            stmt_finalize(rstmt)
+            return .Err(err)
+        }
+    }
+    let rfrc = Sqlite.finalize(rstmt)
+    if rfrc != 0i32 { return .Err(sqlite_error(store, rfrc)) }
+
+    let out: Vec<STDay> = []
+    let i: u64 = 0u64
+    while i < 7u64 {
+        let base = i * 4u64
+        let w0 = net[base]
+        let w1 = net[base + 1u64]
+        let w2 = net[base + 2u64]
+        let w3 = net[base + 3u64]
+        out.push(STDay {
+            day: first + i.to_i64(),
+            calls: calls[i],
+            sandbox: if w0 > 0.0f64 { w0 } else { 0.0f64 },
+            index: if w1 > 0.0f64 { w1 } else { 0.0f64 },
+            redirect: (if w2 > 0.0f64 { w2 } else { 0.0f64 }) + redirect[i],
+            replace: if w3 > 0.0f64 { w3 } else { 0.0f64 },
+        })
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+const ST_CALLS: str = "tool IS NOT NULL AND kind <> 'cost' AND tool <> 'ctx_stats'"
+const ST_HOST: str = r#"tool NOT LIKE 'ctx\_%' ESCAPE '\'"#
+
+fn st_sub_key(agent: str, sub: str) -> str {
+    let n = std.bytes.of_str(agent).len()
+    "${n}:${agent}${sub}"
+}
+
+fn st_sub_agent_cmp(a: STSubRow, b: STSubRow) -> std.Ordering {
+    match st_cmp_utf16(a.agent, b.agent) {
+        .Equal => st_cmp_utf16(a.name, b.name),
+        .Less => .Less,
+        .Greater => .Greater,
+    }
+}
+
+fn st_read_facts(store: u64, session_id: str, agent: str) -> Result<STFacts, StoreError> needs { Sqlite } {
+    let groups: Vec<STGroup> = []
+    let host_map: Map<str, STTotals> = Map.new()
+    let sub_map: Map<str, STTotals> = Map.new()
+    let sub_refs: Vec<STSubRef> = []
+
+    let groups_sql = "SELECT session_id, agent, subagent, COUNT(*) AS calls, COALESCE(SUM(sandbox_bytes), 0) AS produced, COALESCE(SUM(returned_bytes), 0) AS returned FROM events WHERE ${ST_CALLS} GROUP BY session_id, agent, subagent ORDER BY agent, session_id, subagent"
+    let gstmt = db_prepare(store, groups_sql)?
+    loop {
+        let rc = Sqlite.step(gstmt)
+        if rc == SQLITE_ROW {
+            let session = st_col_text(gstmt, 0i32)
+            let agent = st_col_text(gstmt, 1i32)
+            let subagent = st_col_text_opt(gstmt, 2i32)
+            let t = st_totals(st_col_f64(gstmt, 3i32), st_col_f64(gstmt, 4i32), st_col_f64(gstmt, 5i32))
+            let hcur = match host_map.lookup(agent.clone()) {
+                .Some(v) => v,
+                .None => st_empty(),
+            }
+            host_map.insert(agent.clone(), st_add(hcur, t))
+            if subagent is .Some(sub) {
+                let key = st_sub_key(agent.clone(), sub.clone())
+                let prev = sub_map.lookup(key.clone())
+                if prev is .None {
+                    sub_refs.push(STSubRef { agent: agent.clone(), name: sub.clone() })
+                }
+                let scur = match prev {
+                    .Some(v) => v,
+                    .None => st_empty(),
+                }
+                sub_map.insert(key, st_add(scur, t))
+            }
+            groups.push(STGroup { session, agent, subagent, t })
+        } else if rc == SQLITE_DONE {
+            break
+        } else {
+            let err = sqlite_error(store, rc)
+            stmt_finalize(gstmt)
+            return .Err(err)
+        }
+    }
+    let gfrc = Sqlite.finalize(gstmt)
+    if gfrc != 0i32 { return .Err(sqlite_error(store, gfrc)) }
+
+    let tools: Vec<STNamed> = []
+    let tools_sql = "SELECT tool, COUNT(*) AS calls, COALESCE(SUM(sandbox_bytes), 0) AS produced, COALESCE(SUM(returned_bytes), 0) AS returned FROM events WHERE ${ST_CALLS} GROUP BY tool"
+    let tstmt = db_prepare(store, tools_sql)?
+    loop {
+        let rc = Sqlite.step(tstmt)
+        if rc == SQLITE_ROW {
+            let name = st_col_text(tstmt, 0i32)
+            let t = st_totals(st_col_f64(tstmt, 1i32), st_col_f64(tstmt, 2i32), st_col_f64(tstmt, 3i32))
+            tools.push(STNamed { name, t })
+        } else if rc == SQLITE_DONE {
+            break
+        } else {
+            let err = sqlite_error(store, rc)
+            stmt_finalize(tstmt)
+            return .Err(err)
+        }
+    }
+    let tfrc = Sqlite.finalize(tstmt)
+    if tfrc != 0i32 { return .Err(sqlite_error(store, tfrc)) }
+
+    let kinds: Map<str, STKindCounts> = Map.new()
+    let kinds_sql = "SELECT kind, COALESCE(SUM(session_id = ?1), 0) AS s, COUNT(*) AS p FROM events WHERE kind <> 'cost' AND (tool IS NULL OR tool <> 'ctx_stats') GROUP BY kind"
+    let kstmt = db_prepare(store, kinds_sql)?
+    match bind_text_checked(store, kstmt, 1i32, session_id.clone()) {
+        .Ok(_) => {}
+        .Err(e) => {
+            stmt_finalize(kstmt)
+            return .Err(e)
+        }
+    }
+    loop {
+        let rc = Sqlite.step(kstmt)
+        if rc == SQLITE_ROW {
+            let kind = st_col_text(kstmt, 0i32)
+            kinds.insert(kind, STKindCounts { session: st_col_f64(kstmt, 1i32), project: st_col_f64(kstmt, 2i32) })
+        } else if rc == SQLITE_DONE {
+            break
+        } else {
+            let err = sqlite_error(store, rc)
+            stmt_finalize(kstmt)
+            return .Err(err)
+        }
+    }
+    let kfrc = Sqlite.finalize(kstmt)
+    if kfrc != 0i32 { return .Err(sqlite_error(store, kfrc)) }
+
+    let meta_sql = "SELECT COUNT(DISTINCT session_id) AS sessions, COUNT(DISTINCT agent) AS agents, COUNT(DISTINCT created_at / ${STATS_PER_DAY}) AS days FROM events WHERE ${ST_CALLS}"
+    let mstmt = db_prepare(store, meta_sql)?
+    let mrc = Sqlite.step(mstmt)
+    if mrc != SQLITE_ROW {
+        let err = sqlite_error(store, mrc)
+        stmt_finalize(mstmt)
+        return .Err(err)
+    }
+    let sessions = st_col_f64(mstmt, 0i32)
+    let agents = st_col_f64(mstmt, 1i32)
+    let days = st_col_f64(mstmt, 2i32)
+    let mfrc = Sqlite.finalize(mstmt)
+    if mfrc != 0i32 { return .Err(sqlite_error(store, mfrc)) }
+
+    let span_sql = "SELECT COALESCE(MAX(created_at) - MIN(created_at), 0) AS span FROM events WHERE session_id = ?1 AND kind <> 'cost'"
+    let sstmt = db_prepare(store, span_sql)?
+    match bind_text_checked(store, sstmt, 1i32, session_id.clone()) {
+        .Ok(_) => {}
+        .Err(e) => {
+            stmt_finalize(sstmt)
+            return .Err(e)
+        }
+    }
+    let src_rc = Sqlite.step(sstmt)
+    if src_rc != SQLITE_ROW {
+        let err = sqlite_error(store, src_rc)
+        stmt_finalize(sstmt)
+        return .Err(err)
+    }
+    let span = st_col_f64(sstmt, 0i32)
+    let sfrc = Sqlite.finalize(sstmt)
+    if sfrc != 0i32 { return .Err(sqlite_error(store, sfrc)) }
+
+    let sources_sql = "SELECT COUNT(*) AS n, COALESCE(SUM(chunk_count), 0) AS chunks, COALESCE(SUM(bytes_total), 0) AS bytes FROM sources"
+    let sostmt = db_prepare(store, sources_sql)?
+    let sorc = Sqlite.step(sostmt)
+    if sorc != SQLITE_ROW {
+        let err = sqlite_error(store, sorc)
+        stmt_finalize(sostmt)
+        return .Err(err)
+    }
+    let src_count = st_col_f64(sostmt, 0i32)
+    let src_chunks = st_col_f64(sostmt, 1i32)
+    let src_bytes = st_col_f64(sostmt, 2i32)
+    let sofrc = Sqlite.finalize(sostmt)
+    if sofrc != 0i32 { return .Err(sqlite_error(store, sofrc)) }
+
+    let red_sql = "SELECT COUNT(*) AS n, COALESCE(MAX(created_ts), 0) AS last FROM sources WHERE substr(label, 1, ?1) = ?2"
+    let rst = db_prepare(store, red_sql)?
+    if Sqlite.bind_int64(rst, 1i32, STATS_RUN_PREFIX.len().to_i64()) != 0i32 {
+        let err = sqlite_error(store, Sqlite.errcode(store))
+        stmt_finalize(rst)
+        return .Err(err)
+    }
+    match bind_text_checked(store, rst, 2i32, STATS_RUN_PREFIX.clone()) {
+        .Ok(_) => {}
+        .Err(e) => {
+            stmt_finalize(rst)
+            return .Err(e)
+        }
+    }
+    let rrc = Sqlite.step(rst)
+    if rrc != SQLITE_ROW {
+        let err = sqlite_error(store, rrc)
+        stmt_finalize(rst)
+        return .Err(err)
+    }
+    let redirected = st_col_f64(rst, 0i32)
+    let runs_last = st_col_f64(rst, 1i32)
+    let rfrc2 = Sqlite.finalize(rst)
+    if rfrc2 != 0i32 { return .Err(sqlite_error(store, rfrc2)) }
+
+    let last_sql = "SELECT COALESCE(MAX(created_at), 0) AS last FROM events WHERE ${ST_CALLS}"
+    let lst = db_prepare(store, last_sql)?
+    let lrc = Sqlite.step(lst)
+    if lrc != SQLITE_ROW {
+        let err = sqlite_error(store, lrc)
+        stmt_finalize(lst)
+        return .Err(err)
+    }
+    let events_last = st_col_f64(lst, 0i32)
+    let lfrc = Sqlite.finalize(lst)
+    if lfrc != 0i32 { return .Err(sqlite_error(store, lfrc)) }
+    let last_ms = if events_last > runs_last { events_last } else { runs_last }
+
+    let page_sql = "PRAGMA page_count"
+    let pst = db_prepare(store, page_sql)?
+    let prc = Sqlite.step(pst)
+    if prc != SQLITE_ROW {
+        let err = sqlite_error(store, prc)
+        stmt_finalize(pst)
+        return .Err(err)
+    }
+    let page_count = st_col_f64(pst, 0i32)
+    let pfrc = Sqlite.finalize(pst)
+    if pfrc != 0i32 { return .Err(sqlite_error(store, pfrc)) }
+
+    let size_sql = "PRAGMA page_size"
+    let zst = db_prepare(store, size_sql)?
+    let zrc = Sqlite.step(zst)
+    if zrc != SQLITE_ROW {
+        let err = sqlite_error(store, zrc)
+        stmt_finalize(zst)
+        return .Err(err)
+    }
+    let page_size = st_col_f64(zst, 0i32)
+    let zfrc = Sqlite.finalize(zst)
+    if zfrc != 0i32 { return .Err(sqlite_error(store, zfrc)) }
+
+    let top: Vec<STNamed> = []
+    let top_sql = "SELECT tool, 1 AS calls, sandbox_bytes AS produced, returned_bytes AS returned FROM events WHERE ${ST_CALLS} AND sandbox_bytes > 0 ORDER BY sandbox_bytes DESC, seq ASC LIMIT ${STATS_TOP_OUTPUTS}"
+    let topst = db_prepare(store, top_sql)?
+    loop {
+        let rc = Sqlite.step(topst)
+        if rc == SQLITE_ROW {
+            let name = st_col_text(topst, 0i32)
+            let t = st_totals(st_col_f64(topst, 1i32), st_col_f64(topst, 2i32), st_col_f64(topst, 3i32))
+            top.push(STNamed { name, t })
+        } else if rc == SQLITE_DONE {
+            break
+        } else {
+            let err = sqlite_error(store, rc)
+            stmt_finalize(topst)
+            return .Err(err)
+        }
+    }
+    let topfrc = Sqlite.finalize(topst)
+    if topfrc != 0i32 { return .Err(sqlite_error(store, topfrc)) }
+
+    let rep_sql = "SELECT COUNT(*) AS n FROM events WHERE ${ST_CALLS} AND ${ST_HOST} AND returned_bytes < sandbox_bytes"
+    let repst = db_prepare(store, rep_sql)?
+    let reprc = Sqlite.step(repst)
+    if reprc != SQLITE_ROW {
+        let err = sqlite_error(store, reprc)
+        stmt_finalize(repst)
+        return .Err(err)
+    }
+    let replaced = st_col_f64(repst, 0i32)
+    let repfrc = Sqlite.finalize(repst)
+    if repfrc != 0i32 { return .Err(sqlite_error(store, repfrc)) }
+
+    let week = st_read_week(store, last_ms)?
+
+    if host_map.lookup(agent.clone()) is .None {
+        host_map.insert(agent.clone(), st_empty())
+    }
+    let host_rows: Vec<STNamed> = []
+    for k in host_map.keys_view() {
+        let name = k.clone()
+        let t = match host_map.lookup(name.clone()) {
+            .Some(v) => v,
+            .None => st_empty(),
+        }
+        host_rows.push(STNamed { name, t })
+    }
+    host_rows.sort_by({ (a: STNamed, b: STNamed) -> std.Ordering => st_by_saved(a, b) })
+
+    let sub_rows: Vec<STSubRow> = []
+    for sr in sub_refs {
+        let key = st_sub_key(sr.agent.clone(), sr.name.clone())
+        let t = match sub_map.lookup(key) {
+            .Some(v) => v,
+            .None => st_empty(),
+        }
+        sub_rows.push(STSubRow { agent: sr.agent.clone(), name: sr.name.clone(), t })
+    }
+    sub_rows.sort_by({ (a: STSubRow, b: STSubRow) -> std.Ordering => st_sub_agent_cmp(a, b) })
+
+    .Ok(STFacts {
+        groups,
+        tools,
+        kinds,
+        span,
+        sessions,
+        agents,
+        days,
+        src_count,
+        src_chunks,
+        src_bytes,
+        db_bytes: page_count * page_size,
+        top,
+        replaced,
+        redirected,
+        week,
+        host_map,
+        host_rows,
+        sub_rows,
+    })
+}
+
+fn st_subagents_of(subs: Vec<STSubRow>, agent: str) -> Vec<STNamed> {
+    let out: Vec<STNamed> = []
+    for s in subs {
+        if s.agent == agent {
+            out.push(STNamed { name: s.name.clone(), t: s.t })
+        }
+    }
+    out
+}
+
+fn st_subagents_range(subs: Vec<STSubRow>, agent: str) -> (u64, u64) {
+    let n = subs.len()
+    let mut_lo: u64 = 0u64
+    let mut_hi: u64 = n
+    // lower bound on agent in a list sorted by (agent, name)
+    while mut_lo < mut_hi {
+        let mid = mut_lo + (mut_hi - mut_lo) / 2u64
+        match st_cmp_utf16(subs[mid].agent, agent) {
+            .Less => mut_lo = mid + 1u64,
+            .Greater => mut_hi = mid,
+            .Equal => mut_hi = mid,
+        }
+    }
+    let start = mut_lo
+    let mut_end = start
+    while mut_end < n && subs[mut_end].agent == agent {
+        mut_end += 1u64
+    }
+    (start, mut_end)
+}
+
+// ---- report text ----
+
+fn st_last_days(week: Vec<STDay>, all_calls: f64) -> Vec<str> {
+    let saved: [f64; 7] = [0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64]
+    let mut_all = 0.0f64
+    let mut_calls = 0.0f64
+    let mut_max = 0.0f64
+    let mut_i: u64 = 0u64
+    let mut_days: [i64; 7] = [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64]
+    for d in week {
+        let total = d.sandbox + d.index + d.redirect + d.replace
+        saved[mut_i] = total
+        mut_all += total
+        mut_calls += d.calls
+        if total > mut_max {
+            mut_max = total
+        }
+        mut_days[mut_i] = d.day
+        mut_i += 1u64
+    }
+    let head = "Last ${STATS_DAYS} days of use · ${st_ymd(mut_days[0])} to ${st_ymd(mut_days[6])}"
+    let out: Vec<str> = []
+    out.push(head)
+    if mut_calls < all_calls {
+        let cells1: Vec<str> = ["Kept out".clone(), "Tokens kept out".clone(), "Calls".clone(), "Kept out per call".clone()]
+        let avg = if mut_calls > 0.0f64 { mut_all / mut_calls } else { 0.0f64 }
+        let cells2: Vec<str> = [
+            st_bytes(mut_all),
+            "about ${st_tokens(mut_all / STATS_BYTES_PER_TOKEN)}".clone(),
+            st_count(mut_calls),
+            st_bytes(avg),
+        ]
+        out.push(st_cards(cells1))
+        out.push(st_cards(cells2))
+        out.push("".clone())
+    }
+    let i: u64 = 0u64
+    while i < 7u64 {
+        if saved[i] > 0.0f64 {
+            let d = week[i]
+            let bar = st_stack(d.sandbox, d.index, d.redirect, d.replace, mut_max, STATS_DAY_BAR)
+            let padded = st_pad_end(bar, STATS_DAY_BAR)
+            out.push("  ${st_mmdd(d.day)} ${padded}${st_right(st_bytes(saved[i]), STATS_NUM_W)}")
+        }
+        i += 1u64
+    }
+    let legend = "  ${STATS_WAY_CHARS[0]} ${STATS_WAY_NAMES[0]}  ${STATS_WAY_CHARS[1]} ${STATS_WAY_NAMES[1]}  ${STATS_WAY_CHARS[2]} ${STATS_WAY_NAMES[2]}  ${STATS_WAY_CHARS[3]} ${STATS_WAY_NAMES[3]}"
+    out.push(legend)
+    out.push("".clone())
+    out
+}
+
+fn st_hook_lines(redirected: f64, replaced: f64) -> Vec<str> {
+    let out: Vec<str> = []
+    let all = redirected + replaced
+    if all == 0.0f64 {
+        return out
+    }
+    let what = st_plural(all, "large output")
+    let parts: Vec<str> = []
+    if redirected > 0.0f64 {
+        parts.push("${st_int(redirected)} sent to the sandbox")
+    }
+    if replaced > 0.0f64 {
+        parts.push("${st_int(replaced)} cut down")
+    }
+    if parts.len() == 1u64 {
+        let tail = if redirected > 0.0f64 { "sent to the sandbox".clone() } else { "cut down".clone() }
+        out.push("  Project hooks: ${what} ${tail}")
+    } else {
+        let joined = std.text.join(parts, ", ")
+        out.push("  Project hooks: ${what} kept out · ${joined}")
+    }
+    out
+}
+
+fn st_fit(line: str) -> str {
+    let chars = std.text.char_count(line)
+    if chars <= STATS_WIDTH {
+        return line.clone()
+    }
+    "${st_take_codepoints(line, STATS_WIDTH - 1u64)}…"
+}
+
+fn st_report(f: STFacts, session_id: str, agent: str) -> str {
+    let project = st_sum_groups(f.groups)
+    if project.calls == 0.0f64 {
+        let empty: Vec<str> = []
+        empty.push(STATS_REPORT_TITLE.clone())
+        empty.push(st_repeat("─", STATS_WIDTH))
+        empty.push("".clone())
+        empty.push(STATS_EMPTY_LINE1.clone())
+        empty.push(STATS_EMPTY_LINE2.clone())
+        empty.push(STATS_EMPTY_LINE3.clone())
+        return std.text.join(empty, "\n")
+    }
+    let session = st_sum_session(f.groups, session_id)
+    let has_session = session.calls > 0.0f64
+    let scope_name = if has_session { "This session".clone() } else { "This project".clone() }
+    let focus = if has_session { session } else { project }
+    let top = if focus.produced > focus.returned { focus.produced } else { focus.returned }
+    let extra = if has_session { " · ${st_span(f.span)} active" } else { "".clone() }
+    let lines: Vec<str> = []
+    lines.push(STATS_REPORT_TITLE.clone())
+    lines.push(st_repeat("─", STATS_WIDTH))
+    lines.push("".clone())
+    lines.push("${scope_name} · ${st_plural(focus.calls, "call")}${extra}")
+    lines.push("  ${st_bytes(focus.produced)} became ${st_bytes(focus.returned)}: ${st_bytes(focus.saved)} kept out (${st_pct(focus)})")
+    let without_bar = st_bar(focus.produced, top, STATS_HEAD_BAR, "█", "░")
+    lines.push("  ${st_pad_end("Without context-mode", STATS_LABEL_W)}|${without_bar}|${st_right(st_bytes(focus.produced), STATS_NUM_W)}")
+    let with_bar = st_bar(focus.returned, top, STATS_HEAD_BAR, "█", "░")
+    lines.push("  ${st_pad_end("With context-mode", STATS_LABEL_W)}|${with_bar}|${st_right(st_bytes(focus.returned), STATS_NUM_W)}")
+    if focus.saved > 0.0f64 {
+        lines.push(st_window_line(focus.saved))
+        lines.push(STATS_TOKEN_NOTE.clone())
+    }
+    let hook_lines = st_hook_lines(f.redirected, f.replaced)
+    for hl in move hook_lines {
+        lines.push(move hl)
+    }
+    lines.push("".clone())
+    let week_lines = st_last_days(f.week, project.calls + f.redirected)
+    for ld in move week_lines {
+        lines.push(move ld)
+    }
+    lines.push("By scope".clone())
+    let scope_rows: Vec<STNamed> = [
+        STNamed { name: "session".clone(), t: session },
+        STNamed { name: "project (all-time)".clone(), t: project },
+    ]
+    let scope_table = st_table("Scope", scope_rows)
+    for tr in move scope_table {
+        lines.push(move tr)
+    }
+    lines.push("".clone())
+    lines.push("By tool (this project)".clone())
+    let tool_rows_vec = st_tool_rows(f.tools)
+    let tool_table = st_table("Tool", tool_rows_vec)
+    for tr in move tool_table {
+        lines.push(move tr)
+    }
+    lines.push("".clone())
+    if f.top.len() > 0u64 {
+        lines.push("Largest single outputs (made → sent to the chat)".clone())
+        for t in f.top {
+            lines.push("  ${st_label(st_tool_name(t.name))}${st_right(st_bytes(t.t.produced), STATS_NUM_W)} → ${st_right(st_bytes(t.t.returned), STATS_NUM_W)}")
+        }
+        lines.push("".clone())
+    }
+
+    // Agents: caller always has a row, subagent rows follow their host, sorted by name.
+    let agent_ids: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    for h in f.host_rows {
+        if seen.lookup(h.name.clone()) is .None {
+            seen.insert(h.name.clone(), true)
+            agent_ids.push(h.name.clone())
+        }
+    }
+    if seen.lookup(agent.clone()) is .None {
+        seen.insert(agent.clone(), true)
+        agent_ids.push(agent.clone())
+    }
+    agent_ids.sort_by({ (a: str, b: str) -> std.Ordering => st_cmp_utf16(a, b) })
+
+    let agent_rows: Vec<STNamed> = []
+    for h in f.host_rows {
+        agent_rows.push(STNamed { name: h.name.clone(), t: h.t })
+    }
+    let agent_table = st_table("Agent", agent_rows)
+    let mut_ai: u64 = 0u64
+    lines.push("By agent (this project)".clone())
+    for line in agent_table {
+        lines.push(line.clone())
+        if mut_ai > 0u64 {
+            let host = f.host_rows[mut_ai - 1u64]
+            let range = st_subagents_range(f.sub_rows, host.name)
+            if range.1 > range.0 {
+                let sub_items: Vec<STNamed> = []
+                let k = range.0
+                while k < range.1 {
+                    let sr = f.sub_rows[k]
+                    sub_items.push(STNamed { name: "  ${sr.name}", t: sr.t })
+                    k += 1u64
+                }
+                let sub_table = st_table("", sub_items)
+                let si: u64 = 1u64
+                while si < sub_table.len() {
+                    lines.push(sub_table[si].clone())
+                    si += 1u64
+                }
+            }
+        }
+        mut_ai += 1u64
+    }
+    // host_rows may include agents with no lines? table always has one row per host row; the loop above
+    // handles all agent_rows. Note host_rows and agent_rows have the same length when non-empty.
+    lines.push("".clone())
+
+    let mut_max_kind = 0.0f64
+    for k in f.kinds.keys_view() {
+        match f.kinds.lookup(k.clone()) {
+            .Some(v) => if v.project > mut_max_kind { mut_max_kind = v.project },
+            .None => {}
+        }
+    }
+    lines.push("Kept in the session journal".clone())
+    lines.push("  ${st_pad_end("Journal", STATS_LABEL_W)}${st_right("Session", STATS_KIND_W)}${st_right("Project", STATS_KIND_W)}")
+    let ki: u64 = 0u64
+    while ki < 6u64 {
+        let kind = STATS_KIND_KEYS[ki]
+        let name = STATS_KIND_NAMES[ki]
+        let k = match f.kinds.lookup(kind.clone()) {
+            .Some(v) => v,
+            .None => STKindCounts { session: 0.0f64, project: 0.0f64 },
+        }
+        let line = "  ${st_label(name)}${st_right(st_int(k.session), STATS_KIND_W)}${st_right(st_int(k.project), STATS_KIND_W)}  ${st_bar(k.project, mut_max_kind, STATS_KIND_BAR, "█", "")}"
+        lines.push(st_trim_end_spaces(line))
+        ki += 1u64
+    }
+    lines.push("".clone())
+    for h in STATS_JOURNAL_HINTS {
+        lines.push("  ${h}")
+    }
+    lines.push("".clone())
+
+    let mut_search_calls = 0.0f64
+    for t in f.tools {
+        if t.name == "ctx_search" {
+            mut_search_calls = t.t.calls
+        }
+    }
+    lines.push("  ${st_pad_end("Index and search", STATS_LABEL_W)}${st_plural(f.src_count, "source")} · ${st_plural(f.src_chunks, "chunk")} · ${st_bytes(f.src_bytes)} · ${st_plural(mut_search_calls, "ctx_search call")}")
+    lines.push("  ${st_pad_end("Database file", STATS_LABEL_W)}${st_bytes(f.db_bytes)}")
+    lines.push("  ${st_pad_end("Sessions", STATS_LABEL_W)}${st_int(f.sessions)} · agents ${st_int(f.agents)} · active days ${st_int(f.days)}")
+    lines.push("".clone())
+    lines.push(STATS_FOOTER_URL.clone())
+    lines.push(STATS_REPO_LINE.clone())
+
+    let fitted: Vec<str> = []
+    for line in lines {
+        fitted.push(st_fit(line))
+    }
+    std.text.join(fitted, "\n")
+}
+
+fn st_begin_snapshot(store: u64) -> Result<(), StoreError> needs { Sqlite } {
+    match db_exec(store, "BEGIN DEFERRED") {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e),
+    }
+}
+
+fn st_end_snapshot(store: u64, ok: bool) -> Result<(), StoreError> needs { Sqlite } {
+    if ok {
+        match db_exec(store, "COMMIT") {
+            .Ok(_) => .Ok(()),
+            .Err(e) => {
+                let _ = db_exec(store, "ROLLBACK")
+                .Err(e)
+            }
+        }
+    } else {
+        let _ = db_exec(store, "ROLLBACK")
+        .Ok(())
+    }
+}
+
+/// The reply text of ctx_stats: summary line, fenced report and the Markdown table, capped.
+fn stats_text(store: u64, session_id: str, agent: str) -> Result<str, StoreError> needs { Sqlite } {
+    match st_begin_snapshot(store) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    let read_res = st_read_facts(store, session_id.clone(), agent.clone())
+    let facts = match read_res {
+        .Ok(v) => {
+            let _ = st_end_snapshot(store, true)?
+            v
+        }
+        .Err(e) => {
+            let _ = st_end_snapshot(store, false)
+            return .Err(e)
+        }
+    }
+    let session = st_sum_session(facts.groups, session_id.clone())
+    let project = st_sum_groups(facts.groups)
+    let all_time = project
+    let session_pct = st_reduction_pct_str(session)
+    let all_pct = st_reduction_pct_str(all_time)
+
+    let agent_ids: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    for h in facts.host_rows {
+        if seen.lookup(h.name.clone()) is .None {
+            seen.insert(h.name.clone(), true)
+            agent_ids.push(h.name.clone())
+        }
+    }
+    if seen.lookup(agent.clone()) is .None {
+        seen.insert(agent.clone(), true)
+        agent_ids.push(agent.clone())
+    }
+    agent_ids.sort_by({ (a: str, b: str) -> std.Ordering => st_cmp_utf16(a, b) })
+
+    let md: Vec<str> = []
+    md.push("| Scope | Produced | Returned | Saved | Reduction % |".clone())
+    md.push("|---|---|---|---|---|".clone())
+    md.push(st_table_row("session", session))
+    md.push(st_table_row("project", project))
+    md.push(st_table_row("all-time", all_time))
+    for a in agent_ids {
+        let total = match facts.host_map.lookup(a.clone()) {
+            .Some(v) => v,
+            .None => st_empty(),
+        }
+        md.push(st_table_row("agent ${a}", total))
+        let range = st_subagents_range(facts.sub_rows, a)
+        let k = range.0
+        while k < range.1 {
+            let sr = facts.sub_rows[k]
+            md.push(st_table_row("agent ${a}/${sr.name}", sr.t))
+            k += 1u64
+        }
+    }
+    let rep = st_report(facts, session_id, agent)
+    let summary = "ctx_stats: ${all_pct}% kept out all-time, ${session_pct}% this session."
+    let text = "${summary}\n\n```text\n${rep}\n```\n\n${std.text.join(md, "\n")}"
+    .Ok(idx_cap_bytes(text, STATS_OUTPUT_CAP))
+}
+
+/// The report as a module: open store handle, caller's session and project folder, and the one time
+/// reading of the call. Returns the reply text. The time is carried for the call's journal row (the
+/// report itself has no clock, D-STATS-REPORT-1).
+pub fn stats_report(store: u64, session_id: str, folder: IdxProject, now_ms: i64) -> Result<str, StoreError>
+    needs { Sqlite, std.sys.Fs } {
+    let _ = now_ms
+    if !pt_exists(folder.db_path.clone()) {
+        let wal = pt_exists("${folder.db_path}-wal")
+        let shm = pt_exists("${folder.db_path}-shm")
+        if wal || shm {
+            return .Err(StoreError {
+                kind: .DbGone,
+                code: 0i64,
+                message: "context.db is gone and its WAL file is still in place".clone(),
+                found: 0i64,
+            })
+        }
+    }
+    stats_text(store, session_id, folder.agent)
+}
+
+/// Public for step 2's tool layer and tests: the report text for a session and host directly.
+pub fn stats_report_for(store: u64, session_id: str, agent: str) -> Result<str, StoreError> needs { Sqlite } {
+    stats_text(store, session_id, agent)
+}
