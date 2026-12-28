@@ -1194,10 +1194,10 @@ fn worker_store_handle(
                 return .Err(e)
             },
         }
-    }
-    if !idx_write_owner(config_dir.clone(), project.project_key.clone(), server_id) {
-        close_store(db)
-        return .Err(StoreError { kind: .Io, code: 0i64, message: "owner write failed".clone(), found: 0i64 })
+        if !idx_write_owner(config_dir.clone(), project.project_key.clone(), server_id) {
+            close_store(db)
+            return .Err(StoreError { kind: .Io, code: 0i64, message: "owner write failed".clone(), found: 0i64 })
+        }
     }
     stores.push(StoreEntry { path: project.db_path.clone(), handle: db })
     .Ok(db)
@@ -1323,7 +1323,7 @@ priv fn idx_worker_handle_msg(
                     return true
                 },
             }
-            let reply = tool_dispatch_run(tool_name.clone(), params.clone(), agent.clone(), server_id.clone(), project_res, session_id, node.clone(), db)
+            let reply = tool_dispatch_run(tool_name.clone(), params.clone(), agent.clone(), server_id.clone(), config_dir.clone(), project_res, session_id, node.clone(), db)
             write_tool_reply(lock, host_id, params, reply)
             maybe_stop_for_marker(server_id.clone(), config_dir.clone())
         },

@@ -1779,6 +1779,32 @@ fn st_journal_reply(
     }
 }
 
+fn st_record_and_own(
+    store: u64,
+    project: IdxProject,
+    session_id: str,
+    turn: i64,
+    call_id: Option<str>,
+    move reply: IndexReply,
+    now_ms: i64,
+    server_id: str,
+    config_dir: str
+) -> IndexReply needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ShimSafe } {
+    match st_journal_reply(store, project.clone(), session_id, turn, call_id, move reply, now_ms) {
+        .Ok(r) => {
+            let owners = std.path.join(std.path.join(std.path.join(config_dir, "projects"), project.project_key.clone()), "owners")
+            let owner_file = std.path.join(owners, "${server_id}.pid")
+            if !pt_exists(owner_file) {
+                if !idx_write_owner(config_dir, project.project_key.clone(), server_id) {
+                    return idx_error_reply(idx_store_error_line(StoreError { kind: .Io, code: 0i64, message: "owner write failed".clone(), found: 0i64 }))
+                }
+            }
+            r
+        },
+        .Err(e) => idx_error_reply(idx_store_error_line(e)),
+    }
+}
+
 /// The native MCP tool call for ctx_stats: strict empty schema, one snapshot of the shared
 /// store handle, and the call's one journal row.
 pub fn stats_tool_run(
@@ -1786,8 +1812,10 @@ pub fn stats_tool_run(
     agent: str,
     project_res: IdxProjectResult,
     session_id: str,
+    server_id: str,
+    config_dir: str,
     store: u64
-) -> IndexReply needs { Sqlite, std.sys.Fs, std.sys.Clock } {
+) -> IndexReply needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ShimSafe } {
     let args_raw = idx_parse_args(params_raw.clone())
     let ab = std.bytes.of_str(args_raw.clone())
     let ac = std.json.Cursor.new(ab.view_of())
@@ -1811,10 +1839,7 @@ pub fn stats_tool_run(
         if !pt_exists(project.db_path.clone()) {
             return idx_error_reply(idx_store_error_line(StoreError { kind: .DbGone, code: 0i64, message: "context.db is gone".clone(), found: 0i64 }))
         }
-        return match st_journal_reply(store, project, session_id, turn, call_id, move reply, now_ms) {
-            .Ok(r) => r,
-            .Err(e) => idx_error_reply(idx_store_error_line(e)),
-        }
+        return st_record_and_own(store, project, session_id, turn, call_id, move reply, now_ms, server_id, config_dir)
     }
     if !project_res.ok {
         return idx_error_reply(project_res.error_line.clone())
@@ -1825,8 +1850,5 @@ pub fn stats_tool_run(
         .Err(e) => return idx_error_reply(idx_store_error_line(e)),
     }
     let reply = IndexReply { text, is_error: false, sandbox_bytes: 0i64, outside_root: false }
-    match st_journal_reply(store, project, session_id, turn, call_id, move reply, now_ms) {
-        .Ok(r) => r,
-        .Err(e) => idx_error_reply(idx_store_error_line(e)),
-    }
+    st_record_and_own(store, project, session_id, turn, call_id, move reply, now_ms, server_id, config_dir)
 }
