@@ -450,12 +450,14 @@ export function isHookBinaryCommand(command: unknown): command is string {
 
 /** D-DOC-RT-1: the ONE shape of an agent's MCP server entry. Setup writes it with the package's native
  *  binary; ctx_upgrade writes it with the running binary; doctor D3 compares against it. */
-export function ownMcpValue(agent: AgentId, binary: string): Record<string, unknown> | undefined {
+export function ownMcpValue(agent: AgentId, binary: string, node?: string): Record<string, unknown> | undefined {
   const mcp = OWN_MCP_ENTRY[agent];
   if (mcp === undefined) return undefined;
   // D-VSCODE-ROOTS-1: the user mcp.json has no folder scope, so VS Code cannot expand ${workspaceFolder} there; the
   // vscode server reads the workspace from MCP roots/list instead, and the entry carries no workspace arg.
-  return { ...mcp.fields, [MCP_COMMAND_FIELD]: binary, [MCP_ARGS_FIELD]: ["server", AGENT_ARG, agent] };
+  const args = ["server", AGENT_ARG, agent];
+  if (node !== undefined) args.push("--node", node);
+  return { ...mcp.fields, [MCP_COMMAND_FIELD]: binary, [MCP_ARGS_FIELD]: args };
 }
 
 /** D-DOC-RT-1: true when `command` runs node: its last path segment is `node` or `node.exe` (any case on Windows). */
@@ -510,7 +512,10 @@ function ownTargets(agent: AgentId, accept: OwnAccept): OwnTarget[] {
       next(current) {
         const keep = isPlainObject(current) ? current : {};
         const binary = accept.nodePath === true && isHookBinaryCommand(keep[MCP_COMMAND_FIELD]) ? keep[MCP_COMMAND_FIELD] : serverBinary();
-        return { ...keep, ...ownMcpValue(agent, binary) };
+        const args = Array.isArray(keep[MCP_ARGS_FIELD]) ? keep[MCP_ARGS_FIELD] as unknown[] : [];
+        const ni = args.indexOf("--node");
+        const node = ni >= 0 && typeof args[ni + 1] === "string" ? args[ni + 1] as string : undefined;
+        return { ...keep, ...ownMcpValue(agent, binary, node) };
       },
     }, ...(mcp.also ?? []).map(([key, value]): OwnTarget => ({ key, next: () => value }))];
   }

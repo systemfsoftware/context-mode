@@ -24,6 +24,7 @@ import { closeDb, openDb } from "../core/store/db.ts";
 import { removeOwnerPid, writeOwnerPid } from "../core/store/owners.ts";
 import { z } from "zod/v4";
 import { TOOLS, checkCall, type RegisteredTool } from "../core/tools/registry.ts";
+import { handleHook } from "../core/hooks/dispatch.ts";
 import { INSTRUCTIONS } from "../prompt/_generated.ts";
 import { isEntry } from "./is-entry.ts";
 
@@ -415,6 +416,8 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
 
   // §5 step 4. One factory serves both eras through the SDK's own negotiation: initialize (2025-xx)
   // and server/discover (2026-07-28) answer from the same INSTRUCTIONS bytes (ADR-0007 d3, GS9).
+  const HOOK_METHODS = ["hooks/event", "hooks/call", "hooks/run", "hook", "context-mode/hook"] as const;
+  const HOOK_RESULT = z.object({ stdout: z.string(), exitCode: z.number() });
   function createServer(): McpServer {
     const server = new McpServer(
       { name: SERVER_KEY, version: "dev" }, // DEVIATIONS: no version constant in contracts yet
@@ -439,6 +442,15 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
         },
         dispatch(server, tool),
       );
+    }
+    // Hidden hook method for the in-process hosts: the native binary answers the events it owns and
+    // forwards the rest here, where dispatch.ts owns the remaining events.
+    for (const method of HOOK_METHODS) {
+      server.server.setRequestHandler(method, { params: z.unknown(), result: HOOK_RESULT }, async (params) => {
+        const agent = resolveAgent(argv, env);
+        if (agent === undefined) return { stdout: "", exitCode: 0 };
+        return handleHook(agent, params, env);
+      });
     }
     return server;
   }

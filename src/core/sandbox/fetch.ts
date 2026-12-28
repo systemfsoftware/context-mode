@@ -14,6 +14,7 @@ import { connect as tlsConnect } from "node:tls";
 import { D1_PACKAGE_FILE, FETCH_MAX_HOPS } from "../contracts/constants.ts";
 import { CtxError } from "../contracts/errors.ts";
 import { ownBundleDir } from "../ops/bundle-dir.ts";
+import { htmlToReadable } from "../index/html-text.ts";
 
 // impl/03 §6 step 3 / "Constants used": fixed protocol data, not tunable, written inline.
 const PRIVATE_RANGES: ReadonlyArray<readonly [string, number, "ipv4" | "ipv6"]> = [
@@ -292,6 +293,45 @@ function readBody(res: http.IncomingMessage): Promise<Buffer> {
     res.on("error", (err) => reject(fail(causeCode(err))));
     res.on("aborted", () => reject(fail("ECONNRESET")));
   });
+}
+
+/** The native binary's short-lived helper: fetch a URL and convert HTML to readable text, or convert HTML items. */
+export async function runFetchHelper(req: unknown, write: (value: unknown) => void): Promise<void> {
+  const r = req !== null && typeof req === "object" ? req as Record<string, unknown> : {};
+  if (r.op === "fetch") {
+    try {
+      const res = await safeFetch(String(r.url ?? ""), AbortSignal.timeout(Number(r.timeoutMs ?? 600000)));
+      const body = res.body.toString("utf8");
+      const media = String(res.contentType).split(";")[0].trim().toLowerCase();
+      let readable: ReturnType<typeof htmlToReadable> | undefined;
+      if (media === "text/html") { try { readable = htmlToReadable(body, res.finalUrl); } catch { readable = undefined; } }
+      write({ ok: true, finalUrl: res.finalUrl, contentType: res.contentType, body, readable });
+    } catch (err) {
+      const line = err instanceof CtxError ? err.toLine() : "Internal error. Fix: run ctx_doctor.";
+      write({ ok: false, message: line });
+    }
+    return;
+  }
+  if (r.op === "html") {
+    const items: unknown[] = [];
+    for (const it of Array.isArray(r.items) ? r.items : []) {
+      const obj = it !== null && typeof it === "object" ? it as Record<string, unknown> : {};
+      try {
+        const out = htmlToReadable(String(obj.html ?? ""), typeof obj.base === "string" ? obj.base : undefined);
+        items.push({ ok: true, text: out.text, words: out.words, sparse: out.sparse });
+      } catch {
+        items.push({ ok: false });
+      }
+    }
+    write({ ok: true, items });
+    return;
+  }
+  write({ ok: false, message: "helper: unknown op" });
+}
+
+export async function runFetchHelperFile(requestPath: string): Promise<void> {
+  const req = JSON.parse(readFileSync(requestPath, "utf8") || "{}") as unknown;
+  await runFetchHelper(req, (value) => { process.stdout.write(JSON.stringify(value)); });
 }
 
 export async function safeFetch(url: string, signal: AbortSignal): Promise<{ body: Buffer; contentType: string; finalUrl: string }> {

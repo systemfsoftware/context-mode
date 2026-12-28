@@ -453,16 +453,23 @@ pub fn idx_store_error_line(e: StoreError) -> str {
     else { idx_err_internal() }
 }
 
-pub fn idx_write_owner(config_dir: str, project_key: str, server_id: str) -> bool needs { std.sys.Fs, std.sys.Process } {
-    let dir = std.path.join(std.path.join(std.path.join(config_dir, "projects"), project_key), "owners")
+pub fn idx_write_owner(config_dir: str, project_key: str, server_id: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Shim, Sqlite } {
+    let dir = std.path.join(std.path.join(std.path.join(config_dir.clone(), "projects"), project_key), "owners")
+    let owner_file = std.path.join(dir.clone(), "${server_id}.pid")
+    let first = !pt_exists(owner_file.clone())
     let res: Result<(), std.sys.IoError> = try {
         std.sys.Fs.make_dir_all(dir.clone())?
         let pid = "${std.sys.Process.pid()}"
         let pid_bytes: Vec<u8> = std.bytes.of_str(pid)
-        std.sys.Fs.write(std.path.join(dir, "${server_id}.pid"), pid_bytes)?
+        std.sys.Fs.write(owner_file, pid_bytes)?
     }
     match res {
-        .Ok(_) => true,
+        .Ok(_) => {
+            if first {
+                store_sweep_dead_projects(config_dir)
+            }
+            true
+        },
         .Err(_) => false,
     }
 }

@@ -10,6 +10,7 @@ pub extern service Shim {
     fn rename(old_path: [u8], new_path: [u8]) -> i32 = "cm_fs_rename";
     fn rmdir(path: [u8]) -> i32 = "cm_fs_rmdir";
     fn unlink(path: [u8]) -> i32 = "cm_fs_unlink";
+    fn pid_alive(pid: i64) -> i32 = "cm_pid_alive";
 }
 
 pub fn new_uuid() -> str needs { Shim } {

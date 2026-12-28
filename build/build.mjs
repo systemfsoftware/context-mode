@@ -69,46 +69,22 @@ const BUNDLES = Object.freeze([
   { name: "cli", entry: "src/entries/cli.ts", out: "cli.mjs", banner: { js: "#!/usr/bin/env node" } },
 ]);
 
-  // Short-lived helper the native binary starts for URL fetches and HTML-to-readable text. Built
-  // from the existing TypeScript modules, with no entry file under src/.
-  const HELPER_BUNDLE = "helper.mjs";
-  const HELPER_ENTRY = [
-    'import { readFileSync } from "node:fs";',
-    'import { safeFetch } from "./src/core/sandbox/fetch.ts";',
-    'import { htmlToReadable } from "./src/core/index/html-text.ts";',
-    'const req = JSON.parse(readFileSync(process.argv[2], "utf8") || "{}");',
-    'const write = (v) => process.stdout.write(JSON.stringify(v));',
-    'if (req.op === "fetch") {',
-    '  try {',
-    '    const res = await safeFetch(String(req.url ?? ""), AbortSignal.timeout(Number(req.timeoutMs ?? 600000)));',
-    '    const body = res.body.toString("utf8");',
-    '    const media = String(res.contentType).split(";")[0].trim().toLowerCase();',
-    '    let readable;',
-    '    if (media === "text/html") { try { readable = htmlToReadable(body, res.finalUrl); } catch {} }',
-    '    write({ ok: true, finalUrl: res.finalUrl, contentType: res.contentType, body, readable });',
-    '  } catch (err) {',
-    '    write({ ok: false, message: typeof err?.toLine === "function" ? err.toLine() : "Internal error. Fix: run ctx_doctor." });',
-    '  }',
-    '} else if (req.op === "html") {',
-    '  const items = [];',
-    '  for (const it of Array.isArray(req.items) ? req.items : []) {',
-    '    try { const r = htmlToReadable(String(it.html ?? ""), it.base); items.push({ ok: true, text: r.text, words: r.words, sparse: r.sparse }); }',
-    '    catch { items.push({ ok: false }); }',
-    '  }',
-    '  write({ ok: true, items });',
-    '} else { write({ ok: false, message: "helper: unknown op" }); }',
-    'process.exit(0);',
-  ].join("\n");
-  async function buildHelper(outDir, define) {
-    try {
-      await esbuild.build({ ...ESBUILD_COMMON, ...{ banner: {} }, define, stdin: { contents: HELPER_ENTRY, resolveDir: REPO_ROOT, sourcefile: "helper.ts", loader: "ts" }, outfile: path.join(outDir, HELPER_BUNDLE) });
-    } catch (err) {
-      const first = err && Array.isArray(err.errors) && err.errors.length > 0 ? err.errors[0] : undefined;
-      throw new BuildError(`helper: ${first ? first.text : String(err)}`);
-    }
+// Short-lived helper the native binary starts for URL fetches and HTML-to-readable text.
+const HELPER_BUNDLE = "helper.mjs";
+const HELPER_ENTRY = [
+  'import { runFetchHelperFile } from "./src/core/sandbox/fetch.ts";',
+  'await runFetchHelperFile(process.argv[2]);',
+].join("\n");
+async function buildHelper(outDir, define) {
+  try {
+    await esbuild.build({ ...ESBUILD_COMMON, ...{ banner: {} }, define, stdin: { contents: HELPER_ENTRY, resolveDir: REPO_ROOT, sourcefile: "helper.ts", loader: "ts" }, outfile: path.join(outDir, HELPER_BUNDLE) });
+  } catch (err) {
+    const first = err && Array.isArray(err.errors) && err.errors.length > 0 ? err.errors[0] : undefined;
+    throw new BuildError(`helper: ${first ? first.text : String(err)}`);
   }
+}
 
-  // ADR-0026 (D-OMP-MANIFEST-1): OMP reads package.json "omp".extensions. One bundle serves Pi and OMP: this wrapper
+// ADR-0026 (D-OMP-MANIFEST-1): OMP reads package.json "omp".extensions. One bundle serves Pi and OMP: this wrapper
 // imports the Pi factory and runs it with the agent id omp (D-OMP-ENTRY-1), so the package grows by under 1 KB.
 const OMP_WRAPPER_OUT = path.join("omp", "index.js");
 const OMP_WRAPPER = [

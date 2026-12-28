@@ -965,6 +965,50 @@ fn ptu_fault(agent: str, root: std.json.Cursor, stage: str, label: str, message:
     ans.exit_code
 }
 
+fn ptu_fault_answer(agent: str, root: std.json.Cursor, stage: str, label: str, message: str) -> Answer needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let _logged = log_hook_error(HookLog { agent: agent.clone(), stage: stage.clone(), label: label.clone(), message: message.clone() })
+    let raw_opt: Option<std.json.Cursor> = Option.Some(root)
+    failure_answer(agent, raw_opt, label)
+}
+
+/// The same PreToolUse decision as ptu_handle, returned as data for the long-lived server hook method.
+pub fn ptu_answer(agent: str, root: std.json.Cursor) -> Option<Answer> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !ptu_supported(agent) {
+        return Option.None
+    }
+    if !ptu_is_pre_event(agent, root) {
+        return Option.None
+    }
+    let decoded = ptu_decode(agent, root)
+    let ev = match decoded {
+        .Ok(v) => v,
+        .Err { label, message } => {
+            return Option.Some(ptu_fault_answer(agent, root, "decode", label, message))
+        },
+    }
+    let project = match resolve_project(agent, ev.cwd.clone()) {
+        .Ok(p) => p,
+        .NoProject => {
+            let kind = ptu_project_source(agent)
+            let message = std.text.concat(std.text.concat("Project source ", kind), " is missing. Fix: run ctx_doctor.")
+            return Option.Some(ptu_fault_answer(agent, root, "project", "NO_PROJECT", message))
+        },
+        .NoGitDir => {
+            let dir = ptu_project_dir(agent, ev.cwd.clone())
+            let message = std.text.concat(std.text.concat("No git repository at ", dir), ". Fix: run context-mode inside a git repository.")
+            return Option.Some(ptu_fault_answer(agent, root, "project", "NO_GIT_DIR", message))
+        },
+        .Error => {
+            let message = "project resolution failed"
+            return Option.Some(ptu_fault_answer(agent, root, "project", "Error", message))
+        },
+    }
+    let rules = read_user_rules(project.worktree.clone(), agent)
+    let decision0 = pd_decide(agent, ev.cwd.clone(), ev.canonical.clone(), ev.input.clone(), rules, project.clone(), ev.agent_id.clone())
+    let decision = ptu_adjust_subagent(agent, ev, project, decision0, rules)
+    Option.Some(ptu_encode(agent, decision))
+}
+
 pub fn ptu_handle(agent: str, root: std.json.Cursor) -> Option<u8> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if !ptu_supported(agent) {
         return Option.None

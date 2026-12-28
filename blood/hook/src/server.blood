@@ -292,6 +292,7 @@ fn handle_tools_call(
             "{\"content\":[{\"type\":\"text\",\"text\":${quote_json(reply.text)}}],\"isError\":${is_err}}"
         }
         write_json_line(lock, "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result}")
+        maybe_stop_for_marker(server_id.clone())
         return
     }
     let sid = session_id_of(meta_raw, agent, server_id)
@@ -299,6 +300,58 @@ fn handle_tools_call(
     let _ = meta_turn(meta_raw)
     let _ = meta_call_id(meta_raw, agent)
     let msg = "{\"kind\":\"mcp\",\"hostIdRaw\":$id_raw,\"method\":\"tools/call\",\"params\":$params_with_session,\"initParams\":${state[2].clone()}}"
+    let _ = ctl.try_send(msg)
+}
+
+fn maybe_stop_for_marker(server_id: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, Shim, Sqlite } {
+    match idx_config_dir() {
+        .Ok(config_dir) => {
+            if store_stop_marker_exists(config_dir.clone(), server_id.clone()) {
+                store_cleanup_server_owners(config_dir, server_id.clone())
+                std.time.sleep(std.time.millis(200))
+                std.sys.Process.exit(0u8)
+            }
+        },
+        .Err(_) => {}
+    }
+}
+
+fn is_hook_method(method: str) -> bool {
+    method == "hooks/event" || method == "hooks/call" || method == "hooks/run" || method == "hook" || method == "context-mode/hook"
+}
+
+fn hook_event_name(params_raw: str) -> str {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    first_string(pc, EVENT_KEYS)
+}
+
+fn handle_hook_request(lock: Shared<Mutex<u64>>, id_raw: str, params_raw: str, agent: str, ctl: std.sync.Sink<str>) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let pb = std.bytes.of_str(params_raw.clone())
+    let root = valid_json_root(pb.view_of())
+    match root {
+        .Some(r) => {
+            if agent == "codex" && hook_event_name(params_raw.clone()) == "Stop" {
+                write_json_line(lock, "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"stdout\":\"\",\"exitCode\":0}}")
+                return
+            }
+            match ptu_answer(agent.clone(), r) {
+                .Some(ans) => {
+                    if ans.stderr.len > 0 {
+                        std.sys.Stdio.eprintln(ans.stderr.clone())
+                    }
+                    let code: i64 = ans.exit_code.to_i64()
+                    let result = "{\"stdout\":${quote_json(ans.stdout)},\"exitCode\":$code}"
+                    write_json_line(lock, "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result}")
+                    return
+                },
+                .None => {}
+            }
+        },
+        .None => {}
+    }
+    // Events the binary does not own go to the server.mjs child, whose hidden hook method runs handleHook.
+    let msg = "{\"kind\":\"hook\",\"hostIdRaw\":$id_raw,\"params\":$params_raw}"
     let _ = ctl.try_send(msg)
 }
 
@@ -360,6 +413,12 @@ priv fn handle_request(lock: Shared<Mutex<u64>>, ctl: std.sync.Sink<str>, agent:
         handle_tools_call(lock, msg.id_raw, msg.params_raw, agent, server_id, state, ctl, store, mut store_paths, forward)
         return
     }
+    if is_hook_method(msg.method.clone()) {
+        if msg.has_id {
+            handle_hook_request(lock, msg.id_raw, msg.params_raw, agent, ctl)
+        }
+        return
+    }
     emit_error(lock, msg.id_raw, -32601, "Method not found")
 }
 
@@ -412,6 +471,10 @@ priv fn stdin_loop(ctl: std.sync.Sink<str>, lock: Shared<Mutex<u64>>, agent: str
     let db = store_holder.with_mutex({ h => h })
     if db != 0u64 {
         let _ = Sqlite.close(db)
+    }
+    match idx_config_dir() {
+        .Ok(config_dir) => store_cleanup_server_owners(config_dir, server_id.clone()),
+        .Err(_) => {}
     }
     Shared.release_mutex(move store_holder)
 }
@@ -534,8 +597,7 @@ fn dispatch_child_ctl(msg: str, mut child: std.sys.IoChild, mut pending: Map<u64
     if kind == "cancel" {
         if raw_field(c, "hostIdRaw") is .Some(host_id) {
             if reverse.lookup(host_id.clone()) is .Some(cid) {
-                let _ = pending.remove(cid)
-                let _ = reverse.remove(host_id)
+                // Keep the pending id mapping: the child's answer (usually a cancelled error) goes back to the host.
                 let line = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":$cid}}"
                 let _ = child_send_line(mut child, line)
             }
@@ -546,6 +608,19 @@ fn dispatch_child_ctl(msg: str, mut child: std.sys.IoChild, mut pending: Map<u64
         if str_field(c, "line") is .Some(line) {
             let _ = child_send_line(mut child, line)
         }
+        return true
+    }
+    if kind == "hook" {
+        let host_id = match raw_field(c, "hostIdRaw") { .Some(v) => v, .None => return true }
+        let params = match raw_field(c, "params") { .Some(v) => v, .None => "{}".clone() }
+        let cid = next_id[0]
+        let _ = std.mem.replace(mut next_id[0], cid + 1)
+        let line = "{\"jsonrpc\":\"2.0\",\"id\":$cid,\"method\":\"hooks/event\",\"params\":$params}"
+        if !child_send_line(mut child, line) {
+            return false
+        }
+        pending.insert(cid, host_id.clone())
+        reverse.insert(host_id, cid)
         return true
     }
     if kind == "mcp" {

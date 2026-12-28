@@ -240,7 +240,7 @@ function configFor(ctx: SetupContext, id: AgentId): ConfigTarget | undefined {
     // #1327 D-1327-CODEX-ENV-1: Codex Desktop starts the MCP server with a short env allowlist that drops CODEX_HOME; the
     // entry's env table carries the Codex home setup wrote into, so the server (and its doctor) reads the same dir.
     const codexHome = id === "codex" ? ctx.env[CODEX_HOME_ENV] : undefined;
-    const base = ownMcpValue(id, binary);
+    const base = ownMcpValue(id, binary, SETUP_NODE);
     const value = codexHome !== undefined && codexHome !== "" ? { ...base, [MCP_ENV_FIELD]: { [CODEX_HOME_ENV]: codexHome } } : base;
     return { file, format, key: own.key, value, ...(also ? { also } : {}) };
   }

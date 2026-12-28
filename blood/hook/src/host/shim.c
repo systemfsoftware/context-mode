@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stddef.h>
 #include <time.h>
 #include <stdint.h>
@@ -134,6 +135,12 @@ int32_t cm_fs_unlink(const uint8_t *path_data, size_t path_len) {
     int e = rc == 0 ? 0 : -errno;
     free(path);
     return e;
+}
+
+int32_t cm_pid_alive(int64_t pid) {
+    if (pid <= 0) return 0;
+    if (kill((pid_t)pid, 0) == 0) return 1;
+    return errno == EPERM ? 1 : 0;
 }
 
 int32_t cm_uuid(uint8_t *out, size_t cap) {
