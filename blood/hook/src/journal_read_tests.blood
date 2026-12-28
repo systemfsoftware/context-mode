@@ -1,0 +1,396 @@
+namespace context_mode_hook
+
+const JR_TEST_INSERT_SQL: str = "INSERT INTO events(session_id, worktree, agent, kind, tool, key, path, ok, exit_code, bytes, body, turn, sandbox_bytes, returned_bytes, created_at, accessed_at, subagent, call_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)"
+
+fn jr_test_insert(store: u64, row: JournalEventRow) -> Result<i64, StoreError> needs { Sqlite } {
+    let stmt = db_prepare(store, JR_TEST_INSERT_SQL)?
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 1i32, row.session_id.clone()))?;
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 2i32, row.worktree.clone()))?;
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 3i32, row.agent.clone()))?;
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 4i32, row.kind.clone()))?;
+    fr_bind_ok(stmt, bind_text_opt(store, stmt, 5i32, row.tool))?;
+    fr_bind_ok(stmt, bind_text_opt(store, stmt, 6i32, row.key))?;
+    fr_bind_ok(stmt, bind_text_opt(store, stmt, 7i32, row.path))?;
+    fr_bind_ok(stmt, bind_int64_checked(store, stmt, 8i32, row.ok))?;
+    match row.exit_code {
+        .Some(v) => {
+            fr_bind_ok(stmt, bind_int64_checked(store, stmt, 9i32, v))?;
+        },
+        .None => {
+            fr_bind_ok(stmt, bind_null_checked(store, stmt, 9i32))?;
+        },
+    }
+    fr_bind_ok(stmt, bind_int64_checked(store, stmt, 10i32, row.bytes))?;
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 11i32, row.body.clone()))?;
+    fr_bind_ok(stmt, bind_int64_checked(store, stmt, 12i32, row.turn))?;
+    fr_bind_ok(stmt, bind_int64_checked(store, stmt, 13i32, row.sandbox_bytes))?;
+    fr_bind_ok(stmt, bind_int64_checked(store, stmt, 14i32, row.returned_bytes))?;
+    fr_bind_ok(stmt, bind_int64_checked(store, stmt, 15i32, row.created_at))?;
+    fr_bind_ok(stmt, bind_int64_checked(store, stmt, 16i32, row.accessed_at))?;
+    fr_bind_ok(stmt, bind_text_opt(store, stmt, 17i32, row.subagent))?;
+    fr_bind_ok(stmt, bind_text_opt(store, stmt, 18i32, row.call_id))?;
+    let rc = Sqlite.step(stmt)
+    if rc != SQLITE_DONE {
+        let e = sqlite_error(store, rc)
+        stmt_finalize(stmt)
+        return .Err(e)
+    }
+    let seq = Sqlite.last_insert_rowid(store)
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(store, frc)) }
+    .Ok(seq)
+}
+
+test "journal reads follow session kind seq and null fields" {
+    provide { Sqlite, std.sys.Host, ShimSafe } {
+        let dir = std.r#test.TempDir.with_prefix("ctx-journal-read")?.keep()
+        let dbp = std.path.join(dir, "store.db")
+        let store = open_store(dbp)?
+
+        let seq1 = jr_test_insert(store, JournalEventRow {
+            seq: 0i64,
+            session_id: "s1".clone(),
+            worktree: "/w/a".clone(),
+            agent: "claude-code".clone(),
+            kind: "prompt".clone(),
+            body: "first\nline".clone(),
+            turn: 1i64,
+            bytes: 10i64,
+            exit_code: .Some(0i64),
+            created_at: 111i64,
+            accessed_at: 112i64,
+            subagent: .Some("sub".clone()),
+            call_id: .Some("c1".clone()),
+        })?
+        let seq2 = jr_test_insert(store, JournalEventRow {
+            seq: 0i64,
+            session_id: "s2".clone(),
+            worktree: "/w/a".clone(),
+            agent: "codex".clone(),
+            kind: "cmd".clone(),
+            tool: .Some("Bash".clone()),
+            key: .Some("Bash:npm test".clone()),
+            path: .None,
+            ok: 0i64,
+            exit_code: .Some(1i64),
+            bytes: 5i64,
+            body: "fail".clone(),
+            turn: 2i64,
+            sandbox_bytes: 3i64,
+            returned_bytes: 4i64,
+            created_at: 222i64,
+            accessed_at: 223i64,
+        })?
+        let seq3 = jr_test_insert(store, JournalEventRow {
+            seq: 0i64,
+            session_id: "s1".clone(),
+            worktree: "/w/a".clone(),
+            agent: "claude-code".clone(),
+            kind: "decision".clone(),
+            tool: .None,
+            key: .Some("".clone()),
+            path: .Some("a/b.ts".clone()),
+            ok: 1i64,
+            exit_code: .None,
+            bytes: 0i64,
+            body: "A: yes\r\nref: #1".clone(),
+            turn: 3i64,
+            created_at: 333i64,
+            accessed_at: 334i64,
+        })?
+
+        let all = read_session_events(store, "s1", .None)?
+        assert all.len() == 2u64
+        assert all[0u64].seq == seq1
+        assert all[1u64].seq == seq3
+        assert all[0u64].body == "first\nline"
+        assert all[0u64].tool == .None
+        assert all[0u64].key == .None
+        assert all[0u64].path == .None
+        assert all[0u64].ok == 1i64
+        assert all[0u64].exit_code == .Some(0i64)
+        assert all[0u64].subagent == .Some("sub".clone())
+        assert all[0u64].call_id == .Some("c1".clone())
+        assert all[1u64].key == .Some("".clone())
+        assert all[1u64].path == .Some("a/b.ts".clone())
+        assert all[1u64].exit_code == .None
+
+        let decisions = read_session_events(store, "s1", .Some("decision".clone()))?
+        assert decisions.len() == 1u64
+        assert decisions[0u64].seq == seq3
+        assert read_session_events(store, "s1", .Some("cost".clone()))?.len() == 0u64
+        assert read_session_events(store, "", .None)?.len() == 0u64
+        assert read_session_events(store, "unknown", .None)?.len() == 0u64
+
+        let s2 = read_session_events(store, "s2", .None)?
+        assert s2.len() == 1u64
+        assert s2[0u64].seq == seq2
+        assert s2[0u64].tool == .Some("Bash".clone())
+        assert s2[0u64].key == .Some("Bash:npm test".clone())
+        assert s2[0u64].ok == 0i64
+        assert s2[0u64].exit_code == .Some(1i64)
+
+        let by = read_event_by_seq(store, seq2)?
+        assert by.is_some()
+        let row = by ?? JournalEventRow { seq: 0i64, session_id: "", worktree: "", agent: "", kind: "" }
+        assert row.seq == seq2
+        assert row.session_id == "s2"
+        assert row.agent == "codex"
+        assert row.sandbox_bytes == 3i64
+        assert row.returned_bytes == 4i64
+        assert row.created_at == 222i64
+        assert row.accessed_at == 223i64
+        assert read_event_by_seq(store, 999999i64)?.is_none()
+
+        assert read_last_prompt(store, "s1")? == "first\nline"
+        assert read_first_prompt(store, "s1")? == "first\nline"
+        assert read_last_prompt(store, "s2")? == ""
+        assert read_first_prompt(store, "none")? == ""
+        assert read_last_prompt(store, "")? == ""
+        assert read_first_prompt(store, "")? == ""
+
+        assert read_max_seq(store)? == seq3
+        assert last_session_seq(store, "s1")? == seq3
+        assert last_session_seq(store, "s2")? == seq2
+        assert last_session_seq(store, "none")? == 0i64
+        assert has_session_rows(store, "s1")?
+        assert has_session_rows(store, "none")? == false
+        assert has_agent_rows(store, "/w/a", "codex")?
+        assert has_agent_rows(store, "/w/a", "claude-code")?
+        assert has_agent_rows(store, "/w/a", "other")? == false
+        assert has_agent_rows(store, "/w/b", "claude-code")? == false
+        close_store(store)
+    }
+}
+
+test "journal state rows read bodies only for decisions and newest prompts" {
+    provide { Sqlite, std.sys.Host, ShimSafe } {
+        let dir = std.r#test.TempDir.with_prefix("ctx-journal-state")?.keep()
+        let dbp = std.path.join(dir, "store.db")
+        let store = open_store(dbp)?
+
+        let i: i64 = 1i64
+        while i <= 100i64 {
+            let kind: str = if i % 3i64 == 0i64 { "prompt".clone() } else { "cmd".clone() }
+            let _ = jr_test_insert(store, JournalEventRow {
+                seq: 0i64,
+                session_id: "s1".clone(),
+                worktree: "/w".clone(),
+                agent: "claude-code".clone(),
+                kind,
+                key: .Some("k${std.text.show(i)}".clone()),
+                body: "body-${std.text.show(i)}".clone(),
+                turn: i,
+                bytes: 9i64,
+            })?
+            i += 1i64
+        }
+        let dec = jr_test_insert(store, JournalEventRow {
+            seq: 0i64,
+            session_id: "s1".clone(),
+            worktree: "/w".clone(),
+            agent: "claude-code".clone(),
+            kind: "decision".clone(),
+            key: .Some("Q".clone()),
+            body: "A: keep me\nsecond".clone(),
+            turn: 101i64,
+            subagent: .Some("sub".clone()),
+            call_id: .Some("c".clone()),
+        })?
+        let _ = jr_test_insert(store, JournalEventRow {
+            seq: 0i64,
+            session_id: "s2".clone(),
+            worktree: "/w".clone(),
+            agent: "claude-code".clone(),
+            kind: "decision".clone(),
+            key: .Some("Q".clone()),
+            body: "other".clone(),
+        })?
+
+        let rows = read_state_rows(store, "s1")?
+        assert rows.len() == 101u64
+        assert rows[100u64].seq == dec
+        assert rows[100u64].body == "A: keep me\nsecond"
+        assert rows[100u64].subagent == .None
+        assert rows[100u64].call_id == .None
+
+        let prompts_seen: Vec<i64> = []
+        let which: u64 = 0u64
+        while which < rows.len() {
+            if rows[which].kind == "cmd" {
+                assert rows[which].body == ""
+            } else if rows[which].kind == "prompt" {
+                assert rows[which].body != ""
+                prompts_seen.push(rows[which].seq)
+            }
+            which += 1u64
+        }
+        assert prompts_seen.len() == 33u64
+        assert read_state_rows(store, "s2")?.len() == 1u64
+        assert read_state_rows(store, "")?.len() == 0u64
+        assert read_state_rows(store, "none")?.len() == 0u64
+        close_store(store)
+    }
+}
+
+test "journal state rows cut off older prompt bodies past the cap and keep huge bodies out of other kinds" {
+    provide { Sqlite, std.sys.Host, ShimSafe } {
+        let dir = std.r#test.TempDir.with_prefix("ctx-journal-state-cap")?.keep()
+        let dbp = std.path.join(dir, "store.db")
+        let store = open_store(dbp)?
+
+        let i: i64 = 1i64
+        let mut_first_kept: i64 = 0i64
+        while i <= 100i64 {
+            let seq = jr_test_insert(store, JournalEventRow {
+                seq: 0i64,
+                session_id: "s1".clone(),
+                worktree: "/w".clone(),
+                agent: "claude-code".clone(),
+                kind: "prompt".clone(),
+                body: "prompt ${std.text.show(i)}".clone(),
+                turn: i,
+                bytes: 10i64,
+            })?
+            if i == 15i64 { mut_first_kept = seq }
+            i += 1i64
+        }
+        let huge = jr_test_insert(store, JournalEventRow {
+            seq: 0i64,
+            session_id: "s1".clone(),
+            worktree: "/w".clone(),
+            agent: "claude-code".clone(),
+            kind: "edit".clone(),
+            path: .Some("big.bin".clone()),
+            body: std.text.repeat("Z", 1_000_000u64),
+            turn: 101i64,
+            bytes: 1_000_000i64,
+        })?
+
+        let rows = read_state_rows(store, "s1")?
+        assert rows.len() == 101u64
+        let which: u64 = 0u64
+        while which < rows.len() {
+            if rows[which].kind == "prompt" {
+                if rows[which].seq < mut_first_kept {
+                    assert rows[which].body == ""
+                } else {
+                    assert rows[which].body != ""
+                }
+            } else {
+                assert rows[which].body == ""
+                if rows[which].seq == huge {
+                    assert rows[which].kind == "edit"
+                }
+            }
+            which += 1u64
+        }
+        close_store(store)
+    }
+}
+
+test "journal recall rows filter worktree session cost and max seq" {
+    provide { Sqlite, std.sys.Host, ShimSafe } {
+        let dir = std.r#test.TempDir.with_prefix("ctx-journal-recall")?.keep()
+        let dbp = std.path.join(dir, "store.db")
+        let store = open_store(dbp)?
+
+        let own_old = jr_test_insert(store, JournalEventRow {
+            seq: 0i64,
+            session_id: "s1".clone(),
+            worktree: "/w/a".clone(),
+            agent: "claude-code".clone(),
+            kind: "prompt".clone(),
+            body: "own old".clone(),
+        })?
+        let own_new = jr_test_insert(store, JournalEventRow {
+            seq: 0i64,
+            session_id: "s1".clone(),
+            worktree: "/w/a".clone(),
+            agent: "claude-code".clone(),
+            kind: "cmd".clone(),
+            body: "own new".clone(),
+        })?
+        let own_cost = jr_test_insert(store, JournalEventRow {
+            seq: 0i64,
+            session_id: "s1".clone(),
+            worktree: "/w/a".clone(),
+            agent: "claude-code".clone(),
+            kind: "cost".clone(),
+            body: "own cost".clone(),
+        })?
+        let prior_same_wt = jr_test_insert(store, JournalEventRow {
+            seq: 0i64,
+            session_id: "s2".clone(),
+            worktree: "/w/a".clone(),
+            agent: "claude-code".clone(),
+            kind: "prompt".clone(),
+            body: "prior same wt".clone(),
+        })?
+        let prior_other_wt = jr_test_insert(store, JournalEventRow {
+            seq: 0i64,
+            session_id: "s3".clone(),
+            worktree: "/w/b".clone(),
+            agent: "claude-code".clone(),
+            kind: "prompt".clone(),
+            body: "prior other wt".clone(),
+        })?
+        let other_cost = jr_test_insert(store, JournalEventRow {
+            seq: 0i64,
+            session_id: "s2".clone(),
+            worktree: "/w/a".clone(),
+            agent: "claude-code".clone(),
+            kind: "cost".clone(),
+            body: "other cost".clone(),
+        })?
+
+        let rows = read_recall_rows(store, "s1", "/w/a", 20i64, own_new)?
+        assert rows.len() == 3u64
+        assert rows[0u64].seq == prior_same_wt
+        assert rows[1u64].seq == own_new
+        assert rows[2u64].seq == own_old
+        let which: u64 = 0u64
+        while which < rows.len() {
+            assert rows[which].seq != prior_other_wt
+            assert rows[which].seq != own_cost
+            assert rows[which].seq != other_cost
+            which += 1u64
+        }
+        let bounded = read_recall_rows(store, "s1", "/w/a", 20i64, own_old)?
+        assert bounded.len() == 2u64
+        assert bounded[0u64].seq == prior_same_wt
+        assert bounded[1u64].seq == own_old
+        let limited = read_recall_rows(store, "s1", "/w/a", 1i64, own_new)?
+        assert limited.len() == 1u64
+        assert limited[0u64].seq == prior_same_wt
+        assert read_recall_rows(store, "", "/w/a", 20i64, own_new)?.len() == 0u64
+        assert read_recall_rows(store, "none", "/w/a", 20i64, own_new)?.len() == 3u64
+        close_store(store)
+    }
+}
+
+test "journal reads keep cr nul and multibyte text whole" {
+    provide { Sqlite, std.sys.Host, ShimSafe } {
+        let dir = std.r#test.TempDir.with_prefix("ctx-journal-text")?.keep()
+        let dbp = std.path.join(dir, "store.db")
+        let store = open_store(dbp)?
+        let seq = jr_test_insert(store, JournalEventRow {
+            seq: 0i64,
+            session_id: "s1".clone(),
+            worktree: "/w".clone(),
+            agent: "claude-code".clone(),
+            kind: "prompt".clone(),
+            key: .Some("k😀".clone()),
+            path: .Some("p東京".clone()),
+            body: "a\rb\u{0000}c 😀 東京\nend".clone(),
+            bytes: 100i64,
+        })?
+        let rows = read_session_events(store, "s1", .None)?
+        assert rows.len() == 1u64
+        assert rows[0u64].body == "a\rb\u{0000}c 😀 東京\nend"
+        assert rows[0u64].key == .Some("k😀".clone())
+        assert rows[0u64].path == .Some("p東京".clone())
+        assert read_event_by_seq(store, seq)?.is_some()
+        close_store(store)
+    }
+}
