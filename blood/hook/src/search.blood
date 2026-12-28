@@ -724,16 +724,8 @@ fn sr_mark_lost_bet(db: u64, session_id: str, key: str, source: str) -> Result<(
 
 /// D-0027-LOSTBET-1: the one write of a ctx_search call, only when an ordered read found a
 /// lost bet. A failure leaves the bet as today and never changes the reply.
-fn sr_record_lost_bet(db_path: str, l: SrLost) needs { Sqlite, std.sys.Clock, std.sys.Fs, ShimSafe } {
-    if db_path == "" || !pt_exists(db_path.clone()) { return }
-    let opened = open_store(db_path)
-    match opened {
-        .Ok(w) => {
-            let _ = sr_mark_lost_bet(w, l.session_id, l.key, l.source)
-            close_store(w)
-        }
-        .Err(_) => {}
-    }
+fn sr_record_lost_bet(store: u64, l: SrLost) needs { Sqlite, std.sys.Clock } {
+    let _ = sr_mark_lost_bet(store, l.session_id, l.key, l.source)
 }
 
 // ---------- SQL helpers ----------
@@ -1793,7 +1785,7 @@ pub fn ctx_search_handler(store: u64, input: SearchInput, session_id: str, workt
     }
     match lost {
         .Some(l) => {
-            sr_record_lost_bet(db_path, l)
+            sr_record_lost_bet(store, l)
         }
         .None => {}
     }

@@ -25,25 +25,25 @@ import { ctxUpgrade } from "../src/core/tools/upgrade.ts";
 import { installExitGuard } from "../src/core/lifecycle/exit.ts";
 import { INSTRUCTIONS } from "../src/entries/server.ts";
 import { AGENT_IDS } from "../src/core/contracts/agents.ts";
-import piExtension, { toolZodSchema } from "../src/entries/pi.ts";
+import piExtension, { checkToolCall, toolZodSchema } from "../src/entries/pi.ts";
 import * as opencodePlugin from "../src/entries/opencode.ts";
 import { spawnBundle } from "../e2e/harness/mcp-client.mjs";
 
 describe("ADR-0005 tool registry", { concurrency: CONC }, () => {
-  // Unit tests for src/core/tools/registry.ts (impl/11 §1). TOOLS holds the eight TypeScript handlers;
-  // ctx_index is served by the Blood binary and its schema lives in blood/hook/tools.json -> TOOL_SURFACE.
+  // Unit tests for src/core/tools/registry.ts (impl/11 §1). TOOLS holds the seven TypeScript handlers;
+  // ctx_index and ctx_search are served by the Blood binary and their schemas live in blood/hook/tools.json -> TOOL_SURFACE.
 
-  test("TOOLS has exactly the 8 built tools in TOOL_ORDER order (ctx_index is served by Blood)", () => {
-    assert.deepEqual(TOOLS.map((t) => t.name), C.TOOL_ORDER.filter((name) => name !== "ctx_index"));
+  test("TOOLS has exactly the 7 built tools in TOOL_ORDER order (ctx_index and ctx_search are served by Blood)", () => {
+    assert.deepEqual(TOOLS.map((t) => t.name), C.TOOL_ORDER.filter((name) => name !== "ctx_index" && name !== "ctx_search"));
   });
 
   test("TOOLS is frozen", () => {
     assert.ok(Object.isFrozen(TOOLS));
   });
 
-  test("readOnly is true only for ctx_search, ctx_resume, ctx_stats", () => {
+  test("readOnly is true only for ctx_resume and ctx_stats", () => {
     const readOnlyNames = TOOLS.filter((t) => t.readOnly).map((t) => t.name).sort();
-    assert.deepEqual(readOnlyNames, ["ctx_resume", "ctx_search", "ctx_stats"]);
+    assert.deepEqual(readOnlyNames, ["ctx_resume", "ctx_stats"]);
   });
 
   test("alwaysLoad is true only for ctx_execute", () => {
@@ -203,6 +203,8 @@ describe("ADR-0007 call shape on every host", () => {
     return a < 0 || b < 0 ? "" : description.slice(a + 1, b);
   }
   const builtByName = new Map(TOOLS.map((tool) => [tool.name, tool]));
+  const surfaceByName = new Map(TOOL_SURFACE.map((surface) => [surface.name, surface]));
+  const schemaToolOf = (name) => builtByName.get(name) ?? { name, schema: toolZodSchema(surfaceByName.get(name)) };
   const requiredOf = (surface) => {
     const built = builtByName.get(surface.name);
     return built === undefined
@@ -266,12 +268,13 @@ describe("ADR-0007 call shape on every host", () => {
   ];
 
   for (const [name, input] of BAD) {
-    const tool = TOOLS.find((t) => t.name === name);
+    const built = builtByName.get(name);
+    const surface = surfaceByName.get(name);
     test(`checkCall ${name} ${JSON.stringify(input)}: one isError line that shows the exact call`, () => {
-      const out = checkCall(tool, input);
+      const out = built === undefined ? checkToolCall(surface, input) : checkCall(built, input);
       assert.equal(out.ok, false);
       assert.ok(oneLine(out.line), out.line);
-      assert.ok(showsCorrectCall(out.line, tool), out.line);
+      assert.ok(showsCorrectCall(out.line, schemaToolOf(name)), out.line);
     });
   }
 
@@ -284,7 +287,7 @@ describe("ADR-0007 call shape on every host", () => {
   }
 
   for (const [name, input] of BAD) {
-    const tool = TOOLS.find((t) => t.name === name);
+    const tool = schemaToolOf(name);
     test(`Pi ${name} ${JSON.stringify(input)}: the thrown line shows the exact call`, async () => {
       const pi = await fakePi();
       await assert.rejects(

@@ -104,7 +104,8 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
         try {
           const ctx = { project: { projectKey: "5".repeat(16), projectDir: join(root, "projects", "5".repeat(16)), dbPath: join(root, "projects", "5".repeat(16), "context.db"), worktree: root, containmentRoot: root, agent: "claude-code", source: "env:CLAUDE_PROJECT_DIR" }, sessionId: "s1", turn: 1, signal: new AbortController().signal };
           const out = await ctxSearch.handler({ queries: ["anything"] }, ctx);
-          assert.equal(typeof out.isError, "boolean");
+          assert.equal(out.isError, false, out.text);
+          assert.ok(out.text.startsWith("No hits"), out.text);
         } finally {
           rmSync(root, { recursive: true, force: true });
         }
@@ -2159,10 +2160,15 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
           rmSync(root, { recursive: true, force: true });
         }
         // ... and {query:"x"} is one schema error line that names "queries" (no alias, no throw).
-        const r = await ctxSearch.handler({ query: "x" }, ctxFor(mkdtempSync(join(tmpdir(), "cm-r6q-"))));
-        assert.equal(r.isError, true);
-        assert.ok(r.text.includes('Unknown field "query". Fix: use "queries".'), r.text);
-        assert.ok(!r.text.includes("\n"));
+        const badRoot = mkdtempSync(join(tmpdir(), "cm-r6q-"));
+        try {
+          const r = await ctxSearch.handler({ query: "x" }, ctxFor(badRoot));
+          assert.equal(r.isError, true);
+          assert.ok(r.text.includes('Unknown field "query". Fix: use "queries".'), r.text);
+          assert.ok(!r.text.includes("\n"));
+        } finally {
+          rmSync(badRoot, { recursive: true, force: true });
+        }
       });
 
       test("[M2] GP5/search-param-schema-match", async () => {
