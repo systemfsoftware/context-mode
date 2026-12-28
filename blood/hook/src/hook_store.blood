@@ -376,7 +376,6 @@ pub enum HookEventKind {
 }
 
 pub struct HookEvent {
-    pub is_usage: bool
     pub kind: HookEventKind
     pub agent: str
     pub session_id: str
@@ -389,7 +388,6 @@ pub struct HookEvent {
 
 fn hs_ev_precompact(agent: str, session_id: str, cwd: str, compact: bool, prompt: Option<str>, prompt_env: bool, turn: f64) -> HookEvent {
     HookEvent {
-        is_usage: false,
         kind: .PreCompact,
         agent: agent.clone(),
         session_id: session_id.clone(),
@@ -488,7 +486,6 @@ pub fn hook_decode_event(agent: str, root: std.json.Cursor) -> Option<HookEvent>
     match sp_decode(agent.clone(), root) {
         .Some(ev) => {
             return .Some(HookEvent {
-                is_usage: false,
                 kind: if ev.is_prompt { .Prompt } else { .SessionStart },
                 agent: agent.clone(),
                 session_id: ev.session_id,
@@ -553,7 +550,6 @@ pub fn hook_decode_event(agent: str, root: std.json.Cursor) -> Option<HookEvent>
         }
         if native == "step-finish" {
             return .Some(HookEvent {
-                is_usage: true,
                 kind: .Usage,
                 agent: agent.clone(),
                 session_id: hs_field_js(root, "sessionID"),
@@ -689,7 +685,6 @@ pub fn hook_precompact_answer(agent: str, session_id: str, cwd: str) -> Answer n
         .None => rec.config_dir.clone(),
     }
     let ev = HookEvent {
-        is_usage: false,
         kind: .PreCompact,
         agent: agent.clone(),
         session_id: session_id.clone(),
@@ -1724,7 +1719,6 @@ pub fn hook_usage_answer(agent: str, session_id: str, cwd: str, turn: f64) -> An
         },
     }
     let ev = HookEvent {
-        is_usage: true,
         kind: .Usage,
         agent: agent.clone(),
         session_id: session_id.clone(),
@@ -1832,7 +1826,7 @@ fn hook_store_job_answer(agent: str, config_dir: str, ev: HookEvent, mut stores:
     }
     if config_dir == "" {
         let he = HookStoreError { label: "NO_HOME".clone(), message: "Env var HOME is not set. Fix: set HOME to your home directory.".clone(), busy: false }
-        return hook_store_error_answer_at(agent, config_dir, ev.is_usage, he)
+        return hook_store_error_answer_at(agent, config_dir, ev.kind == .Usage, he)
     }
     let rec = hook_store_ref_at(config_dir.clone(), project)
     let mut_db: Option<u64> = .None
@@ -1851,7 +1845,7 @@ fn hook_store_job_answer(agent: str, config_dir: str, ev: HookEvent, mut stores:
                 stores.push(StoreEntry { path: rec.db_path.clone(), handle: h, settled: false })
                 h
             },
-            .Err(e) => return hook_store_error_answer_at(agent, config_dir, ev.is_usage, e),
+            .Err(e) => return hook_store_error_answer_at(agent, config_dir, ev.kind == .Usage, e),
         },
     }
     let _ = store_busy_timeout(db, HOOK_BUSY_MS)

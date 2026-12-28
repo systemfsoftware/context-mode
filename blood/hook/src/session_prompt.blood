@@ -200,7 +200,7 @@ fn sp_spool_op(mut sp: SpState, op: SpoolOp) -> Result<(), HookStoreError> needs
 }
 
 fn sp_write_op_or_spool(mut sp: SpState, db: u64, op: SpoolOp) -> Result<(), HookStoreError> needs { std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite } {
-    match hook_apply_direct(db, hook_op_clone(hook_op_clone(op))) {
+    match hook_apply_direct(db, hook_op_clone(op)) {
         .Ok(_) => .Ok(()),
         .Err(he) => {
             if he.busy {
