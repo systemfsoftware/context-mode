@@ -5,7 +5,8 @@
 import { test, describe } from "node:test";
 import { CONC } from "./_lib/concurrency.mjs";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ctxStats } from "../src/core/tools/stats.ts";
@@ -13,13 +14,93 @@ import { appendEvent } from "../src/core/journal/append.ts";
 import { openDb, closeDb } from "../src/core/store/db.ts";
 import { OUTPUT_CAP, ISSUE_REPO_SLUG, STATS_COLUMNS, STATS_NO_DATA, STATS_SUMMARY, STATS_UNKNOWN_FIELD_LINE } from "../src/core/contracts/constants.ts";
 import { DatabaseSync } from "node:sqlite";
-import { callCtxTool, ctxIndex } from "./_lib/binary-tools.mjs";
+import { HOOK_BIN, callCtxTool, ctxIndex } from "./_lib/binary-tools.mjs";
 import { ctxSearch } from "../src/core/tools/search.ts";
 
 const PURGE_NO_SCOPE_LINE = "ctx_purge: pick one scope — session, source, or project.";
 const PURGE_MANY_SCOPES_LINE = "ctx_purge: pick only one scope — session, source, or project.";
 const PURGE_INTERNAL_LINE = "Internal error. Fix: run ctx_doctor.";
 const PURGE_SUMMARY = (rows, scope) => `ctx_purge: deleted ${rows} rows (scope: ${scope}). This cannot be undone.`;
+
+const pauseMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function findDbWithLabel(dataDir, label) {
+  const files = readdirSync(dataDir, { recursive: true }).map(String)
+    .filter((f) => f.endsWith("/context.db") || f === "context.db" || f.endsWith("\\context.db"))
+    .map((f) => join(dataDir, f));
+  for (const file of files) {
+    const db = new DatabaseSync(file, { readOnly: true });
+    try {
+      if (db.prepare("SELECT 1 AS x FROM sources WHERE label = ?").get(label) !== undefined) return file;
+    } finally { db.close(); }
+  }
+  return undefined;
+}
+
+function startOverlapServer(agent, env, cwd) {
+  const child = spawn(HOOK_BIN, ["server", "--agent", agent], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+  let buf = "";
+  let next = 0;
+  const pending = new Map();
+  const received = new Map();
+  const exitPromise = new Promise((resolve) => child.once("exit", (code, signal) => resolve({ code, signal })));
+  const settle = (why) => {
+    for (const [id, entry] of pending) {
+      clearTimeout(entry.timer);
+      pending.delete(id);
+      entry.resolve({ died: why });
+    }
+  };
+  child.stderr.on("data", () => {});
+  child.stdout.setEncoding("utf8").on("data", (chunk) => {
+    buf += chunk;
+    for (let nl = buf.indexOf("\n"); nl >= 0; nl = buf.indexOf("\n")) {
+      const line = buf.slice(0, nl);
+      buf = buf.slice(nl + 1);
+      if (line.trim() === "") continue;
+      let msg;
+      try { msg = JSON.parse(line); } catch { continue; }
+      if (msg.id !== undefined && pending.has(msg.id)) {
+        const entry = pending.get(msg.id);
+        pending.delete(msg.id);
+        clearTimeout(entry.timer);
+        received.set(msg.id, Date.now());
+        entry.resolve(msg);
+      }
+    }
+  });
+  child.once("error", (e) => settle(`spawn ${e.message}`));
+  child.once("exit", (code, signal) => settle(`exit ${code} ${signal}`));
+  const writeLine = (obj) => { try { child.stdin.write(JSON.stringify(obj) + "\n"); } catch {} };
+  const rpcTracked = (method, params, timeoutMs = 60000) => {
+    const id = ++next;
+    const promise = new Promise((resolve) => {
+      const timer = setTimeout(() => { pending.delete(id); resolve({ died: `timeout ${timeoutMs}ms` }); }, timeoutMs);
+      pending.set(id, { resolve, timer });
+      writeLine({ jsonrpc: "2.0", id, method, params });
+    });
+    return { id, promise };
+  };
+  const call = (name, args, meta = {}, timeoutMs = 60000) => rpcTracked("tools/call", { name, arguments: args, _meta: meta }, timeoutMs).promise
+    .then((m) => ({
+      error: m.result?.isError === true || m.error !== undefined || m.died !== undefined,
+      text: m.result?.content?.[0]?.text ?? JSON.stringify(m.error ?? m.died),
+    }));
+  const close = async () => {
+    try { child.stdin.end(); } catch {}
+    const done = await Promise.race([exitPromise, pauseMs(2000).then(() => null)]);
+    if (done === null) { try { child.kill("SIGKILL"); } catch {} await exitPromise; }
+    settle("closed");
+  };
+  return {
+    rpc: (method, params, timeoutMs = 60000) => rpcTracked(method, params, timeoutMs).promise,
+    call,
+    rpcTracked,
+    notify: (method, params) => writeLine({ jsonrpc: "2.0", method, params }),
+    received,
+    close,
+  };
+}
 
 // Concurrent.
 describe("PRD-v2 sections 8 and 12: stats and purge (concurrent)", { concurrency: CONC }, () => {
@@ -620,6 +701,108 @@ describe("PRD-v2 sections 8 and 12: stats and purge (concurrent)", { concurrency
         holder.close();
       }
       assert.equal((await counts(ctx)).events, 2);
+    }));
+
+    test("[M4] purge/overlap: same-store calls wait in arrival order, other projects continue, cancel waits", () => withRoot(async (root) => {
+      const repoA = join(root, "repoA");
+      const repoB = join(root, "repoB");
+      mkdirSync(repoA, { recursive: true });
+      mkdirSync(repoB, { recursive: true });
+      execFileSync("git", ["init", "-q", repoA], { env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" } });
+      execFileSync("git", ["init", "-q", repoB], { env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" } });
+      const dataDir = join(root, "data");
+      mkdirSync(dataDir, { recursive: true });
+      const env = { ...process.env, HOME: root, CONTEXT_MODE_DATA_DIR: dataDir, CLAUDE_PROJECT_DIR: repoA, GIT_CONFIG_GLOBAL: "/dev/null" };
+      const s = startOverlapServer("opencode", env, repoA);
+      try {
+        await s.rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "purge-overlap", version: "1" } });
+        s.notify("notifications/initialized", {});
+        const metaA = (turn = 1) => ({ sessionId: "s1", turn, "codex/sandbox-state-meta": { sandboxCwd: repoA } });
+        const metaB = (turn = 1) => ({ sessionId: "sB", turn, "codex/sandbox-state-meta": { sandboxCwd: repoB } });
+        const parts = (n) => Array.from({ length: n }, (_, i) => `## Part ${i}\n\nword${i} the quick brown fox ${i * 7919 % 10007}\n`).join("\n");
+        const labelsIn = (file) => {
+          const db = new DatabaseSync(file, { readOnly: true });
+          try { return db.prepare("SELECT label FROM sources ORDER BY label").all().map((r) => r.label); } finally { db.close(); }
+        };
+        const countsIn = (file) => {
+          const db = new DatabaseSync(file, { readOnly: true });
+          try {
+            const one = (sql) => Number(db.prepare(sql).get().n);
+            return { events: one("SELECT COUNT(*) AS n FROM events"), sources: one("SELECT COUNT(*) AS n FROM sources"), chunks: one("SELECT COUNT(*) AS n FROM chunks") };
+          } finally { db.close(); }
+        };
+
+        assert.equal((await s.call("ctx_index", { content: parts(36000), source: "big" }, metaA())).error, false);
+        assert.equal((await s.call("ctx_index", { content: "other source", source: "other" }, metaA())).error, false);
+        assert.equal((await s.call("ctx_index", { content: "marker B", source: "markerB" }, metaB())).error, false);
+        const fileA = findDbWithLabel(dataDir, "big");
+        const fileB = findDbWithLabel(dataDir, "markerB");
+        assert.ok(fileA && fileB);
+
+        // A save in the same project waits for the purge; a save in another project is served before it ends.
+        const purgeBig = s.rpcTracked("tools/call", { name: "ctx_purge", arguments: { source: "big" }, _meta: metaA(2) }, 60000);
+        await pauseMs(30);
+        const saveA = s.rpcTracked("tools/call", { name: "ctx_index", arguments: { content: "saved same project", source: "during-save" }, _meta: metaA(3) }, 60000);
+        const saveB = s.rpcTracked("tools/call", { name: "ctx_index", arguments: { content: "saved other project", source: "during-other" }, _meta: metaB(2) }, 60000);
+        const saveBReply = await saveB.promise;
+        assert.equal(saveBReply.result?.isError, false, JSON.stringify(saveBReply).slice(0, 300));
+        assert.ok(saveBReply.result.content[0].text.includes("during-other"));
+        const saveBAt = s.received.get(saveB.id);
+        assert.ok(saveBAt !== undefined);
+        assert.ok(!s.received.has(purgeBig.id) || saveBAt <= s.received.get(purgeBig.id),
+          "another project's save must be answered before the purge finishes");
+        const purgeBigReply = await purgeBig.promise;
+        const saveAReply = await saveA.promise;
+        assert.equal(purgeBigReply.result?.isError, false);
+        assert.equal(saveAReply.result?.isError, false);
+        assert.ok(saveAReply.result.content[0].text.includes("during-save"));
+        assert.ok(labelsIn(fileA).includes("during-save"));
+        assert.ok(labelsIn(fileB).includes("during-other"));
+
+        // A second purge sent during a purge runs after the first and sees the first call's result.
+        assert.equal((await s.call("ctx_index", { content: parts(36000), source: "big2" }, metaA(10))).error, false);
+        assert.equal((await s.call("ctx_index", { content: "other2", source: "other2" }, metaA(11))).error, false);
+        const purge2a = s.rpcTracked("tools/call", { name: "ctx_purge", arguments: { source: "big2" }, _meta: metaA(12) }, 60000);
+        await pauseMs(30);
+        const purge2b = s.rpcTracked("tools/call", { name: "ctx_purge", arguments: { source: "other2" }, _meta: metaA(13) }, 60000);
+        const [r2a, r2b] = await Promise.all([purge2a.promise, purge2b.promise]);
+        assert.equal(r2a.result?.isError, false);
+        assert.equal(r2b.result?.isError, false);
+        assert.ok(r2a.result.content[0].text.includes(PURGE_SUMMARY(36001, "source")));
+        assert.ok(r2b.result.content[0].text.includes(PURGE_SUMMARY(2, "source")));
+        assert.equal(labelsIn(fileA).includes("big2"), false);
+        assert.equal(labelsIn(fileA).includes("other2"), false);
+
+        // A project purge sent during a purge drains the first call first, then clears the whole store.
+        assert.equal((await s.call("ctx_index", { content: parts(36000), source: "big3" }, metaA(20))).error, false);
+        const purge3a = s.rpcTracked("tools/call", { name: "ctx_purge", arguments: { source: "big3" }, _meta: metaA(21) }, 60000);
+        await pauseMs(30);
+        const purge3b = s.rpcTracked("tools/call", { name: "ctx_purge", arguments: { project: true }, _meta: metaA(22) }, 60000);
+        const [r3a, r3b] = await Promise.all([purge3a.promise, purge3b.promise]);
+        assert.equal(r3a.result?.isError, false);
+        assert.equal(r3b.result?.isError, false);
+        assert.ok(r3b.result.content[0].text.includes("(scope: project)"));
+        assert.deepEqual(countsIn(fileA), { events: 1, sources: 0, chunks: 0 });
+        assert.ok(labelsIn(fileB).includes("markerB") && labelsIn(fileB).includes("during-other"));
+
+        // Cancelling a waiting call is taken at once; the call runs without a reply after the purge.
+        assert.equal((await s.call("ctx_index", { content: parts(36000), source: "cancel-big" }, metaA(30))).error, false);
+        const purge4 = s.rpcTracked("tools/call", { name: "ctx_purge", arguments: { source: "cancel-big" }, _meta: metaA(31) }, 60000);
+        await pauseMs(30);
+        const cancelSave = s.rpcTracked("tools/call", { name: "ctx_index", arguments: { content: "cancelled save", source: "cancel-save" }, _meta: metaA(32) }, 400);
+        await pauseMs(20);
+        s.notify("notifications/cancelled", { requestId: cancelSave.id });
+        const [purge4Reply, cancelReply] = await Promise.all([purge4.promise, cancelSave.promise]);
+        assert.equal(purge4Reply.result?.isError, false);
+        assert.equal(cancelReply.died !== undefined, true, "a cancelled waiting call has no reply");
+        assert.equal(s.received.has(cancelSave.id), false);
+        await pauseMs(100);
+        assert.equal(s.received.has(cancelSave.id), false);
+        assert.equal(labelsIn(fileA).includes("cancel-save"), true);
+        assert.equal((await s.rpc("ping", {})).result !== undefined, true);
+      } finally {
+        await s.close();
+      }
     }));
   });
 });

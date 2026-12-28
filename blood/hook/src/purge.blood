@@ -283,6 +283,24 @@ pub struct PurgeJob {
     unit_cursor: i64
 }
 
+/// The store whose transaction this job holds open between polls, if any.
+pub fn purge_job_busy_store(job: PurgeJob) -> Option<str> {
+    if job.phase is .Delete && job.project_ok && job.db_path != "" {
+        .Some(job.db_path.clone())
+    } else {
+        .None
+    }
+}
+
+/// The project store this job reads or writes across its polls.
+pub fn purge_job_store_path(job: PurgeJob) -> Option<str> {
+    if job.project_ok && job.db_path != "" {
+        .Some(job.db_path.clone())
+    } else {
+        .None
+    }
+}
+
 pub enum PurgePoll {
     Running(PurgeJob),
     Done(IndexReply),

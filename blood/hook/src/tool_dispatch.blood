@@ -20,6 +20,20 @@ pub enum ToolJobPoll {
     Done(IndexReply),
 }
 
+/// The store whose transaction this job holds open between polls, if any.
+pub fn tool_dispatch_job_busy_store(job: ToolJob) -> Option<str> {
+    match job {
+        .Purge(j) => purge_job_busy_store(j),
+    }
+}
+
+/// The project store this job reads or writes across its polls.
+pub fn tool_dispatch_job_store_path(job: ToolJob) -> Option<str> {
+    match job {
+        .Purge(j) => purge_job_store_path(j),
+    }
+}
+
 pub fn tool_dispatch_params_error(tool_name: str, params_raw: str) -> Option<str> {
     if tool_name == "ctx_purge" {
         return purge_params_error(params_raw)
