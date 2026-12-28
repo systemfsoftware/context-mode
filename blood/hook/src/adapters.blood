@@ -152,6 +152,349 @@ pub fn prefix_tool_names(text: str, prefix: str) -> str {
     out
 }
 
+// ---------- SessionStart / UserPromptSubmit (native) ----------
+
+pub struct SpDecoded {
+    pub is_prompt: bool
+    pub compact: bool
+    pub session_id: str
+    pub cwd: str
+    pub prompt_env: bool
+    pub prompt: Option<str>
+    pub turn: f64
+}
+
+fn sp_src_compact(root: std.json.Cursor) -> bool {
+    match hs_field_str(root, "source") {
+        .Some(v) => v == "compact",
+        .None => false,
+    }
+}
+
+fn sp_pair(root: std.json.Cursor, camel: bool, is_prompt: bool, compact: bool, turn: f64) -> SpDecoded {
+    let session = if camel { hs_field_js(root, "sessionId") } else { hs_field_js(root, "session_id") }
+    let cwd = hs_field_js(root, "cwd")
+    let mut_prompt: Option<str> = .None
+    if is_prompt { mut_prompt = hs_field_str(root, "prompt") }
+    let prompt = mut_prompt
+    SpDecoded { is_prompt, compact, session_id: session, cwd, prompt_env: false, prompt, turn }
+}
+
+pub fn sp_decode(agent: str, root: std.json.Cursor) -> Option<SpDecoded> {
+    if agent == "claude-code" || agent == "codex" || agent == "qwen" {
+        let name = match hs_field_str(root, "hook_event_name") { .Some(v) => v, .None => return .None }
+        if name == "SessionStart" {
+            return .Some(SpDecoded {
+                is_prompt: false,
+                compact: sp_src_compact(root),
+                session_id: hs_field_js(root, "session_id"),
+                cwd: hs_field_js(root, "cwd"),
+                prompt_env: false,
+                prompt: .None,
+                turn: 0.0,
+            })
+        }
+        if name == "UserPromptSubmit" {
+            return .Some(SpDecoded {
+                is_prompt: true,
+                compact: false,
+                session_id: hs_field_js(root, "session_id"),
+                cwd: hs_field_js(root, "cwd"),
+                prompt_env: false,
+                prompt: hs_field_str(root, "prompt"),
+                turn: 0.0,
+            })
+        }
+        return .None
+    }
+    if agent == "zcode" {
+        let mut_has = false
+        let mut_name: str = "".clone()
+        if pt_jc_has(root, "hook_event_name") {
+            match hs_field_str(root, "hook_event_name") {
+                .Some(v) => { mut_name = v.clone(); mut_has = true },
+                .None => return .None,
+            }
+        } else if pt_jc_has(root, "hookEventName") {
+            match hs_field_str(root, "hookEventName") {
+                .Some(v) => { mut_name = v.clone(); mut_has = true },
+                .None => return .None,
+            }
+        }
+        if !mut_has { return .None }
+        if mut_name == "SessionStart" {
+            return .Some(SpDecoded {
+                is_prompt: false,
+                compact: sp_src_compact(root),
+                session_id: if pt_jc_has(root, "session_id") { hs_field_js(root, "session_id") } else { hs_field_js(root, "sessionId") },
+                cwd: hs_field_js(root, "cwd"),
+                prompt_env: false,
+                prompt: .None,
+                turn: 0.0,
+            })
+        }
+        if mut_name == "UserPromptSubmit" {
+            return .Some(SpDecoded {
+                is_prompt: true,
+                compact: false,
+                session_id: if pt_jc_has(root, "session_id") { hs_field_js(root, "session_id") } else { hs_field_js(root, "sessionId") },
+                cwd: hs_field_js(root, "cwd"),
+                prompt_env: false,
+                prompt: hs_field_str(root, "prompt"),
+                turn: 0.0,
+            })
+        }
+        return .None
+    }
+    if agent == "gemini" {
+        let name = match hs_field_str(root, "hook_event_name") { .Some(v) => v, .None => return .None }
+        if name == "SessionStart" {
+            return .Some(SpDecoded {
+                is_prompt: false,
+                compact: false,
+                session_id: hs_field_js(root, "session_id"),
+                cwd: hs_field_js(root, "cwd"),
+                prompt_env: false,
+                prompt: .None,
+                turn: 0.0,
+            })
+        }
+        if name == "BeforeAgent" {
+            return .Some(SpDecoded {
+                is_prompt: true,
+                compact: false,
+                session_id: hs_field_js(root, "session_id"),
+                cwd: hs_field_js(root, "cwd"),
+                prompt_env: false,
+                prompt: hs_field_str(root, "prompt"),
+                turn: 0.0,
+            })
+        }
+        return .None
+    }
+    if agent == "copilot-cli" {
+        let mut_has = false
+        let mut_name: str = "".clone()
+        match hs_field_str(root, "hookEventName") {
+            .Some(v) => { mut_name = v.clone(); mut_has = true },
+            .None => {}
+        }
+        if !mut_has && pt_jc_has(root, "hook_event_name") {
+            match hs_field_str(root, "hook_event_name") {
+                .Some(v) => { mut_name = v.clone(); mut_has = true },
+                .None => return .None,
+            }
+        }
+        if !mut_has {
+            if pt_jc_has(root, "toolResult") { return .None }
+            if pt_jc_has(root, "toolName") { return .None }
+            if pt_jc_has(root, "prompt") { mut_name = "userPromptSubmitted".clone(); mut_has = true }
+            else if pt_jc_has(root, "source") { mut_name = "sessionStart".clone(); mut_has = true }
+        }
+        if !mut_has { return .None }
+        if mut_name == "sessionStart" || mut_name == "SessionStart" {
+            let camel = mut_name == "sessionStart"
+            return .Some(SpDecoded {
+                is_prompt: false,
+                compact: false,
+                session_id: if camel { hs_field_js(root, "sessionId") } else { hs_field_js(root, "session_id") },
+                cwd: hs_field_js(root, "cwd"),
+                prompt_env: false,
+                prompt: .None,
+                turn: 0.0,
+            })
+        }
+        if mut_name == "userPromptSubmitted" || mut_name == "UserPromptSubmit" {
+            let camel = mut_name == "userPromptSubmitted"
+            return .Some(SpDecoded {
+                is_prompt: true,
+                compact: false,
+                session_id: if camel { hs_field_js(root, "sessionId") } else { hs_field_js(root, "session_id") },
+                cwd: hs_field_js(root, "cwd"),
+                prompt_env: false,
+                prompt: hs_field_str(root, "prompt"),
+                turn: 0.0,
+            })
+        }
+        return .None
+    }
+    if agent == "vscode" {
+        if pt_jc_has(root, "hookEventName") {
+            let name = match hs_field_str(root, "hookEventName") { .Some(v) => v, .None => return .None }
+            if name == "sessionStart" || name == "SessionStart" {
+                return .Some(SpDecoded {
+                    is_prompt: false,
+                    compact: false,
+                    session_id: hs_field_js(root, "sessionId"),
+                    cwd: hs_field_js(root, "cwd"),
+                    prompt_env: false,
+                    prompt: .None,
+                    turn: 0.0,
+                })
+            }
+            if name == "userPromptSubmitted" || name == "UserPromptSubmit" {
+                return .Some(SpDecoded {
+                    is_prompt: true,
+                    compact: false,
+                    session_id: hs_field_js(root, "sessionId"),
+                    cwd: hs_field_js(root, "cwd"),
+                    prompt_env: false,
+                    prompt: hs_field_str(root, "prompt"),
+                    turn: 0.0,
+                })
+            }
+            return .None
+        }
+        if pt_jc_has(root, "hook_event_name") {
+            let name = match hs_field_str(root, "hook_event_name") { .Some(v) => v, .None => return .None }
+            if name == "SessionStart" || name == "UserPromptSubmit" {
+                return .Some(sp_pair(root, false, name == "UserPromptSubmit", false, 0.0))
+            }
+            return .None
+        }
+        let key_order: [str; 5] = ["toolResult", "toolName", "prompt", "source", "trigger"]
+        for key in key_order {
+            if pt_jc_has(root, key) {
+                if key == "prompt" {
+                    return .Some(sp_pair(root, true, true, false, 0.0))
+                }
+                if key == "source" {
+                    return .Some(sp_pair(root, true, false, false, 0.0))
+                }
+                return .None
+            }
+        }
+        return .None
+    }
+    if agent == "kiro" {
+        let name = match hs_field_str(root, "hook_event_name") { .Some(v) => v, .None => return .None }
+        if name == "SessionStart" || name == "agentSpawn" {
+            return .Some(SpDecoded {
+                is_prompt: false,
+                compact: sp_src_compact(root),
+                session_id: hs_field_js(root, "session_id"),
+                cwd: hs_field_js(root, "cwd"),
+                prompt_env: false,
+                prompt: .None,
+                turn: 0.0,
+            })
+        }
+        if name == "UserPromptSubmit" || name == "PromptSubmit" || name == "userPromptSubmit" {
+            let field = hs_field_str(root, "prompt")
+            let prompt_env = match field { .Some(_) => false, .None => true }
+            return .Some(SpDecoded {
+                is_prompt: true,
+                compact: false,
+                session_id: hs_field_js(root, "session_id"),
+                cwd: hs_field_js(root, "cwd"),
+                prompt_env,
+                prompt: field,
+                turn: 0.0,
+            })
+        }
+        return .None
+    }
+    if agent == "pi" || agent == "omp" {
+        let name = match hs_field_str(root, "type") { .Some(v) => v, .None => return .None }
+        if name == "session_start" || name == "session_compact" {
+            return .Some(SpDecoded {
+                is_prompt: false,
+                compact: name == "session_compact",
+                session_id: hs_field_js(root, "sessionId"),
+                cwd: hs_field_js(root, "cwd"),
+                prompt_env: false,
+                prompt: .None,
+                turn: hs_turn_of(root),
+            })
+        }
+        if name == "input" {
+            return .Some(SpDecoded {
+                is_prompt: true,
+                compact: false,
+                session_id: hs_field_js(root, "sessionId"),
+                cwd: hs_field_js(root, "cwd"),
+                prompt_env: false,
+                prompt: hs_field_str(root, "message"),
+                turn: hs_turn_of(root),
+            })
+        }
+        return .None
+    }
+    if agent == "opencode" {
+        let name = match hs_field_str(root, "type") { .Some(v) => v, .None => return .None }
+        if name == "context" {
+            return .Some(SpDecoded {
+                is_prompt: false,
+                compact: false,
+                session_id: hs_field_js(root, "sessionID"),
+                cwd: hs_field_js(root, "directory"),
+                prompt_env: false,
+                prompt: .None,
+                turn: hs_turn_of(root),
+            })
+        }
+        if name == "prompt" {
+            return .Some(SpDecoded {
+                is_prompt: true,
+                compact: false,
+                session_id: hs_field_js(root, "sessionID"),
+                cwd: hs_field_js(root, "directory"),
+                prompt_env: false,
+                prompt: hs_field_str(root, "message"),
+                turn: hs_turn_of(root),
+            })
+        }
+        return .None
+    }
+    .None
+}
+
+pub fn sp_has_recall(agent: str) -> bool {
+    agent == "claude-code" || agent == "codex" || agent == "gemini" || agent == "qwen"
+        || agent == "copilot-cli" || agent == "vscode" || agent == "zcode" || agent == "kiro"
+}
+
+pub fn sp_compact_delivery(agent: str) -> str {
+    if agent == "claude-code" || agent == "codex" || agent == "qwen" || agent == "zcode" {
+        "sessionstart".clone()
+    } else if agent == "gemini" || agent == "copilot-cli" || agent == "vscode" {
+        "pending-flag".clone()
+    } else if agent == "opencode" {
+        "opencode-cache".clone()
+    } else if agent == "pi" || agent == "omp" {
+        "pi-flag".clone()
+    } else {
+        "none".clone()
+    }
+}
+
+pub fn sp_has_session_start(agent: str) -> bool {
+    agent != "gemini"
+}
+
+pub fn sp_encode(agent: str, is_prompt: bool, hint: Option<str>) -> Answer {
+    match hint {
+        .None => allow_answer(),
+        .Some(text) => {
+            let ev = if is_prompt { "UserPromptSubmit" } else { "SessionStart" }
+            if agent == "kiro" {
+                return Answer { stdout: text.clone(), stderr: "", exit_code: 0u8 }
+            }
+            if agent == "pi" || agent == "omp" || agent == "opencode" {
+                return if is_prompt { allow_answer() } else { Answer { stdout: text.clone(), stderr: "", exit_code: 0u8 } }
+            }
+            let q = std.json.encode<str>(text.clone())
+            if agent == "gemini" {
+                return Answer { stdout: "{\"hookSpecificOutput\":{\"additionalContext\":${q}}}", stderr: "", exit_code: 0u8 }
+            }
+            if agent == "copilot-cli" {
+                return Answer { stdout: "{\"additionalContext\":${q}}", stderr: "", exit_code: 0u8 }
+            }
+            Answer { stdout: "{\"hookSpecificOutput\":{\"hookEventName\":\"${ev}\",\"additionalContext\":${q}}}", stderr: "", exit_code: 0u8 }
+        },
+    }
+}
+
 pub fn fail_line(label: str, prefix: str) -> str {
     "context-mode: the hook failed ($label). Fix: run ${prefix}ctx_doctor."
 }

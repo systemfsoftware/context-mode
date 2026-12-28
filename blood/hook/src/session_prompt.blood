@@ -1,0 +1,826 @@
+namespace context_mode_hook
+
+// Native SessionStart and UserPromptSubmit: compact state blocks, resume hints, prompt/decision
+// writes, recall and its sent-once lists. Every answer is computed from the store rows.
+
+const SP_RESUME_HINT: str = "This session may have run before. Call {prefix}ctx_resume for a summary of what happened."
+const SP_TOOL_PREFIX_SLOT: str = "{prefix}"
+const SP_MAX_SAFE: i64 = 9007199254740991i64
+const SP_HOOK_BUSY_MS: i64 = 250i64
+
+pub struct SpPart {
+    pub key: str
+    pub body: str
+}
+
+struct SpOptions {
+    seq: f64
+    labels: Vec<str>
+}
+
+struct SpState {
+    agent: str
+    worktree: str
+    session_id: str
+    compact: bool
+    is_prompt: bool
+    turn: f64
+    prompt_body: str
+    config_ok: bool
+    config_dir: str
+    config_err: HookStoreError
+    rec: HookStoreRef
+    db: Option<u64>
+    open_err: HookStoreError
+    has_open_err: bool
+    open_retry: bool
+    close_db: bool
+    busy_until: i64
+    spool_seq: u64
+    lines: Vec<str>
+    log_root: str
+    fault_env: str
+    kiro_env: Option<str>
+}
+
+fn sp_empty_err() -> HookStoreError {
+    HookStoreError { label: "".clone(), message: "".clone(), busy: false }
+}
+
+pub fn sp_empty_rec() -> HookStoreRef {
+    HookStoreRef {
+        config_dir: "".clone(),
+        project_key: "".clone(),
+        project_dir: "".clone(),
+        db_path: "".clone(),
+        worktree: "".clone(),
+    }
+}
+
+fn sp_wall_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000i64
+}
+
+pub fn sp_proc_env(name: str) -> Option<str> needs { std.sys.Fs } {
+    let text = match pt_read_text_lossy("/proc/self/environ".clone()) {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let prefix = "${name}="
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        let start = i
+        while i < n && text.byte(i) != 0u8 {
+            i = i + 1u64
+        }
+        let part = text[start..i].clone()
+        if part.len() > prefix.len() && part.starts_with(prefix.clone()) {
+            return .Some(part[prefix.len()..part.len()].clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn sp_fault_answer(
+    agent: str,
+    log_root: str,
+    stage: str,
+    label: str,
+    message: str,
+    line: str,
+) -> Answer needs { std.sys.Fs, std.sys.Clock } {
+    let root = log_root.clone()
+    if root != "" {
+        let _ = hook_log_write(root, agent, stage, label, message)
+    }
+    Answer { stdout: "", stderr: line.clone(), exit_code: 0u8 }
+}
+
+pub fn sp_resolve_project_fault(
+    agent: str,
+    session_id: str,
+    cwd: str,
+    claude_dir: Option<str>,
+    log_root: str,
+) -> Result<HookProject, Answer> needs { std.sys.Fs, std.sys.Clock } {
+    match hook_resolve_project_env(agent.clone(), session_id, cwd, claude_dir) {
+        .Ok(p) => .Ok(p),
+        .NoProject { kind } => {
+            let message = "Project source ${kind} is missing. Fix: run ctx_doctor."
+            let line = "hooks: no project: NO_PROJECT ${message}"
+            .Err(sp_fault_answer(agent, log_root, "project".clone(), "NO_PROJECT".clone(), message, line))
+        },
+        .NoGitDir { path } => {
+            let message = "No git repository at ${path}. Fix: run context-mode inside a git repository."
+            let line = "hooks: no project: NO_GIT_DIR ${message}"
+            .Err(sp_fault_answer(agent, log_root, "project".clone(), "NO_GIT_DIR".clone(), message, line))
+        },
+        .Error { label, message } => {
+            let line = "hooks: no project: ERROR ${message}"
+            .Err(sp_fault_answer(agent, log_root, "project".clone(), label, message, line))
+        },
+    }
+}
+
+fn sp_add_line(mut sp: SpState, line: str) {
+    sp.lines.push(line.clone())
+}
+
+fn sp_stderr_text(sp: SpState) -> str {
+    if sp.lines.len() == 0u64 { return "".clone() }
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < sp.lines.len() {
+        if i > 0u64 { b.push_byte('\n') }
+        b.push_str(sp.lines[i].clone())
+        i = i + 1u64
+    }
+    b.to_str() ?? ""
+}
+
+fn sp_log(sp: SpState, stage: str, label: str, message: str) needs { std.sys.Fs, std.sys.Clock } {
+    if sp.log_root != "" {
+        let _ = hook_log_write(sp.log_root.clone(), sp.agent.clone(), stage, label, message)
+    }
+}
+
+fn sp_close(mut sp: SpState) needs { Sqlite } {
+    if sp.close_db {
+        match sp.db {
+            .Some(h) => {
+                close_store(h)
+                sp.db = .None
+            },
+            .None => {},
+        }
+    }
+}
+
+fn sp_err(err: HookStoreError) -> HookStoreError {
+    hook_store_err_clone(err)
+}
+
+fn sp_ensure_db(mut sp: SpState) -> Result<u64, HookStoreError> needs { std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite } {
+    match sp.db {
+        .Some(h) => return .Ok(h),
+        .None => {},
+    }
+    if sp.has_open_err && !sp.open_retry {
+        return .Err(sp_err(sp.open_err.clone()))
+    }
+    if !sp.config_ok {
+        return .Err(sp_err(sp.config_err.clone()))
+    }
+    match hook_open_ref_store(sp.rec.clone()) {
+        .Ok(h) => {
+            sp.db = .Some(h)
+            sp.has_open_err = false
+            sp.open_retry = false
+            .Ok(h)
+        },
+        .Err(e) => {
+            let retry = e.busy
+            sp.open_err = HookStoreError { label: e.label.clone(), message: e.message.clone(), busy: e.busy }
+            sp.has_open_err = true
+            sp.open_retry = retry
+            .Err(e)
+        },
+    }
+}
+
+fn sp_spool_op(mut sp: SpState, op: SpoolOp) -> Result<(), HookStoreError> needs { std.sys.Fs, std.sys.Clock, ShimSafe } {
+    let seq = sp.spool_seq
+    sp.spool_seq = seq + 1u64
+    if !sp.config_ok {
+        return .Err(sp_err(sp.config_err.clone()))
+    }
+    hook_spool_write(sp.rec.clone(), op, seq)
+}
+
+fn sp_write_op_or_spool(mut sp: SpState, db: u64, op: SpoolOp) -> Result<(), HookStoreError> needs { std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite } {
+    match hook_apply_direct(db, hook_op_clone(hook_op_clone(op))) {
+        .Ok(_) => .Ok(()),
+        .Err(he) => {
+            if he.busy {
+                sp.busy_until = sp_wall_ms() + SP_HOOK_BUSY_MS
+                sp_spool_op(mut sp, op)
+            } else {
+                .Err(he)
+            }
+        },
+    }
+}
+
+fn sp_spool_or_line(mut sp: SpState, op: SpoolOp, what: str) needs { std.sys.Fs, std.sys.Clock, ShimSafe } {
+    match sp_spool_op(mut sp, op) {
+        .Ok(_) => {}
+        .Err(se) => {
+            let line = "hooks: ${what} write failed: ${se.message}"
+            sp_add_line(mut sp, line)
+        },
+    }
+}
+
+fn sp_write_detached(mut sp: SpState, op: SpoolOp, what: str) needs { std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite, std.sys.Stdio } {
+    match sp_ensure_db(mut sp) {
+        .Err(e) => {
+            if e.busy {
+                sp.busy_until = sp_wall_ms() + SP_HOOK_BUSY_MS
+                sp_spool_or_line(mut sp, op, what.clone())
+            } else {
+                let line = "hooks: ${what} write failed: ${e.message}"
+                sp_add_line(mut sp, line)
+            }
+        },
+        .Ok(db) => {
+            if sp_wall_ms() < sp.busy_until {
+                sp_spool_or_line(mut sp, op, what)
+            } else {
+                if hook_drain(sp.rec.clone(), db) {
+                    sp.busy_until = sp_wall_ms() + SP_HOOK_BUSY_MS
+                    sp_spool_or_line(mut sp, op, what)
+                } else {
+                    match hook_apply_direct(db, hook_op_clone(op)) {
+                        .Ok(_) => {}
+                        .Err(he) => {
+                            if he.busy {
+                                sp.busy_until = sp_wall_ms() + SP_HOOK_BUSY_MS
+                                sp_spool_or_line(mut sp, op, what)
+                            } else {
+                                let line = "hooks: ${what} write failed: ${he.message}"
+                                sp_add_line(mut sp, line)
+                            }
+                        },
+                    }
+                }
+            }
+        },
+    }
+}
+
+fn sp_meta_get(db: u64, key: str) -> Result<Option<str>, HookStoreError> needs { Sqlite } {
+    match store_meta_get(db, key) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(hook_store_error(e)),
+    }
+}
+
+fn sp_meta_take(db: u64, key: str) -> Result<Option<str>, HookStoreError> needs { Sqlite } {
+    match store_meta_take(db, key) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(hook_store_error(e)),
+    }
+}
+
+fn sp_should_hint(db: u64, session_id: str, once_key: str) -> Result<bool, HookStoreError> needs { Sqlite } {
+    match hook_should_hint(db, session_id, once_key) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(hook_store_error(e)),
+    }
+}
+
+fn sp_resume_text(agent: str) -> str {
+    std.text.replace(SP_RESUME_HINT.clone(), SP_TOOL_PREFIX_SLOT.clone(), tool_prefix(agent))
+}
+
+fn sp_mark_compacted(db: u64, session_id: str) -> Result<(), HookStoreError> needs { Sqlite } {
+    if session_id == "" { return .Ok(()) }
+    let seq = match read_max_seq(db) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(hook_store_error(e)),
+    }
+    let source = match read_max_source_id(db) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(hook_store_error(e)),
+    }
+    let value = "{\"seq\":${seq},\"source\":${source}}"
+    match store_meta_set(db, "compacted:${session_id}", value) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(hook_store_error(e)),
+    }
+}
+
+fn sp_compact_text(db: u64, sp: SpState) -> Result<str, HookStoreError> needs { Sqlite } {
+    let rows = match read_state_rows(db, sp.session_id.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(hook_store_error(e)),
+    }
+    .Ok(render_state(rows, sp.turn.to_i64(), .None, tool_prefix(sp.agent.clone())))
+}
+
+fn sp_dispatch_session(mut sp: SpState) -> Result<Option<str>, HookStoreError> needs { std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite } {
+    let delivery = sp_compact_delivery(sp.agent.clone())
+    if sp.compact {
+        if sp_has_recall(sp.agent.clone()) {
+            let db = sp_ensure_db(mut sp)?
+            sp_mark_compacted(db, sp.session_id.clone())?
+        }
+        let db2 = sp_ensure_db(mut sp)?
+        let _ = store_clear_lost_bets(db2, sp.session_id.clone())
+    }
+    if sp.compact && delivery == "sessionstart" {
+        let db = sp_ensure_db(mut sp)?
+        let seq = match last_session_seq(db, sp.session_id.clone()) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(hook_store_error(e)),
+        }
+        let once_key = "compact-state:${seq}"
+        let fire = sp_should_hint(db, sp.session_id.clone(), once_key)?
+        if !fire {
+            return .Ok(.None)
+        }
+        let text = sp_compact_text(db, sp.clone())?
+        return .Ok(.Some(text))
+    }
+    let db = sp_ensure_db(mut sp)?
+    if delivery == "opencode-cache" {
+        let taken = sp_meta_take(db, "pending_compact:${sp.session_id.clone()}")?
+        match taken {
+            .Some(_) => {
+                let text = sp_compact_text(db, sp.clone())?
+                return .Ok(.Some(text))
+            },
+            .None => {},
+        }
+    }
+    let fire = sp_should_hint(db, sp.session_id.clone(), "resume-hint".clone())?
+    if !fire {
+        return .Ok(.None)
+    }
+    .Ok(.Some(sp_resume_text(sp.agent.clone())))
+}
+
+fn sp_first_turn_resume(mut sp: SpState) -> Result<Option<str>, HookStoreError> needs { std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite } {
+    if sp_has_session_start(sp.agent.clone()) || sp.session_id == "" {
+        return .Ok(.None)
+    }
+    let db = sp_ensure_db(mut sp)?
+    let has_session = match has_session_rows(db, sp.session_id.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(hook_store_error(e)),
+    }
+    if has_session {
+        return .Ok(.None)
+    }
+    let fire = sp_should_hint(db, sp.session_id.clone(), "resume-hint".clone())?
+    if !fire {
+        return .Ok(.None)
+    }
+    let has_agent = match has_agent_rows(db, sp.worktree.clone(), sp.agent.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(hook_store_error(e)),
+    }
+    if !has_agent {
+        return .Ok(.None)
+    }
+    .Ok(.Some(sp_resume_text(sp.agent.clone())))
+}
+
+fn sp_append_prompt(mut sp: SpState) needs { std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite, std.sys.Stdio } {
+    let at = sp_wall_ms()
+    let body = sp.prompt_body.clone()
+    let row = HookRow {
+        session_id: sp.session_id.clone(),
+        worktree: sp.worktree.clone(),
+        agent: sp.agent.clone(),
+        kind: "prompt".clone(),
+        tool: .None,
+        key: .None,
+        path: .None,
+        ok: 1i64,
+        exit_code: .None,
+        bytes: body.len().to_i64(),
+        body,
+        turn: sp.turn,
+        sandbox_bytes: 0i64,
+        returned_bytes: 0i64,
+        subagent: .None,
+        call_id: .None,
+    }
+    let op = SpoolOp.Row { row, at: .Some(at) }
+    sp_write_detached(mut sp, op, "journal".clone())
+}
+
+fn sp_read_options(value: str) -> Option<SpOptions> {
+    let bytes = std.bytes.of_str(value)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let valid = try {
+        let scan = c
+        scan.skip_value()?
+        scan.at_end()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !valid { return .None }
+    if !pt_jc_is_obj(c) { return .None }
+    let seq_val = match pt_jc_field(c, "seq") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let seq = match pt_jc_kind(seq_val) {
+        .Some(k) => if k is .Number { match pt_jc_as_f64(seq_val) { .Some(n) => n, .None => return .None } } else { return .None },
+        .None => return .None,
+    }
+    let labels_val = match pt_jc_field(c, "labels") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !pt_jc_is_arr(labels_val) { return .None }
+    let labels: Vec<str> = []
+    let i: u64 = 0u64
+    loop {
+        match pt_jc_at(labels_val, i) {
+            .Some(e) => {
+                match pt_jc_kind(e) {
+                    .Some(k) => if k is .Str {
+                        match pt_jc_as_str(e) {
+                            .Some(s) => labels.push(s.clone()),
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => break,
+        }
+        i = i + 1u64
+    }
+    .Some(SpOptions { seq, labels })
+}
+
+fn sp_option_echo(prompt: str, labels: Vec<str>, seq: f64) -> Option<SpPart> {
+    let p = fr_js_lower(js_trim(prompt.clone()))
+    if p == "" { return .None }
+    let i: u64 = 0u64
+    while i < labels.len() {
+        let label = labels[i].clone()
+        if fr_js_lower(js_trim(label.clone())) == p {
+            let body = "A: ${label}\nref: #${pt_f64_to_str(seq)}"
+            return .Some(SpPart { key: "option".clone(), body })
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn sp_echo(mut sp: SpState) needs { std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite, std.sys.Stdio } {
+    if sp.session_id == "" { return }
+    let key = "decision:option:${sp.session_id.clone()}"
+    let db = match sp_ensure_db(mut sp) {
+        .Ok(h) => h,
+        .Err(e) => {
+            sp_add_line(mut sp, "hooks: decision write failed: ${e.message}")
+            return
+        },
+    }
+    let cur = match store_meta_get(db, key.clone()) {
+        .Ok(v) => v,
+        .Err(e) => {
+            let he = hook_store_error(e)
+            sp_add_line(mut sp, "hooks: decision write failed: ${he.message}")
+            return
+        },
+    }
+    match cur {
+        .None => return,
+        .Some(_) => {},
+    }
+    let taken = match store_meta_take(db, key.clone()) {
+        .Ok(v) => v,
+        .Err(e) => {
+            let he = hook_store_error(e)
+            sp_add_line(mut sp, "hooks: decision write failed: ${he.message}")
+            return
+        },
+    }
+    let value = match taken {
+        .None => return,
+        .Some(v) => v,
+    }
+    let offered = match sp_read_options(value) {
+        .None => return,
+        .Some(o) => o,
+    }
+    let part = match sp_option_echo(sp.prompt_body.clone(), offered.labels.clone(), offered.seq) {
+        .None => return,
+        .Some(p) => p,
+    }
+    let at = sp_wall_ms()
+    let row = HookRow {
+        session_id: sp.session_id.clone(),
+        worktree: sp.worktree.clone(),
+        agent: sp.agent.clone(),
+        kind: "decision".clone(),
+        tool: .Some("AskUserQuestion".clone()),
+        key: .Some(part.key.clone()),
+        path: .None,
+        ok: 1i64,
+        exit_code: .None,
+        bytes: part.body.len().to_i64(),
+        body: part.body.clone(),
+        turn: sp.turn,
+        sandbox_bytes: 0i64,
+        returned_bytes: 0i64,
+        subagent: .None,
+        call_id: .None,
+    }
+    let row_op = SpoolOp.Row { row, at: .Some(at) }
+    match sp_write_op_or_spool(mut sp, db, row_op) {
+        .Ok(_) => {}
+        .Err(e) => {
+            sp_add_line(mut sp, "hooks: decision write failed: ${e.message}")
+            return
+        },
+    }
+    let created = sp_wall_ms()
+    let src_op = SpoolOp.Src {
+        id: .None,
+        session_id: sp.session_id.clone(),
+        worktree: sp.worktree.clone(),
+        agent: sp.agent.clone(),
+        kind: "content".clone(),
+        label: "decision".clone(),
+        created_ms: created,
+        text: part.body.clone(),
+        max_bytes: 4096i64,
+        units: false,
+    }
+    match sp_write_op_or_spool(mut sp, db, src_op) {
+        .Ok(_) => {}
+        .Err(e) => {
+            sp_add_line(mut sp, "hooks: decision write failed: ${e.message}")
+        },
+    }
+}
+
+fn sp_bound_i64(n: f64) -> i64 {
+    if n >= 9007199254740991.0 { return SP_MAX_SAFE }
+    if n <= -9007199254740992.0 { return -9007199254740992i64 }
+    let t = n.to_i64()
+    if n < t.to_f64() { t - 1i64 } else { t }
+}
+
+fn sp_compact_boundary(value: str) -> (i64, i64) {
+    let all = (SP_MAX_SAFE, SP_MAX_SAFE)
+    let bytes = std.bytes.of_str(value)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let valid = try {
+        let scan = c
+        scan.skip_value()?
+        scan.at_end()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !valid { return all }
+    if !pt_jc_is_obj(c) { return all }
+    let seq = match pt_jc_field(c, "seq") {
+        .Some(v) => match pt_jc_kind(v) {
+            .Some(k) => if k is .Number {
+                match pt_jc_as_f64(v) { .Some(n) => sp_bound_i64(n), .None => SP_MAX_SAFE }
+            } else { SP_MAX_SAFE },
+            .None => SP_MAX_SAFE,
+        },
+        .None => SP_MAX_SAFE,
+    }
+    let source = match pt_jc_field(c, "source") {
+        .Some(v) => match pt_jc_kind(v) {
+            .Some(k) => if k is .Number {
+                match pt_jc_as_f64(v) { .Some(n) => sp_bound_i64(n), .None => SP_MAX_SAFE }
+            } else { SP_MAX_SAFE },
+            .None => SP_MAX_SAFE,
+        },
+        .None => SP_MAX_SAFE,
+    }
+    (seq, source)
+}
+
+fn sp_recall(mut sp: SpState) -> Result<Option<str>, HookStoreError> needs { std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite, std.sys.Stdio } {
+    if !sp_has_recall(sp.agent.clone()) || sp.session_id == "" {
+        return .Ok(.None)
+    }
+    let db = sp_ensure_db(mut sp)?
+    let compacted = sp_meta_get(db, "compacted:${sp.session_id.clone()}")?
+    let value = match compacted {
+        .None => return .Ok(.None),
+        .Some(v) => v,
+    }
+    let (bound_seq, bound_src) = sp_compact_boundary(value)
+    let seen_key = "recall_seen:${sp.session_id.clone()}"
+    let seen_vals = hook_read_seen(sp.rec.clone(), db, seen_key.clone())?
+    let seen = std.Set.new<i64>()
+    let ni: u64 = 0u64
+    while ni < seen_vals.nums.len() {
+        let n = seen_vals.nums[ni]
+        if n >= -9007199254740991.0 && n <= 9007199254740991.0 {
+            let t = n.to_i64()
+            if t.to_f64() == n {
+                let _ = seen.insert(t)
+            }
+        }
+        ni = ni + 1u64
+    }
+    let units_key = "recall_units_seen:${sp.session_id.clone()}"
+    let unit_vals = hook_read_seen(sp.rec.clone(), db, units_key.clone())?
+    let seen_units = std.Set.new<str>()
+    let ui: u64 = 0u64
+    while ui < unit_vals.strs.len() {
+        let _ = seen_units.insert(unit_vals.strs[ui].clone())
+        ui = ui + 1u64
+    }
+    let q = recall_query_text(sp.prompt_body.clone())
+    let units = match query_units(db, sp.session_id.clone(), q, 64i64, bound_src) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(hook_store_error(e)),
+    }
+    let rows = match read_recall_rows(db, sp.session_id.clone(), sp.worktree.clone(), 340i64, bound_seq) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(hook_store_error(e)),
+    }
+    let picked = match pick_recall(rows, sp.prompt_body.clone(), seen, units, seen_units) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(hook_store_error(e)),
+    }
+    if picked.text == "" {
+        return .Ok(.None)
+    }
+    if picked.seqs.len() > 0u64 {
+        let add: Vec<SpoolSeenVal> = []
+        let si: u64 = 0u64
+        while si < picked.seqs.len() {
+            add.push(SpoolSeenVal.Num { v: picked.seqs[si].to_f64() })
+            si = si + 1u64
+        }
+        let op = SpoolOp.Seen { key: seen_key.clone(), add }
+        sp_write_detached(mut sp, op, "recall".clone())
+    }
+    match picked.units {
+        .Some(keys) => {
+            let add: Vec<SpoolSeenVal> = []
+            let ki: u64 = 0u64
+            while ki < keys.len() {
+                add.push(SpoolSeenVal.Str { v: keys[ki].clone() })
+                ki = ki + 1u64
+            }
+            let op = SpoolOp.Seen { key: units_key.clone(), add }
+            sp_write_detached(mut sp, op, "recall".clone())
+        },
+        .None => {},
+    }
+    .Ok(.Some(picked.text.clone()))
+}
+
+fn sp_dispatch_prompt(mut sp: SpState) -> Result<Option<str>, HookStoreError> needs { std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite, std.sys.Stdio } {
+    let resume = sp_first_turn_resume(mut sp)?
+    sp_append_prompt(mut sp)
+    sp_echo(mut sp)
+    if sp_compact_delivery(sp.agent.clone()) == "pending-flag" {
+        let db = sp_ensure_db(mut sp)?
+        let taken = sp_meta_take(db, "pending_compact:${sp.session_id.clone()}")?
+        match taken {
+            .Some(_) => {
+                let text = sp_compact_text(db, sp.clone())?
+                return .Ok(.Some(text))
+            },
+            .None => {},
+        }
+    }
+    match resume {
+        .Some(t) => return .Ok(.Some(t)),
+        .None => {},
+    }
+    sp_recall(mut sp)
+}
+
+pub fn sp_run(
+    agent: str,
+    worktree: str,
+    config_ok: bool,
+    config_dir: str,
+    config_err: HookStoreError,
+    rec: HookStoreRef,
+    db_in: Option<u64>,
+    open_err: HookStoreError,
+    has_open_err: bool,
+    close_db: bool,
+    ev: HookEvent,
+    log_root: str,
+    fault_env: str,
+    kiro_env: Option<str>,
+) -> Answer needs { std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite, std.sys.Stdio } {
+    let is_prompt = match ev.kind {
+        .Prompt => true,
+        _ => false,
+    }
+    let prompt_body = if is_prompt {
+        match ev.prompt.clone() {
+            .Some(p) => p.clone(),
+            .None => if ev.prompt_env {
+                match kiro_env {
+                    .Some(v) => v.clone(),
+                    .None => "".clone(),
+                }
+            } else {
+                "".clone()
+            },
+        }
+    } else {
+        "".clone()
+    }
+    let sp = SpState {
+        agent: agent.clone(),
+        worktree: worktree.clone(),
+        session_id: ev.session_id.clone(),
+        compact: ev.compact,
+        is_prompt,
+        turn: ev.turn,
+        prompt_body,
+        config_ok,
+        config_dir: config_dir.clone(),
+        config_err: hook_store_err_clone(config_err),
+        rec: rec.clone(),
+        db: db_in,
+        open_err: hook_store_err_clone(open_err),
+        has_open_err,
+        open_retry: false,
+        close_db,
+        busy_until: 0i64,
+        spool_seq: 0u64,
+        lines: [],
+        log_root: log_root.clone(),
+        fault_env: fault_env.clone(),
+        kiro_env: kiro_env.clone(),
+    }
+    let result = if is_prompt {
+        sp_dispatch_prompt(mut sp)
+    } else {
+        sp_dispatch_session(mut sp)
+    }
+    let hint_opt = match result {
+        .Ok(h) => h,
+        .Err(e) => {
+            sp_log(sp.clone(), "store".clone(), e.label.clone(), e.message.clone())
+            sp_add_line(mut sp, "hooks: store failed: ${e.message}")
+            let text = sp_stderr_text(sp.clone())
+            sp_close(mut sp)
+            return Answer { stdout: "", stderr: text, exit_code: 0u8 }
+        },
+    }
+    if sp.fault_env == "encode" {
+        sp_log(sp.clone(), "encode".clone(), "Error".clone(), "injected fault at encode".clone())
+        sp_add_line(mut sp, "hooks: encode failed: injected fault at encode".clone())
+        let text = sp_stderr_text(sp.clone())
+        sp_close(mut sp)
+        return Answer { stdout: "", stderr: text, exit_code: 0u8 }
+    }
+    let enc = sp_encode(sp.agent.clone(), is_prompt, hint_opt)
+    let text = sp_stderr_text(sp.clone())
+    sp_close(mut sp)
+    Answer { stdout: enc.stdout, stderr: text, exit_code: enc.exit_code }
+}
+
+pub fn sp_command_answer(agent: str, ev: HookEvent) -> Answer needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite, std.sys.Stdio } {
+    let fault_env = match std.sys.Env.var("CM_HOOK_FAULT".clone()) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    let log_root = match data_root() {
+        .Some(r) => r,
+        .None => "".clone(),
+    }
+    if fault_env == "decode" {
+        return sp_fault_answer(agent, log_root, "decode".clone(), "Error".clone(), "injected fault at decode".clone(), "hooks: decode failed: injected fault at decode".clone())
+    }
+    if fault_env == "project" {
+        return sp_fault_answer(agent, log_root, "project".clone(), "Error".clone(), "injected fault at project".clone(), "hooks: project failed: injected fault at project".clone())
+    }
+    let claude_dir = std.sys.Env.var("CLAUDE_PROJECT_DIR".clone())
+    let project = match sp_resolve_project_fault(agent.clone(), ev.session_id.clone(), ev.cwd.clone(), claude_dir, log_root.clone()) {
+        .Ok(p) => p,
+        .Err(a) => return a,
+    }
+    if fault_env == "policy" {
+        return sp_fault_answer(agent, log_root, "store".clone(), "Error".clone(), "injected fault at policy".clone(), "hooks: store failed: injected fault at policy".clone())
+    }
+    let worktree = project.worktree.clone()
+    let cfg = hook_config_dir()
+    let mut_cfg_ok = false
+    let mut_cfg_dir = "".clone()
+    let mut_cfg_err = sp_empty_err()
+    match cfg {
+        .Ok(d) => {
+            mut_cfg_ok = true
+            mut_cfg_dir = d
+        },
+        .Err(e) => {
+            mut_cfg_err = e
+        },
+    }
+    let mut_rec = sp_empty_rec()
+    if mut_cfg_ok {
+        mut_rec = hook_store_ref_at(mut_cfg_dir.clone(), project)
+    }
+    let kiro_env = std.sys.Env.var("USER_PROMPT".clone())
+    sp_run(agent, worktree, mut_cfg_ok, mut_cfg_dir, mut_cfg_err, mut_rec, .None, sp_empty_err(), false, true, ev, log_root, fault_env, kiro_env)
+}
