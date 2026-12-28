@@ -1,0 +1,1275 @@
+namespace context_mode_hook
+
+// Port of src/core/index/select.ts and src/core/index/shape.ts (reading side only).
+
+const SEL_SEP: str = "\n"
+const SEL_SEP_BYTES: i64 = 1i64
+const SEL_ECHO_MAX_BYTES: i64 = 256i64
+const SEL_SHAPE_MIN_ROWS: u64 = 20u64
+const SEL_SHAPE_RARE_MAX: i64 = 2i64
+const SEL_SHAPE_RARE_MAX_U64: u64 = 2u64
+const SEL_SHAPE_DOMINANT: f64 = 0.9f64
+const SEL_SHAPE_CATEGORICAL_MAX: u64 = 8u64
+const SEL_SHAPE_MAX_CLUSTERS: u64 = 64u64
+const SEL_SHAPE_COMMON_MAX: u64 = 4u64
+const SEL_ABSENT: str = "(absent)"
+
+pub struct SelectChunk {
+    pub ord: i64,
+    pub text: str,
+    pub bytes: i64,
+}
+
+pub struct Selection {
+    pub text: str,
+    pub more: Option<str>,
+}
+
+fn sel_str_bytes(s: str) -> i64 {
+    s.len().to_i64()
+}
+
+pub fn more_line(intent: str, label: Option<str>) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("ctx_search({queries:[")
+    if sel_str_bytes(intent) > SEL_ECHO_MAX_BYTES {
+        b.push_str("...")
+    } else {
+        b.push_str(quote_json(intent))
+    }
+    b.push_str("]")
+    match label {
+        .Some(l) => {
+            b.push_str(", source:")
+            b.push_str(quote_json(l))
+        },
+        .None => {},
+    }
+    b.push_str("})")
+    b.finish()
+}
+
+pub fn select_chunks(store: u64, source_id: i64, intent: str, budget: i64) -> Result<Selection, StoreError> needs { Sqlite } {
+    let chunks: Vec<SelectChunk> = []
+    let stmt = db_prepare(store, "SELECT ord, body FROM chunks WHERE source_id = ?1")?
+    fr_bind_ok(stmt, bind_int64_checked(store, stmt, 1i32, source_id))?;
+    loop {
+        let rc = Sqlite.step(stmt)
+        if rc == FR_SQLITE_ROW {
+            let ord = Sqlite.column_int64(stmt, 0i32)
+            let body = fr_col_text(stmt, 1i32)
+            chunks.push(SelectChunk { ord, bytes: sel_str_bytes(body.clone()), text: body })
+            continue
+        }
+        if rc == FR_SQLITE_DONE { break }
+        let e = sqlite_error(store, rc)
+        stmt_finalize(stmt)
+        return .Err(e)
+    }
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(store, frc)) }
+    if chunks.len() == 0u64 { return .Ok(Selection { text: "", more: .None }) }
+    let lbl: Option<str> = .None
+    let lstmt = db_prepare(store, "SELECT label FROM sources WHERE id = ?1")?
+    fr_bind_ok(lstmt, bind_int64_checked(store, lstmt, 1i32, source_id))?;
+    let lrc = Sqlite.step(lstmt)
+    if lrc == FR_SQLITE_ROW {
+        lbl = .Some(fr_col_text(lstmt, 0i32))
+    } else if lrc != FR_SQLITE_DONE {
+        let e = sqlite_error(store, lrc)
+        stmt_finalize(lstmt)
+        return .Err(e)
+    }
+    let lfrc = Sqlite.finalize(lstmt)
+    if lfrc != 0i32 { return .Err(sqlite_error(store, lfrc)) }
+    let label_opt: Option<str> = lbl
+    sel_core(chunks, intent, budget, label_opt, .None)
+}
+
+pub fn select_chunks_in_memory(chunks: Vec<SelectChunk>, intent: str, budget: i64, source: Option<str>, rank_query: Option<str>) -> Result<Selection, StoreError> needs { Sqlite } {
+    sel_core(chunks, intent, budget, source, rank_query)
+}
+
+fn sel_core(chunks: Vec<SelectChunk>, intent: str, budget: i64, label: Option<str>, rank_query: Option<str>) -> Result<Selection, StoreError> needs { Sqlite } {
+    if chunks.len() == 0u64 { return .Ok(Selection { text: "", more: .None }) }
+    let texts: Vec<str> = []
+    let fi: u64 = 0u64
+    while fi < chunks.len() {
+        texts.push(chunks[fi].text.clone())
+        fi += 1u64
+    }
+    let scores: Vec<f64> = match rank_query {
+        .Some(rq) => rank_texts(texts, rq, .Any)?,
+        .None => rank_texts(texts, intent, .All)?,
+    }
+    let order: Vec<u64> = []
+    let oi: u64 = 0u64
+    while oi < chunks.len() {
+        order.push(oi)
+        oi += 1u64
+    }
+    // insertion sort; comparator: score[b] - score[a] || ord[b] - ord[a]
+    let mut_s: u64 = 1u64
+    while mut_s < order.len() {
+        let cur = order[mut_s]
+        let cur_ord = chunks[cur].ord
+        let cur_sc = scores[cur]
+        let mut_j = mut_s
+        while mut_j > 0u64 {
+            let prev = order[mut_j - 1u64]
+            let prev_ord = chunks[prev].ord
+            let prev_sc = scores[prev]
+            let goes_after = if cur_sc != prev_sc {
+                cur_sc > prev_sc
+            } else {
+                cur_ord > prev_ord
+            }
+            if goes_after {
+                order[mut_j] = prev
+                mut_j -= 1u64
+            } else {
+                break
+            }
+        }
+        order[mut_j] = cur
+        mut_s += 1u64
+    }
+    let picked: Vec<u64> = []
+    let used: i64 = 0i64
+    let skipped: bool = false
+    let mut_ui: u64 = 0u64
+    while mut_ui < order.len() {
+        let idx = order[mut_ui]
+        let sep = if picked.len() > 0u64 { SEL_SEP_BYTES } else { 0i64 }
+        let cost = chunks[idx].bytes + sep
+        if used + cost > budget {
+            skipped = true
+            mut_ui += 1u64
+            continue
+        }
+        picked.push(idx)
+        used += cost
+        mut_ui += 1u64
+    }
+    // reading order ascending by ord
+    let mut_r: u64 = 1u64
+    while mut_r < picked.len() {
+        let cur = picked[mut_r]
+        let cur_ord = chunks[cur].ord
+        let mut_j = mut_r
+        while mut_j > 0u64 {
+            let prev = picked[mut_j - 1u64]
+            if chunks[prev].ord > cur_ord {
+                picked[mut_j] = prev
+                mut_j -= 1u64
+            } else {
+                break
+            }
+        }
+        picked[mut_j] = cur
+        mut_r += 1u64
+    }
+    let tb = std.text.Builder.new()
+    let pi: u64 = 0u64
+    while pi < picked.len() {
+        if pi > 0u64 { tb.push_str(SEL_SEP) }
+        tb.push_str(chunks[picked[pi]].text.clone())
+        pi += 1u64
+    }
+    let mline: Option<str> = if skipped { .Some(more_line(intent, label)) } else { .None }
+    .Ok(Selection { text: tb.finish(), more: mline })
+}
+
+// ---------- JSON value domain (JS semantics: number formatting, duplicate keys) ----------
+
+pub enum SelJson {
+    Null,
+    Bool { value: bool },
+    Num { value: f64 },
+    Str { value: str },
+    List { items: Vec<SelJson> },
+    Obj { keys: Vec<str>, values: Vec<SelJson> },
+}
+
+fn sel_f64_finite(x: f64) -> bool {
+    if x != x { return false }
+    if x > 1.7976931348623157e308f64 { return false }
+    if x < -1.7976931348623157e308f64 { return false }
+    true
+}
+
+fn sel_find_opt(hay: str, needle: str) -> Option<u64> {
+    try { .Some(std.text.find(hay, needle)?) } catch { std.NotFound { .. } => .None }
+}
+
+/// JS Number.prototype.toString(10) for a finite double.
+pub fn sel_f64_js(x: f64) -> str {
+    if x == 0.0f64 { return "0" }
+    let neg = x < 0.0f64
+    let a = if neg { 0.0f64 - x } else { x }
+    let raw = ""
+    std.text.push_f64_shortest(mut raw, a)
+    let mant = ""
+    let expi: i64 = 0i64
+    let fpos = sel_find_opt(raw.clone(), "e")
+    match fpos {
+        .Some(p) => {
+            mant.push(raw[0u64..p].clone())
+            let tail = raw[p + 1u64..raw.len()].clone()
+            let mut_t = tail.clone()
+            let mut_neg = false
+            if mut_t.len() > 0u64 && mut_t.byte(0u64) == '+' {
+                mut_t = mut_t[1u64..mut_t.len()].clone()
+            } else if mut_t.len() > 0u64 && mut_t.byte(0u64) == '-' {
+                mut_neg = true
+                mut_t = mut_t[1u64..mut_t.len()].clone()
+            }
+            let pv: i64 = try {
+                std.num.parse_i64(mut_t.clone())?
+            } catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+            expi = if mut_neg { -pv } else { pv }
+        },
+        .None => {
+            mant.push(raw.clone())
+        },
+    }
+    let int_part = ""
+    let frac_part = ""
+    let dotpos = sel_find_opt(mant.clone(), ".")
+    match dotpos {
+        .Some(p) => {
+            int_part.push(mant[0u64..p].clone())
+            frac_part.push(mant[p + 1u64..mant.len()].clone())
+        },
+        .None => { int_part.push(mant.clone()) },
+    }
+    let digits_all = std.text.Builder.with_capacity(int_part.len() + frac_part.len())
+    digits_all.push_str(int_part.clone())
+    digits_all.push_str(frac_part.clone())
+    let combined = digits_all.finish()
+    let int_len = int_part.len()
+    let mut_l: u64 = 0u64
+    while mut_l < combined.len() && combined.byte(mut_l) == '0' {
+        mut_l += 1u64
+    }
+    if mut_l >= combined.len() { return "0" }
+    let mut_kend = combined.len()
+    while mut_kend > mut_l && combined.byte(mut_kend - 1u64) == '0' {
+        mut_kend -= 1u64
+    }
+    let digits = combined[mut_l..mut_kend].clone()
+    let k = digits.len().to_i64()
+    let n = int_len.to_i64() - mut_l.to_i64() + expi
+    let out = std.text.Builder.new()
+    if neg { out.push_str("-") }
+    if n > -6i64 && n <= 0i64 {
+        out.push_str("0.")
+        let zi: i64 = 0i64
+        while zi < -n {
+            out.push_str("0")
+            zi += 1i64
+        }
+        out.push_str(digits.clone())
+    } else if n > 0i64 && n <= 21i64 {
+        if k <= n {
+            out.push_str(digits.clone())
+            let zi: i64 = 0i64
+            while zi < n - k {
+                out.push_str("0")
+                zi += 1i64
+            }
+        } else {
+            out.push_str(digits[0u64..n.to_u64()].clone())
+            out.push_str(".")
+            out.push_str(digits[n.to_u64()..digits.len()].clone())
+        }
+    } else {
+        out.push_str(digits[0u64..1u64].clone())
+        if k > 1i64 {
+            out.push_str(".")
+            out.push_str(digits[1u64..digits.len()].clone())
+        }
+        out.push_str("e")
+        if n - 1i64 >= 0i64 {
+            out.push_str("+")
+        }
+        out.push_str(std.text.show(n - 1i64))
+    }
+    out.finish()
+}
+
+fn sel_from_value(v: std.json.Value) -> SelJson {
+    match v {
+        .Null => .Null,
+        .Bool { value } => .Bool { value },
+        .Number { value } => {
+            let parsed: f64 = try {
+                std.num.parse_f64(value.text.clone())?
+            } catch { std.Malformed { .. } => 0.0f64 }
+            .Num { value: parsed }
+        },
+        .Str { value } => .Str { value: value.clone() },
+        .List { items } => {
+            let out: Vec<SelJson> = []
+            let i: u64 = 0u64
+            while i < items.len() {
+                out.push(sel_from_value(items[i]))
+                i += 1u64
+            }
+            .List { items: out }
+        },
+        .Object { keys, values } => {
+            let out_k: Vec<str> = []
+            let out_v: Vec<SelJson> = []
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                let k = keys[i].clone()
+                let val = sel_from_value(values[i])
+                let mut_found: i64 = -1i64
+                let mut_fi: u64 = 0u64
+                while mut_fi < out_k.len() {
+                    if out_k[mut_fi] == k { mut_found = mut_fi.to_i64(); break }
+                    mut_fi += 1u64
+                }
+                if mut_found >= 0i64 {
+                    out_v[mut_found.to_u64()] = val
+                } else {
+                    out_k.push(k)
+                    out_v.push(val)
+                }
+                i += 1u64
+            }
+            .Obj { keys: out_k, values: out_v }
+        },
+    }
+}
+
+fn sel_clone(v: SelJson) -> SelJson {
+    match v {
+        .Null => .Null,
+        .Bool { value } => .Bool { value },
+        .Num { value } => .Num { value },
+        .Str { value } => .Str { value: value.clone() },
+        .List { items } => {
+            let out: Vec<SelJson> = []
+            let i: u64 = 0u64
+            while i < items.len() {
+                out.push(sel_clone(items[i]))
+                i += 1u64
+            }
+            .List { items: out }
+        },
+        .Obj { keys, values } => {
+            let out_k: Vec<str> = []
+            let out_v: Vec<SelJson> = []
+            let i: u64 = 0u64
+            while i < keys.len() {
+                out_k.push(keys[i].clone())
+                i += 1u64
+            }
+            let j: u64 = 0u64
+            while j < values.len() {
+                out_v.push(sel_clone(values[j]))
+                j += 1u64
+            }
+            .Obj { keys: out_k, values: out_v }
+        },
+    }
+}
+
+pub fn sel_stringify(v: SelJson) -> str {
+    let b = std.text.Builder.new()
+    sel_stringify_into(mut b, v)
+    b.finish()
+}
+
+fn sel_stringify_into(mut b: std.text.Builder, v: SelJson) {
+    match v {
+        .Null => b.push_str("null"),
+        .Bool { value } => {
+            if value { b.push_str("true") } else { b.push_str("false") }
+        },
+        .Num { value } => {
+            if sel_f64_finite(value) {
+                b.push_str(sel_f64_js(value))
+            } else {
+                b.push_str("null")
+            }
+        },
+        .Str { value } => b.push_str(quote_json(value)),
+        .List { items } => {
+            b.push_str("[")
+            let i: u64 = 0u64
+            while i < items.len() {
+                if i > 0u64 { b.push_str(",") }
+                sel_stringify_into(mut b, items[i])
+                i += 1u64
+            }
+            b.push_str("]")
+        },
+        .Obj { keys, values } => {
+            b.push_str("{")
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if i > 0u64 { b.push_str(",") }
+                b.push_str(quote_json(keys[i]))
+                b.push_str(":")
+                sel_stringify_into(mut b, values[i])
+                i += 1u64
+            }
+            b.push_str("}")
+        },
+    }
+}
+
+fn sel_is_container(v: SelJson) -> bool {
+    match v {
+        .List { .. } => true,
+        .Obj { .. } => true,
+        _ => false,
+    }
+}
+
+pub struct SelJsonRows {
+    pub objs: Vec<SelJson>,
+    pub keys: Vec<str>,
+}
+
+fn sel_first_non_space(s: str) -> str {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c != ' ' && c != '\n' && c != '\r' && c != '\t' {
+            return s[i..i + 1u64].clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+pub fn json_rows(text: str) -> Option<SelJsonRows> {
+    if sel_first_non_space(text) != "[" { return .None }
+    let value = try { std.json.Value.parse(text.clone())? } catch { std.json.Bad { .. } => return .None }
+    let sj = sel_from_value(value)
+    let items = match sj {
+        .List { items } => items,
+        _ => return .None,
+    }
+    if items.len() < SEL_SHAPE_MIN_ROWS { return .None }
+    let i: u64 = 0u64
+    let keys: Vec<str> = []
+    while i < items.len() {
+        match items[i] {
+            .Obj { keys: ks, .. } => {
+                let j: u64 = 0u64
+                while j < ks.len() {
+                    let k = ks[j].clone()
+                    let mut_seen = false
+                    let s: u64 = 0u64
+                    while s < keys.len() {
+                        if keys[s] == k { mut_seen = true; break }
+                        s += 1u64
+                    }
+                    if !mut_seen { keys.push(k) }
+                    j += 1u64
+                }
+            },
+            _ => return .None,
+        }
+        i += 1u64
+    }
+    .Some(SelJsonRows { objs: items, keys })
+}
+
+fn sel_schema(n: u64, keys: Vec<str>, suffix: str) -> str {
+    let b = std.text.Builder.new()
+    b.push_str(std.text.show(n))
+    b.push_str(" objects {")
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if i > 0u64 { b.push_str(",") }
+        b.push_str(keys[i].clone())
+        i += 1u64
+    }
+    b.push_str("}")
+    b.push_str(suffix)
+    b.finish()
+}
+
+pub fn named_keys(keys: Vec<str>, query: str) -> Result<Vec<str>, StoreError> needs { Sqlite } {
+    let out: Vec<str> = []
+    if keys.len() == 0u64 { return .Ok(out) }
+    let scores = rank_texts(keys, query, .Any)?
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if scores[i] > 0.0f64 { out.push(keys[i].clone()) }
+        i += 1u64
+    }
+    .Ok(out)
+}
+
+fn sel_list_contains(list: Vec<str>, key: str) -> bool {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i] == key { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn sel_row_get_entry(row: SelJson, key: str) -> i64 {
+    match row {
+        .Obj { keys, .. } => {
+            let i: u64 = 0u64
+            while i < keys.len() {
+                if keys[i] == key { return i.to_i64() }
+                i += 1u64
+            }
+            -1i64
+        },
+        _ => -1i64,
+    }
+}
+
+fn sel_row_field_stringify(row: SelJson, fi: u64) -> Option<str> {
+    match row {
+        .Obj { values, .. } => {
+            if fi >= values.len() { return .None }
+            .Some(sel_stringify(values[fi]))
+        },
+        _ => .None,
+    }
+}
+
+fn sel_row_field_is_container(row: SelJson, fi: u64) -> bool {
+    match row {
+        .Obj { values, .. } => {
+            if fi >= values.len() { return false }
+            sel_is_container(values[fi])
+        },
+        _ => false,
+    }
+}
+
+fn sel_row_field_num(row: SelJson, fi: u64) -> Option<f64> {
+    match row {
+        .Obj { values, .. } => {
+            if fi >= values.len() { return .None }
+            match values[fi] {
+                .Num { value } => .Some(value),
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+pub fn fit_row(row: SelJson, skewed: Vec<str>, named: Vec<str>, budget: i64) -> Option<str> {
+    let whole = sel_stringify(row)
+    if sel_str_bytes(whole.clone()) <= budget { return .Some(whole) }
+    let owned = sel_clone(row)
+    let own_k: Vec<str> = match owned {
+        .Obj { keys, .. } => keys,
+        _ => return .None,
+    }
+    let own_v: Vec<SelJson> = match sel_clone(row) {
+        .Obj { values, .. } => values,
+        _ => return .None,
+    }
+    let n = own_k.len()
+    let tiers: Vec<i64> = []
+    let i: u64 = 0u64
+    while i < n {
+        let k = own_k[i].clone()
+        let t = if sel_list_contains(skewed, k.clone()) { 0i64 }
+            else if sel_list_contains(named, k.clone()) { 1i64 }
+            else if !sel_is_container(own_v[i]) { 2i64 }
+            else { 3i64 }
+        tiers.push(t)
+        i += 1u64
+    }
+    let ordv: Vec<u64> = []
+    let oi: u64 = 0u64
+    while oi < n { ordv.push(oi); oi += 1u64 }
+    let mut_s: u64 = 1u64
+    while mut_s < ordv.len() {
+        let cur = ordv[mut_s]
+        let cur_t = tiers[cur]
+        let mut_j = mut_s
+        while mut_j > 0u64 {
+            let prev = ordv[mut_j - 1u64]
+            if tiers[prev] > cur_t {
+                ordv[mut_j] = prev
+                mut_j -= 1u64
+            } else {
+                break
+            }
+        }
+        ordv[mut_j] = cur
+        mut_s += 1u64
+    }
+    let chosen: Vec<bool> = []
+    let ci: u64 = 0u64
+    while ci < n { chosen.push(false); ci += 1u64 }
+    let used: i64 = 2i64
+    let chosen_count: i64 = 0i64
+    let mut_oi: u64 = 0u64
+    while mut_oi < n {
+        let idx = ordv[mut_oi]
+        let fb = std.text.Builder.new()
+        fb.push_str(quote_json(own_k[idx].clone()))
+        fb.push_str(":")
+        fb.push_str(sel_stringify(own_v[idx]))
+        let field = fb.finish()
+        let cost = sel_str_bytes(field) + (if chosen_count > 0i64 { 1i64 } else { 0i64 })
+        if used + cost <= budget {
+            chosen[idx] = true
+            used += cost
+            chosen_count += 1i64
+        }
+        mut_oi += 1u64
+    }
+    let si: u64 = 0u64
+    while si < skewed.len() {
+        let sk = skewed[si].clone()
+        let mut_found: i64 = -1i64
+        let mut_fi: u64 = 0u64
+        while mut_fi < n {
+            if own_k[mut_fi] == sk { mut_found = mut_fi.to_i64(); break }
+            mut_fi += 1u64
+        }
+        if mut_found < 0i64 || !chosen[mut_found.to_u64()] { return .None }
+        si += 1u64
+    }
+    let b = std.text.Builder.new()
+    b.push_str("{")
+    let mut_first = true
+    let fi: u64 = 0u64
+    while fi < n {
+        if chosen[fi] {
+            if !mut_first { b.push_str(",") }
+            mut_first = false
+            b.push_str(quote_json(own_k[fi].clone()))
+            b.push_str(":")
+            b.push_str(sel_stringify(own_v[fi]))
+        }
+        fi += 1u64
+    }
+    b.push_str("}")
+    .Some(b.finish())
+}
+
+fn render_row(objs: Vec<SelJson>, i: i64, skewed: Vec<str>, named: Vec<str>, budget: i64) -> Option<str> {
+    let prefix = "[${std.text.show(i)}] "
+    let fb = fit_row(objs[i.to_u64()], skewed, named, budget - sel_str_bytes(prefix.clone()))
+    match fb {
+        .None => .None,
+        .Some(body) => {
+            let b = std.text.Builder.new()
+            b.push_str(prefix.clone())
+            b.push_str(body)
+            .Some(b.finish())
+        },
+    }
+}
+
+pub struct RareEntry {
+    pub value: str,
+    pub count: i64,
+    pub rows: Vec<i64>,
+}
+
+pub struct RareCounts {
+    pub entries: Vec<RareEntry>,
+}
+
+fn RareCounts.add(mut c: RareCounts, value: str, row: i64) {
+    let i: u64 = 0u64
+    while i < c.entries.len() {
+        if c.entries[i].value == value {
+            c.entries[i].count += 1i64
+            if c.entries[i].rows.len() <= SEL_SHAPE_RARE_MAX_U64 {
+                c.entries[i].rows.push(row)
+            }
+            return
+        }
+        i += 1u64
+    }
+    let rows: Vec<i64> = [row]
+    c.entries.push(RareEntry { value: value.clone(), count: 1i64, rows })
+}
+
+fn sel_rare_of_skewed(n: i64, counts: RareCounts) -> Vec<i64> {
+    let out: Vec<i64> = []
+    if counts.entries.len() < 2u64 || counts.entries.len() > SEL_SHAPE_CATEGORICAL_MAX { return out }
+    let es: Vec<RareEntry> = []
+    let copy_i: u64 = 0u64
+    while copy_i < counts.entries.len() {
+        let e = counts.entries[copy_i]
+        es.push(RareEntry { value: e.value.clone(), count: e.count, rows: e.rows.slice(0u64, e.rows.len()) })
+        copy_i += 1u64
+    }
+    // stable insertion sort by count descending
+    let mut_s: u64 = 1u64
+    while mut_s < es.len() {
+        let cur = es[mut_s].value.clone()
+        let cur_count = es[mut_s].count
+        let cur_rows = es[mut_s].rows.slice(0u64, es[mut_s].rows.len())
+        let mut_j = mut_s
+        while mut_j > 0u64 {
+            if es[mut_j - 1u64].count < cur_count {
+                let pv = es[mut_j - 1u64].value.clone()
+                let pc = es[mut_j - 1u64].count
+                let pr = es[mut_j - 1u64].rows.slice(0u64, es[mut_j - 1u64].rows.len())
+                es[mut_j] = RareEntry { value: pv, count: pc, rows: pr }
+                mut_j -= 1u64
+            } else {
+                break
+            }
+        }
+        es[mut_j] = RareEntry { value: cur, count: cur_count, rows: cur_rows }
+        mut_s += 1u64
+    }
+    if es.len() <= 3u64 {
+        if (es[0u64].count.to_f64()) < SEL_SHAPE_DOMINANT * n.to_f64() { return out }
+        if n - es[0u64].count > SEL_SHAPE_RARE_MAX { return out }
+        let k: u64 = 1u64
+        while k < es.len() {
+            let r: u64 = 0u64
+            while r < es[k].rows.len() {
+                out.push(es[k].rows[r])
+                r += 1u64
+            }
+            k += 1u64
+        }
+        return out
+    }
+    let common: Vec<u64> = []
+    let oneoff: Vec<u64> = []
+    let ci: u64 = 0u64
+    while ci < es.len() {
+        if es[ci].count > SEL_SHAPE_RARE_MAX { common.push(ci) } else { oneoff.push(ci) }
+        ci += 1u64
+    }
+    if common.len() < 2u64 || oneoff.len() == 0u64 { return out }
+    let oi: u64 = 0u64
+    while oi < oneoff.len() {
+        let e = es[oneoff[oi]].rows
+        let r: u64 = 0u64
+        while r < e.len() {
+            out.push(e[r])
+            r += 1u64
+        }
+        oi += 1u64
+    }
+    out
+}
+
+pub enum ShapeUnitKind {
+    JsonRow { row_index: i64, skewed: Vec<str>, named: Vec<str> },
+    JsonExtreme { row_index: i64, key: str, named: Vec<str> },
+    Line { line: i64 },
+}
+
+pub struct ShapeUnit {
+    pub pos: i64,
+    pub rank: str,
+    pub kind: ShapeUnitKind,
+}
+
+pub struct Shape {
+    pub header: str,
+    pub units: Vec<ShapeUnit>,
+    pub direct: bool,
+    pub objs: Vec<SelJson>,
+    pub lines: Vec<str>,
+}
+
+pub fn json_shape(text: str, query: str) -> Result<Option<Shape>, StoreError> needs { Sqlite } {
+    let parsed = json_rows(text)
+    let .Some(rows) = parsed else { return .Ok(.None) }
+    let objs = rows.objs
+    let keys = rows.keys
+    let out_rows: Vec<i64> = []
+    let out_keys: Vec<Vec<str>> = []
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let k = keys[ki].clone()
+        let counts = RareCounts { entries: [] }
+        let scalar: bool = true
+        let ri: u64 = 0u64
+        while ri < objs.len() && scalar {
+            let fi = sel_row_get_entry(objs[ri], k.clone())
+            if fi >= 0i64 {
+                if sel_row_field_is_container(objs[ri], fi.to_u64()) {
+                    scalar = false
+                    break
+                }
+                match sel_row_field_stringify(objs[ri], fi.to_u64()) {
+                    .Some(s) => {
+                        counts.add(s, ri.to_i64())
+                        if counts.entries.len() > SEL_SHAPE_CATEGORICAL_MAX { break }
+                    },
+                    .None => {},
+                }
+            } else {
+                counts.add(SEL_ABSENT.clone(), ri.to_i64())
+                if counts.entries.len() > SEL_SHAPE_CATEGORICAL_MAX { break }
+            }
+            ri += 1u64
+        }
+        if !scalar { ki += 1u64; continue }
+        let rare = sel_rare_of_skewed(objs.len().to_i64(), counts)
+        let rj: u64 = 0u64
+        while rj < rare.len() {
+            let row_i = rare[rj]
+            let mut_found: i64 = -1i64
+            let mut_fi: u64 = 0u64
+            while mut_fi < out_rows.len() {
+                if out_rows[mut_fi] == row_i { mut_found = mut_fi.to_i64(); break }
+                mut_fi += 1u64
+            }
+            if mut_found >= 0i64 {
+                out_keys[mut_found.to_u64()].push(k.clone())
+            } else {
+                out_rows.push(row_i)
+                let ks: Vec<str> = [k.clone()]
+                out_keys.push(ks)
+            }
+            rj += 1u64
+        }
+        ki += 1u64
+    }
+    if out_rows.len() == 0u64 || out_rows.len() > 9u64 { return .Ok(.None) }
+    let named = named_keys(keys, query)?
+    let units: Vec<ShapeUnit> = []
+    let ui: u64 = 0u64
+    while ui < out_rows.len() {
+        let row_i = out_rows[ui]
+        let rank = sel_stringify(objs[row_i.to_u64()])
+        let skewed = out_keys[ui].slice(0u64, out_keys[ui].len())
+        units.push(ShapeUnit { pos: row_i, rank, kind: .JsonRow { row_index: row_i, skewed, named: named.slice(0u64, named.len()) } })
+        ui += 1u64
+    }
+    let suffix = ", ${std.text.show(out_rows.len())} rare:"
+    let header = sel_schema(objs.len(), keys, suffix)
+    .Ok(.Some(Shape { header, units, direct: false, objs, lines: [] }))
+}
+
+pub fn json_extremes(text: str, query: str) -> Result<Option<Shape>, StoreError> needs { Sqlite } {
+    let parsed = json_rows(text)
+    let .Some(rows) = parsed else { return .Ok(.None) }
+    let objs = rows.objs
+    let keys = rows.keys
+    let named = named_keys(keys, query)?
+    let pick_rows: Vec<i64> = []
+    let pick_keys: Vec<str> = []
+    let used: i64 = 0i64
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let k = keys[ki].clone()
+        if !sel_list_contains(named, k.clone()) || used >= 2i64 { ki += 1u64; continue }
+        let all_num: bool = true
+        let ri: u64 = 0u64
+        while ri < objs.len() {
+            let fi = sel_row_get_entry(objs[ri], k.clone())
+            if fi < 0i64 { all_num = false; break }
+            match sel_row_field_num(objs[ri], fi.to_u64()) {
+                .None => { all_num = false; break },
+                .Some(x) => {
+                    if !sel_f64_finite(x) { all_num = false; break }
+                },
+            }
+            ri += 1u64
+        }
+        if !all_num { ki += 1u64; continue }
+        let f0 = sel_row_get_entry(objs[0u64], k.clone())
+        let mut_hi = sel_row_field_num(objs[0u64], f0.to_u64()) ?? 0.0f64
+        let mut_lo = mut_hi
+        let mut_hi_i: i64 = 0i64
+        let mut_lo_i: i64 = 0i64
+        let si: u64 = 1u64
+        while si < objs.len() {
+            let fsi = sel_row_get_entry(objs[si], k.clone())
+            let v = sel_row_field_num(objs[si], fsi.to_u64()) ?? 0.0f64
+            if v > mut_hi { mut_hi = v; mut_hi_i = si.to_i64() }
+            if v < mut_lo { mut_lo = v; mut_lo_i = si.to_i64() }
+            si += 1u64
+        }
+        if mut_hi_i == mut_lo_i { ki += 1u64; continue }
+        used += 1i64
+        let mut_found: i64 = -1i64
+        let mut_fi: u64 = 0u64
+        while mut_fi < pick_rows.len() {
+            if pick_rows[mut_fi] == mut_hi_i { mut_found = mut_fi.to_i64(); break }
+            mut_fi += 1u64
+        }
+        if mut_found >= 0i64 { pick_keys[mut_found.to_u64()] = k.clone() }
+        else { pick_rows.push(mut_hi_i); pick_keys.push(k.clone()) }
+        let mut_found2: i64 = -1i64
+        let mut_fi2: u64 = 0u64
+        while mut_fi2 < pick_rows.len() {
+            if pick_rows[mut_fi2] == mut_lo_i { mut_found2 = mut_fi2.to_i64(); break }
+            mut_fi2 += 1u64
+        }
+        if mut_found2 >= 0i64 { pick_keys[mut_found2.to_u64()] = k.clone() }
+        else { pick_rows.push(mut_lo_i); pick_keys.push(k.clone()) }
+        ki += 1u64
+    }
+    if pick_rows.len() == 0u64 { return .Ok(.None) }
+    let units: Vec<ShapeUnit> = []
+    let ui: u64 = 0u64
+    while ui < pick_rows.len() {
+        units.push(ShapeUnit { pos: pick_rows[ui], rank: "", kind: .JsonExtreme { row_index: pick_rows[ui], key: pick_keys[ui].clone(), named: named.slice(0u64, named.len()) } })
+        ui += 1u64
+    }
+    let unique: Vec<str> = []
+    let u0: u64 = 0u64
+    while u0 < pick_keys.len() {
+        if !sel_list_contains(unique, pick_keys[u0].clone()) { unique.push(pick_keys[u0].clone()) }
+        u0 += 1u64
+    }
+    let ub = std.text.Builder.new()
+    ub.push_str(", extremes of ")
+    let u1: u64 = 0u64
+    while u1 < unique.len() {
+        if u1 > 0u64 { ub.push_str(",") }
+        ub.push_str(unique[u1].clone())
+        u1 += 1u64
+    }
+    ub.push_str(":")
+    let header = sel_schema(objs.len(), keys, ub.finish())
+    .Ok(.Some(Shape { header, units, direct: true, objs, lines: [] }))
+}
+
+pub struct LineCluster {
+    pub tpl: Vec<str>,
+    pub count: i64,
+    pub lines: Vec<i64>,
+    pub pos_counts: Vec<RareCounts>,
+    pub pos_has: Vec<bool>,
+}
+
+fn line_has_digit(t: str) -> bool {
+    let i: u64 = 0u64
+    while i < t.len() {
+        let c = t.byte(i)
+        if c >= '0' && c <= '9' { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn line_similarity(tpl: Vec<str>, toks: Vec<str>) -> f64 {
+    if tpl.len() == 0u64 { return 0.0f64 }
+    let same: u64 = 0u64
+    let n = if tpl.len() < toks.len() { tpl.len() } else { toks.len() }
+    let i: u64 = 0u64
+    while i < n {
+        if tpl[i] == toks[i] || tpl[i] == "<*>" || toks[i] == "<*>" { same += 1u64 }
+        i += 1u64
+    }
+    same.to_f64() / tpl.len().to_f64()
+}
+
+pub fn line_shape(text: str) -> Option<Shape> {
+    let mut_all = text.split("\n")
+    if mut_all.len() > 0u64 && mut_all[mut_all.len() - 1u64] == "" {
+        let po: Option<str> = try { .Some(mut_all.pop()?) } catch { std.NotFound { .. } => .None }
+        let _ = po
+    }
+    if mut_all.len() < SEL_SHAPE_MIN_ROWS { return .None }
+    let clusters: Vec<LineCluster> = []
+    let group_keys: Vec<str> = []
+    let group_members: Vec<Vec<u64>> = []
+    let n_lines = mut_all.len()
+    let mut_n: u64 = 0u64
+    while mut_n < n_lines {
+        let line = mut_all[mut_n].clone()
+        let raw_all = line.split(" ")
+        let raw: Vec<str> = []
+        let ri: u64 = 0u64
+        while ri < raw_all.len() {
+            if raw_all[ri] != "" { raw.push(raw_all[ri].clone()) }
+            ri += 1u64
+        }
+        let toks: Vec<str> = []
+        let ti: u64 = 0u64
+        while ti < raw.len() {
+            if line_has_digit(raw[ti].clone()) { toks.push("<*>".clone()) }
+            else { toks.push(raw[ti].clone()) }
+            ti += 1u64
+        }
+        let kb = std.text.Builder.new()
+        kb.push_str(std.text.show(toks.len()))
+        kb.push_str(" ")
+        if toks.len() > 0u64 { kb.push_str(toks[0u64].clone()) }
+        let gkey = kb.finish()
+        let mut_gi: i64 = -1i64
+        let gi: u64 = 0u64
+        while gi < group_keys.len() {
+            if group_keys[gi] == gkey { mut_gi = gi.to_i64(); break }
+            gi += 1u64
+        }
+        let gidx: u64 = if mut_gi >= 0i64 { mut_gi.to_u64() } else {
+            group_keys.push(gkey)
+            let members: Vec<u64> = []
+            group_members.push(members)
+            group_keys.len() - 1u64
+        }
+        let mut_hit: i64 = -1i64
+        let m: u64 = 0u64
+        while m < group_members[gidx].len() {
+            let cidx = group_members[gidx][m]
+            if line_similarity(clusters[cidx].tpl, toks) >= 0.5f64 {
+                mut_hit = cidx.to_i64()
+                break
+            }
+            m += 1u64
+        }
+        let hit_idx: u64 = if mut_hit >= 0i64 { mut_hit.to_u64() } else {
+            let tpl: Vec<str> = toks.slice(0u64, toks.len())
+            let lines: Vec<i64> = []
+            let pos_counts: Vec<RareCounts> = []
+            let pos_has: Vec<bool> = []
+            let pi: u64 = 0u64
+            while pi < raw.len() {
+                pos_counts.push(RareCounts { entries: [] })
+                pos_has.push(true)
+                pi += 1u64
+            }
+            clusters.push(LineCluster { tpl, count: 0i64, lines, pos_counts, pos_has })
+            group_members[gidx].push(clusters.len() - 1u64)
+            if clusters.len() > SEL_SHAPE_MAX_CLUSTERS { return .None }
+            clusters.len() - 1u64
+        }
+        if mut_hit >= 0i64 {
+            let ti2: u64 = 0u64
+            while ti2 < clusters[hit_idx].tpl.len() {
+                if clusters[hit_idx].tpl[ti2] != toks[ti2] {
+                    clusters[hit_idx].tpl[ti2] = "<*>".clone()
+                }
+                ti2 += 1u64
+            }
+        }
+        clusters[hit_idx].count += 1i64
+        if clusters[hit_idx].lines.len() <= SEL_SHAPE_RARE_MAX_U64 {
+            clusters[hit_idx].lines.push(mut_n.to_i64())
+        }
+        let pi2: u64 = 0u64
+        while pi2 < clusters[hit_idx].pos_counts.len() {
+            if clusters[hit_idx].pos_has[pi2] {
+                clusters[hit_idx].pos_counts[pi2].add(raw[pi2].clone(), mut_n.to_i64())
+                if clusters[hit_idx].pos_counts[pi2].entries.len() > 3u64 {
+                    clusters[hit_idx].pos_has[pi2] = false
+                }
+            }
+            pi2 += 1u64
+        }
+        mut_n += 1u64
+    }
+    let common: Vec<u64> = []
+    let ci: u64 = 0u64
+    while ci < clusters.len() {
+        if clusters[ci].count > SEL_SHAPE_RARE_MAX { common.push(ci) }
+        ci += 1u64
+    }
+    if common.len() == 0u64 || common.len() > SEL_SHAPE_COMMON_MAX { return .None }
+    let cj: u64 = 0u64
+    while cj < common.len() {
+        let cidx = common[cj]
+        let mut_all_star = true
+        let tk: u64 = 0u64
+        while tk < clusters[cidx].tpl.len() {
+            if clusters[cidx].tpl[tk] != "<*>" { mut_all_star = false; break }
+            tk += 1u64
+        }
+        if mut_all_star { return .None }
+        cj += 1u64
+    }
+    let rare_set = std.Set.new<i64>()
+    let ci2: u64 = 0u64
+    while ci2 < clusters.len() {
+        if clusters[ci2].count <= SEL_SHAPE_RARE_MAX {
+            let li: u64 = 0u64
+            while li < clusters[ci2].lines.len() {
+                rare_set.insert(clusters[ci2].lines[li])
+                li += 1u64
+            }
+        }
+        ci2 += 1u64
+    }
+    let ck: u64 = 0u64
+    while ck < common.len() {
+        let cidx = common[ck]
+        let pi: u64 = 0u64
+        while pi < clusters[cidx].pos_counts.len() {
+            if clusters[cidx].pos_has[pi] {
+                let rows = sel_rare_of_skewed(clusters[cidx].count, clusters[cidx].pos_counts[pi])
+                let rj: u64 = 0u64
+                while rj < rows.len() {
+                    rare_set.insert(rows[rj])
+                    rj += 1u64
+                }
+            }
+            pi += 1u64
+        }
+        ck += 1u64
+    }
+    if rare_set.len() == 0u64 || rare_set.len() > 9u64 { return .None }
+    let rare: Vec<i64> = []
+    let items = rare_set.items_view()
+    let ri2: u64 = 0u64
+    while ri2 < items.len() {
+        rare.push(items[ri2])
+        ri2 += 1u64
+    }
+    rare.sort()
+    let header = "${std.text.show(n_lines)} lines, ${std.text.show(rare.len())} rare:"
+    let units: Vec<ShapeUnit> = []
+    let ui: u64 = 0u64
+    while ui < rare.len() {
+        let ln = rare[ui]
+        let text_line = mut_all[ln.to_u64()].clone()
+        units.push(ShapeUnit { pos: ln, rank: text_line, kind: .Line { line: ln } })
+        ui += 1u64
+    }
+    let lines_owned: Vec<str> = []
+    let ci3: u64 = 0u64
+    while ci3 < mut_all.len() {
+        lines_owned.push(mut_all[ci3].clone())
+        ci3 += 1u64
+    }
+    .Some(Shape { header, units, direct: false, objs: [], lines: lines_owned })
+}
+
+fn shape_render(shape: Shape, unit: ShapeUnit, budget: i64) -> Option<str> {
+    match unit.kind {
+        .JsonRow { row_index, skewed, named } => {
+            render_row(shape.objs, row_index, skewed, named, budget)
+        },
+        .JsonExtreme { row_index, key, named } => {
+            let sk: Vec<str> = [key.clone()]
+            render_row(shape.objs, row_index, sk, named, budget)
+        },
+        .Line { line } => {
+            let text_line = shape.lines[line.to_u64()].clone()
+            let line_out = "${std.text.show(line + 1i64)}: ${text_line}"
+            if sel_str_bytes(line_out.clone()) <= budget { .Some(line_out) } else { .None }
+        },
+    }
+}
+
+pub fn shape_digest(text: str, query: str, budget: i64) -> Result<Option<str>, StoreError> needs { Sqlite } {
+    let shape = json_shape(text, query)?
+    let mut_sh: Option<Shape> = shape
+    if mut_sh.is_none() {
+        mut_sh = json_extremes(text, query)?
+    }
+    if mut_sh.is_none() {
+        mut_sh = line_shape(text)
+    }
+    let .Some(sh) = mut_sh else { return .Ok(.None) }
+    if query.trim().len() == 0u64 { return .Ok(.None) }
+    let ranks: Vec<str> = []
+    let ui: u64 = 0u64
+    while ui < sh.units.len() {
+        ranks.push(sh.units[ui].rank.clone())
+        ui += 1u64
+    }
+    let scores: Vec<f64> = if sh.direct {
+        let s: Vec<f64> = []
+        let j: u64 = 0u64
+        while j < sh.units.len() {
+            s.push(1.0f64)
+            j += 1u64
+        }
+        s
+    } else {
+        rank_texts(ranks, query, .Any)?
+    }
+    let order: Vec<u64> = []
+    let oi: u64 = 0u64
+    while oi < sh.units.len() {
+        if scores[oi] > 0.0f64 { order.push(oi) }
+        oi += 1u64
+    }
+    // score desc, pos asc
+    let mut_s: u64 = 1u64
+    while mut_s < order.len() {
+        let cur = order[mut_s]
+        let cur_sc = scores[cur]
+        let cur_pos = sh.units[cur].pos
+        let mut_j = mut_s
+        while mut_j > 0u64 {
+            let prev = order[mut_j - 1u64]
+            let prev_sc = scores[prev]
+            let prev_pos = sh.units[prev].pos
+            let goes_after = if cur_sc != prev_sc {
+                cur_sc > prev_sc
+            } else {
+                cur_pos < prev_pos
+            }
+            if goes_after {
+                order[mut_j] = prev
+                mut_j -= 1u64
+            } else {
+                break
+            }
+        }
+        order[mut_j] = cur
+        mut_s += 1u64
+    }
+    let picked_pos: Vec<i64> = []
+    let picked_text: Vec<str> = []
+    let used: i64 = 0i64
+    let oi2: u64 = 0u64
+    while oi2 < order.len() {
+        let idx = order[oi2]
+        let sep = if picked_pos.len() > 0u64 { SEL_SEP_BYTES } else { 0i64 }
+        let r = shape_render(sh, sh.units[idx], budget - used - sep)
+        match r {
+            .None => {},
+            .Some(txt) => {
+                let b_len = sel_str_bytes(txt.clone())
+                if used + sep + b_len <= budget {
+                    picked_pos.push(sh.units[idx].pos)
+                    picked_text.push(txt)
+                    used += sep + b_len
+                }
+            },
+        }
+        oi2 += 1u64
+    }
+    if picked_pos.len() == 0u64 { return .Ok(.None) }
+    let mut_p: u64 = 1u64
+    while mut_p < picked_pos.len() {
+        let cur_p = picked_pos[mut_p]
+        let cur_t = picked_text[mut_p].clone()
+        let mut_j = mut_p
+        while mut_j > 0u64 {
+            if picked_pos[mut_j - 1u64] > cur_p {
+                picked_pos[mut_j] = picked_pos[mut_j - 1u64]
+                picked_text[mut_j] = picked_text[mut_j - 1u64].clone()
+                mut_j -= 1u64
+            } else {
+                break
+            }
+        }
+        picked_pos[mut_j] = cur_p
+        picked_text[mut_j] = cur_t
+        mut_p += 1u64
+    }
+    let b = std.text.Builder.new()
+    let with_header = used + SEL_SEP_BYTES + sel_str_bytes(sh.header.clone()) <= budget
+    if with_header {
+        b.push_str(sh.header.clone())
+    }
+    let pm: u64 = 0u64
+    while pm < picked_text.len() {
+        if with_header || pm > 0u64 { b.push_str(SEL_SEP) }
+        b.push_str(picked_text[pm].clone())
+        pm += 1u64
+    }
+    .Ok(.Some(b.finish()))
+}
