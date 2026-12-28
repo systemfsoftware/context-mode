@@ -10,7 +10,6 @@ import { ctxDoctor } from "./doctor.ts";
 import { ctxExecute } from "./execute.ts";
 import { ctxPurge } from "./purge.ts";
 import { ctxResume } from "./resume.ts";
-import { ctxSearch } from "./search.ts";
 import { ctxStats } from "./stats.ts";
 import { ctxUpgrade } from "./upgrade.ts";
 
@@ -32,7 +31,7 @@ const READ_ONLY: ReadonlySet<ToolName> = new Set<ToolName>(["ctx_search", "ctx_r
 const ALWAYS_LOAD: ReadonlySet<ToolName> = new Set<ToolName>(["ctx_execute"]);
 
 // impl/11 §1 step 1: one module per tool; ctx_index is served by the Blood binary, not a TS handler.
-type BuiltToolName = Exclude<ToolName, "ctx_index">;
+type BuiltToolName = Exclude<ToolName, "ctx_index" | "ctx_search">;
 interface BuiltTool {
   schema: z.ZodType;
   handler(input: never, ctx: ToolContext): Promise<ToolReply>;
@@ -40,7 +39,6 @@ interface BuiltTool {
 const BUILT: Readonly<Record<BuiltToolName, BuiltTool>> = Object.freeze({
   ctx_execute: ctxExecute,
   ctx_batch: ctxBatch,
-  ctx_search: ctxSearch,
   ctx_resume: ctxResume, // D-M4-arch-3: handler (input, ctx), session from ctx.sessionId
   ctx_stats: ctxStats,
   ctx_doctor: ctxDoctor, // D-M5-arch-6
@@ -63,7 +61,7 @@ function define(name: BuiltToolName): RegisteredTool<unknown> {
 // §1 steps 3 and 6. Built from TOOL_ORDER itself, so the order is TOOL_ORDER by construction (§1 step 7
 // as a compile-time check).
 export const TOOLS: readonly RegisteredTool<unknown>[] = Object.freeze(
-  TOOL_ORDER.filter((name): name is BuiltToolName => name !== "ctx_index").map(define),
+  TOOL_ORDER.filter((name): name is BuiltToolName => name !== "ctx_index" && name !== "ctx_search").map(define),
 );
 
 // D-CALL-SHAPE-1: the exact example call is the first backtick span of the description (src/prompt/tools/<tool>.md).

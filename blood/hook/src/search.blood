@@ -207,7 +207,7 @@ fn sr_call_text(queries: Vec<str>, scope: SearchScope, source: Option<str>, curs
         qparts.push(quote_json(queries[qi]))
         qi += 1u64
     }
-    let comma = ", "
+    let comma = ","
     let out = "ctx_search({queries:[${std.text.join(qparts, comma)}], scope:${quote_json(sr_scope_name(scope))}"
     match source {
         .Some(s) => {
@@ -631,10 +631,8 @@ pub fn search_check_arguments(args_json: str) -> SearchArgsResult {
 // ---------- reply + lost bet ----------
 
 fn sr_reply(text: str, is_error: bool) -> SearchReply {
-    let capped = idx_cap_bytes(text.clone(), OUTPUT_CAP.to_i64())
-    let out_text = if sr_bytes(text) > OUTPUT_CAP.to_i64() { "${capped}…" } else { capped }
     SearchReply {
-        text: out_text,
+        text: idx_cap_bytes(text, OUTPUT_CAP.to_i64()),
         is_error,
         sandbox_bytes: 0i64,
     }
@@ -728,7 +726,7 @@ fn sr_mark_lost_bet(db: u64, session_id: str, key: str, source: str) -> Result<(
 /// D-0027-LOSTBET-1: the one write of a ctx_search call, only when an ordered read found a
 /// lost bet. A failure leaves the bet as today and never changes the reply.
 fn sr_record_lost_bet(db_path: str, l: SrLost) needs { Sqlite, std.sys.Clock, std.sys.Fs, ShimSafe } {
-    if db_path == "" { return }
+    if db_path == "" || !pt_exists(db_path.clone()) { return }
     let opened = open_store(db_path)
     match opened {
         .Ok(w) => {
@@ -1693,6 +1691,9 @@ fn sr_answer(store: u64, input: SrEffective, session_id: str, worktree: str, nm:
 
 pub fn ctx_search_handler(store: u64, input: SearchInput, session_id: str, worktree: str, agent: str, db_path: str) -> SearchReply needs { Sqlite, std.sys.Clock, std.sys.Fs, ShimSafe } {
     let _ = agent
+    if db_path != "" && !pt_exists(db_path.clone()) {
+        return sr_reply(idx_err_db_gone(), true)
+    }
     let sort: SearchSort = match input.sort { .Some(s) => s, .None => .Relevance }
     let offset_in = match input.offset { .Some(v) => v, .None => 0i64 }
     let after_in = match input.after { .Some(v) => v, .None => 0i64 }
@@ -1813,4 +1814,43 @@ pub fn ctx_search_run(store: u64, args_json: str, session_id: str, worktree: str
         return sr_reply(checked.error_line, true)
     }
     ctx_search_handler(store, checked.input, session_id, worktree, agent, db_path)
+}
+
+/// Server tool branch: parse arguments, answer, then append the call's journal row (the row also
+/// records the access time). A journal write that fails never hides the search answer.
+pub fn ctx_search_dispatch(params_raw: str, agent: str, server_id: str, project_res: IdxProjectResult, session_id: str, store: u64) -> IndexReply needs { Sqlite, std.sys.Clock, std.sys.Fs, ShimSafe } {
+    let _ = server_id
+    if !project_res.ok {
+        return IndexReply { text: project_res.error_line.clone(), is_error: true, sandbox_bytes: 0i64, outside_root: false }
+    }
+    let project = project_res.project.clone()
+    if project.db_path != "" && !pt_exists(project.db_path.clone()) {
+        return IndexReply { text: idx_err_db_gone(), is_error: true, sandbox_bytes: 0i64, outside_root: false }
+    }
+    let args_raw = idx_parse_args(params_raw.clone())
+    let reply = ctx_search_run(store, args_raw, session_id.clone(), project.worktree.clone(), agent.clone(), project.db_path.clone())
+    let meta_raw = idx_meta_raw_of(params_raw.clone())
+    let turn = meta_turn(meta_raw.clone())
+    let call_id = meta_call_id(meta_raw, agent.clone())
+    let row = JournalRow {
+        session_id: session_id.clone(),
+        worktree: project.worktree.clone(),
+        agent: project.agent.clone(),
+        kind: if reply.is_error { "toolerr".clone() } else { "cmd".clone() },
+        tool: "ctx_search".clone(),
+        key: .None,
+        path: .None,
+        ok: if reply.is_error { 0i64 } else { 1i64 },
+        bytes: reply.sandbox_bytes,
+        body: reply.text.clone(),
+        turn,
+        sandbox_bytes: reply.sandbox_bytes,
+        returned_bytes: idx_utf8_len(reply.text.clone()),
+        created_ms: idx_now_ms(),
+        call_id,
+    }
+    if pt_exists(project.db_path.clone()) {
+        let _ = store_append_call(store, row)
+    }
+    IndexReply { text: reply.text, is_error: reply.is_error, sandbox_bytes: reply.sandbox_bytes, outside_root: false }
 }
