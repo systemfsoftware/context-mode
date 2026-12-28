@@ -1,0 +1,726 @@
+namespace context_mode_hook
+
+/// Group signalling only: std.sys.spawn_io creates the child's process group and
+/// std.sys.Process.kill refuses group pids.
+extern service ProcHost {
+    fn kill_group(pgid: i64, sig: i32) -> i32 = "cm_proc_kill_group";
+}
+
+pub const KILL_GRACE_MS: u64 = 1000u64
+pub const PIPE_EOF_GRACE_MS: u64 = 250u64
+pub const PIPE_DRAIN_MAX_MS: u64 = 2000u64
+const NS_PER_MS: u64 = 1_000_000u64
+
+fn saturating_ns(ms: u64) -> u64 {
+    // u64::MAX / 1_000_000 = 18446744073709
+    if ms > 18446744073709u64 { u64.MAX } else { ms * NS_PER_MS }
+}
+
+// ---------------------------------------------------------------------------
+// Environment, PATH lookup, and output capping
+// ---------------------------------------------------------------------------
+
+fn ascii_upper(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    for i in 0..b.len {
+        let c = b[i]
+        if c >= 97u8 && c <= 122u8 {
+            out.push_byte(c - 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+fn split_env(line: str) -> Option<(str, str)> {
+    let b: [u8] = line
+    let i = 0u64
+    while i < b.len {
+        if b[i] == 61u8 {
+            if i == 0u64 { return .None }
+            let key: str = line[0u64..i].clone()
+            let value: str = line[i + 1u64..b.len].clone()
+            return .Some((key, value))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn is_stripped(key: str) -> bool {
+    let name = ascii_upper(key)
+    if name == "NODE_OPTIONS" || name == "NODE_REPL_EXTERNAL_MODULE" || name == "NODE_V8_COVERAGE" || name == "BUN_OPTIONS" || name == "DENO_OPTIONS" {
+        return true
+    }
+    name.starts_with("NODE_") && name.ends_with("_OPTIONS")
+}
+
+fn set_env_line(mut lines: Vec<str>, key: str, value: str) {
+    let i = 0u64
+    while i < lines.len() {
+        match split_env(lines[i]) {
+            .Some((k, _)) => if k == key {
+                let _ = std.mem.replace(mut lines[i], "${key}=${value}")
+                return
+            },
+            .None => {}
+        }
+        i += 1u64
+    }
+    lines.push("${key}=${value}")
+}
+
+/// Parent environment as `NAME=value` lines with the preload variables removed and
+/// `PYTHONUTF8=1` added when absent, then `extra` (also `NAME=value` lines) applied last.
+pub fn build_child_env(parent: Vec<std.bytes.Bytes>, extra: Vec<str>) -> Vec<str> {
+    let lines = Vec.new<str>()
+    let upper_names = Set.new<str>()
+    for entry in parent {
+        let text = std.text.from_utf8_lossy(entry.view_of())
+        match split_env(text) {
+            .Some((k, v)) => {
+                if !is_stripped(k) {
+                    let _ = upper_names.insert(ascii_upper(k.clone()))
+                    set_env_line(mut lines, k, v)
+                }
+            }
+            .None => {}
+        }
+    }
+    if !upper_names.contains("PYTHONUTF8") {
+        set_env_line(mut lines, "PYTHONUTF8", "1")
+    }
+    for e in extra {
+        match split_env(e) {
+            .Some((k, v)) => set_env_line(mut lines, k, v),
+            .None => {}
+        }
+    }
+    lines
+}
+
+/// Reads the parent's environment and applies [[build_child_env]].
+pub fn child_env(extra: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    build_child_env(std.os.environ_bytes(), extra)
+}
+
+/// Exact-key environment lookup (POSIX names are case-sensitive); last duplicate wins.
+pub fn env_value(env: [str], name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for line in env {
+        match split_env(line) {
+            .Some((k, v)) => if k == name {
+                found = .Some(v)
+            },
+            .None => {}
+        }
+    }
+    found
+}
+
+/// PATH directories: split on `:`, drop empty entries.
+pub fn path_entries(value: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for part in value.split(":") {
+        if part.len() > 0u64 {
+            out.push(part.clone())
+        }
+    }
+    out
+}
+
+/// Node `path.posix.join(base, child)` (normalized lexical join, absolute child is not special).
+fn join_posix(base: str, child: str) -> str {
+    if base.len == 0u64 && child.len == 0u64 { return ".".clone() }
+    if base.len == 0u64 { return std.path.normalize(child) }
+    if child.len == 0u64 { return std.path.normalize(base) }
+    std.path.normalize("${base}/${child}")
+}
+
+enum ProbeState { Runnable, Absent, Unreadable }
+
+fn probe_path(full: str) -> ProbeState needs { std.os.Libc } {
+    let st_res: Result<std.sys.CStat, i32> = try {
+        .Ok(std.os.stat_bytes(full)?)
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    let st = match st_res {
+        .Ok(v) => v,
+        .Err(code) => {
+            if code == std.os.ENOENT { return ProbeState.Absent }
+            return ProbeState.Unreadable
+        }
+    }
+    let mode = std.sys.stat_mode(st)
+    // S_IFMT = 0o170000, S_IFREG = 0o100000
+    if (mode & 61440u16) != 32768u16 { return ProbeState.Absent }
+    let dir_res: Result<std.os.DirFd, ()> = try {
+        .Ok(std.os.DirFd.open_dir(".")?)
+    } catch {
+        std.os.Errno { .. } => .Err(()),
+    }
+    match dir_res {
+        .Ok(dir) => {
+            let ok = {
+                let d = dir.borrow_dir()
+                let fb: [u8] = full
+                std.os.BorrowedDirFd.access_bytes(d, fb, std.os.X_OK)
+            }
+            dir.close_quiet()
+            if ok { ProbeState.Runnable } else { ProbeState.Absent }
+        }
+        .Err(_) => ProbeState.Absent,
+    }
+}
+
+fn runtime_candidates(lang: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if lang == "shell" {
+        out.push("sh".clone())
+    } else if lang == "powershell" {
+        out.push("pwsh".clone())
+        out.push("pwsh.exe".clone())
+        out.push("powershell.exe".clone())
+    } else if lang == "javascript" || lang == "typescript" {
+        out.push("node".clone())
+        out.push("node.exe".clone())
+    } else if lang == "python" {
+        out.push("python3".clone())
+        out.push("python".clone())
+    } else {
+        out.push(lang.clone())
+    }
+    out
+}
+
+pub struct RuntimeLookup {
+    pub found: Option<str>
+    pub unreadable: Vec<str>
+}
+
+/// PATH walk on POSIX: first regular executable file for the language. Symlinks are followed.
+pub fn lookup_runtime(lang: str, env: [str]) -> RuntimeLookup needs { std.os.Libc } {
+    let unreadable = Vec.new<str>()
+    let path_line = env_value(env, "PATH") ?? "".clone()
+    let dirs = path_entries(path_line)
+    let names = runtime_candidates(lang)
+    for dir in dirs {
+        for name in names {
+            let full = join_posix(dir, name)
+            match probe_path(full.clone()) {
+                .Runnable => {
+                    return RuntimeLookup { found: .Some(full), unreadable: unreadable }
+                }
+                .Unreadable => unreadable.push(full),
+                .Absent => {}
+            }
+        }
+    }
+    RuntimeLookup { found: .None, unreadable: unreadable }
+}
+
+pub fn find_runtime(lang: str, env: [str]) -> Option<str> needs { std.os.Libc } {
+    let looked = lookup_runtime(lang, env)
+    looked.found
+}
+
+/// The one-line error for a missing runtime, identical to the old CtxError NO_RUNTIME text.
+pub fn no_runtime_error(lang: str) -> str {
+    "No ${lang} runtime on PATH. Fix: install it or pick another language."
+}
+
+pub struct CappedText {
+    pub text: str
+    pub cut: bool
+    pub full_bytes: u64
+}
+
+fn floor_char_boundary(b: [u8], cap: u64) -> u64 {
+    if cap >= b.len { return b.len }
+    if cap == 0u64 { return 0u64 }
+    if (b[cap] & 192u8) != 128u8 { return cap }
+    let j = cap
+    while j > 0u64 && (b[j] & 192u8) == 128u8 {
+        j -= 1u64
+    }
+    j
+}
+
+/// Same result as `capBytes(s, cap)`: unchanged under cap, otherwise a UTF-8 prefix cut at
+/// the last complete code point before or at `cap` bytes.
+pub fn cap_bytes(s: str, cap: u64) -> CappedText {
+    let b: [u8] = s
+    if b.len <= cap {
+        return CappedText { text: s.clone(), cut: false, full_bytes: b.len }
+    }
+    let end = floor_char_boundary(b, cap)
+    CappedText { text: s[0u64..end].clone(), cut: true, full_bytes: b.len }
+}
+
+// ---------------------------------------------------------------------------
+// Child process runs
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, Copy)
+pub enum KillReason { Timeout, Cancel }
+
+pub struct RunOptions {
+    pub cwd: str
+    pub env: Vec<str>
+    pub timeout_ms: u64
+    pub stdin: Option<std.bytes.Bytes> = Option.None
+}
+
+pub struct ProcResult {
+    pub stdout: std.bytes.Bytes
+    pub stderr: std.bytes.Bytes
+    pub exit_code: Option<i64>
+    pub killed: Option<KillReason>
+    pub held: bool
+}
+
+pub enum PollOutcome {
+    Running(Run)
+    Done(ProcResult)
+}
+
+pub struct Run {
+    child: Option<std.sys.IoChild>
+    pgid: i64
+    started_ns: u64
+    timeout_ns: u64
+    killed: Option<KillReason>
+    kill_deadline_ns: Option<u64>
+    stop_deadline_ns: Option<u64>
+    exited: bool
+    exit_code: Option<i64>
+    idle_deadline_ns: Option<u64>
+    drain_deadline_ns: Option<u64>
+    stdout: std.bytes.Bytes
+    stderr: std.bytes.Bytes
+    stdout_eof: bool
+    stderr_eof: bool
+    stdin_buf: std.bytes.Bytes
+    stdin_off: u64
+    stdin_closed: bool
+    chunk_count: u64
+    finishing: bool
+    final_exit_code: Option<i64>
+    final_held: bool
+    group_term_sent: bool
+    group_kill_sent: bool
+    group_kill_deadline_ns: Option<u64>
+    failed_start: bool
+}
+
+fn group_signal(pgid: i64, sig: i32) needs { ProcHost } {
+    let _ = ProcHost.kill_group(pgid, sig)
+}
+
+fn group_alive(pgid: i64) -> bool needs { ProcHost } {
+    if pgid <= 0i64 { return false }
+    let rc = ProcHost.kill_group(pgid, 0i32)
+    rc == 0 || rc == (0i32 - std.os.EPERM)
+}
+
+fn exit_code_of(exit: std.sys.Exit) -> Option<i64> {
+    match exit {
+        .Code { code } => .Some(code.to_i64()),
+        .Signal { .. } => .None,
+        .Unknown => .None,
+    }
+}
+
+fn failed_run(timeout_ns: u64, now: u64) -> Run {
+    Run {
+        child: .None
+        pgid: 0i64
+        started_ns: now
+        timeout_ns: timeout_ns
+        killed: .None
+        kill_deadline_ns: .None
+        stop_deadline_ns: .None
+        exited: false
+        exit_code: .None
+        idle_deadline_ns: .None
+        drain_deadline_ns: .None
+        stdout: std.bytes.Bytes.new()
+        stderr: std.bytes.Bytes.new()
+        stdout_eof: true
+        stderr_eof: true
+        stdin_buf: std.bytes.Bytes.new()
+        stdin_off: 0u64
+        stdin_closed: true
+        chunk_count: 0u64
+        finishing: false
+        final_exit_code: .None
+        final_held: false
+        group_term_sent: false
+        group_kill_sent: false
+        group_kill_deadline_ns: .None
+        failed_start: true
+    }
+}
+
+/// Start a child without blocking. Spawn errors (missing program or folder, bad env or argv)
+/// return a Run whose first poll is Done with a null exit code and empty output, as before.
+pub fn start(argv: Vec<str>, move opts: RunOptions) -> Run needs { std.sys.Process } {
+    let now = std.perf.now_ns()
+    let RunOptions { cwd, env, timeout_ms, stdin } = move opts
+    let timeout_ns = saturating_ns(timeout_ms)
+    if argv.len() == 0u64 { return failed_run(timeout_ns, now) }
+    let program = argv[0].clone()
+    let args = Vec.new<str>()
+    let i = 1u64
+    while i < argv.len() {
+        args.push(argv[i].clone())
+        i += 1u64
+    }
+    let cmd = std.sys.Command {
+        program: program
+        args: args
+        cwd: cwd
+        env: .Some(env)
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 0u64
+    }
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: .Pipe
+        stdout: .Capture
+        stderr: .Capture
+        own_group: true
+        reset_sigpipe: true
+        detached: false
+    }
+    let spawned: Result<std.sys.IoChild, std.sys.IoKind> = try {
+        .Ok(std.sys.spawn_io(cmd, spawn_opts)?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(kind),
+    }
+    let child = match spawned {
+        .Ok(c) => c,
+        .Err(_) => return failed_run(timeout_ns, now),
+    }
+    let pid = child.pid().to_i64()
+    let stdin_buf = std.bytes.Bytes.new()
+    let stdin_closed = true
+    match stdin {
+        .Some(buf) => {
+            if buf.len() > 0u64 {
+                stdin_buf = buf
+                stdin_closed = false
+            }
+        }
+        .None => {}
+    }
+    let child = child
+    if stdin_closed {
+        child.close_stdin()
+    }
+    Run {
+        child: .Some(child)
+        pgid: pid
+        started_ns: now
+        timeout_ns: timeout_ns
+        killed: .None
+        kill_deadline_ns: .None
+        stop_deadline_ns: .None
+        exited: false
+        exit_code: .None
+        idle_deadline_ns: .None
+        drain_deadline_ns: .None
+        stdout: std.bytes.Bytes.new()
+        stderr: std.bytes.Bytes.new()
+        stdout_eof: false
+        stderr_eof: false
+        stdin_buf: stdin_buf
+        stdin_off: 0u64
+        stdin_closed: stdin_closed
+        chunk_count: 0u64
+        finishing: false
+        final_exit_code: .None
+        final_held: false
+        group_term_sent: false
+        group_kill_sent: false
+        group_kill_deadline_ns: .None
+        failed_start: false
+    }
+}
+
+/// Request a cancel kill: SIGTERM the group now, SIGKILL after KILL_GRACE_MS.
+/// First reason wins; timeout and stop are no-ops after a kill is already under way.
+pub fn Run.stop(mut run: Run, reason: KillReason) needs { ProcHost } {
+    if run.finishing || run.failed_start { return }
+    if run.killed is .Some(_) { return }
+    let now = std.perf.now_ns()
+    let grace = saturating_ns(KILL_GRACE_MS)
+    run.killed = .Some(reason)
+    group_signal(run.pgid, std.os.SIGTERM)
+    run.kill_deadline_ns = .Some(now + grace)
+    run.stop_deadline_ns = .Some(now + grace)
+}
+
+enum ReadState { Eof, Data { n: u64 }, Idle }
+
+fn read_stdout_once(mut c: std.sys.IoChild, mut out: std.bytes.Bytes) -> ReadState {
+    let res: Result<u64, std.sys.IoKind> = try {
+        .Ok(c.read_stdout_within(mut out, 0u64)?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(kind),
+    }
+    match res {
+        .Ok(0u64) => ReadState.Eof,
+        .Ok(n) => ReadState.Data { n: n },
+        .Err(kind) => {
+            if kind is .TimedOut | .WouldBlock { ReadState.Idle } else { ReadState.Eof }
+        }
+    }
+}
+
+fn read_stderr_once(mut c: std.sys.IoChild, mut out: std.bytes.Bytes) -> ReadState {
+    let res: Result<u64, std.sys.IoKind> = try {
+        .Ok(c.read_stderr_within(mut out, 0u64)?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(kind),
+    }
+    match res {
+        .Ok(0u64) => ReadState.Eof,
+        .Ok(n) => ReadState.Data { n: n },
+        .Err(kind) => {
+            if kind is .TimedOut | .WouldBlock { ReadState.Idle } else { ReadState.Eof }
+        }
+    }
+}
+
+fn detach_child(move c: std.sys.IoChild) needs { std.sys.Process } {
+    match c.detach() {
+        .Ok(_) => {}
+        .Err(err) => {
+            let std.sys.IoDetachError { child, .. } = err
+            child.abort()
+        }
+    }
+}
+
+fn stow_child(mut run: Run, move c: std.sys.IoChild) needs { std.sys.Process } {
+    let old: Option<std.sys.IoChild> = std.mem.replace(mut run.child, .Some(c))
+    match old {
+        .Some(p) => p.abort(),
+        .None => {}
+    }
+}
+
+fn into_result(move r: Run) -> ProcResult needs { std.sys.Process } {
+    let Run { child, stdout, stderr, killed, final_exit_code, final_held, .. } = move r
+    match child {
+        .Some(c) => c.abort(),
+        .None => {}
+    }
+    ProcResult {
+        stdout: stdout
+        stderr: stderr
+        exit_code: final_exit_code
+        killed: killed
+        held: final_held
+    }
+}
+
+fn poll_finishing(move r: Run) -> PollOutcome needs { std.sys.Process, ProcHost } {
+    let st: Run = move r
+    let now = std.perf.now_ns()
+    // Reap the direct child if it was not reaped yet, then close every parent-side pipe.
+    let child_slot: Option<std.sys.IoChild> = std.mem.replace(mut st.child, .None)
+    match child_slot {
+        .Some(c) => {
+            let res: Result<Option<std.sys.Exit>, std.sys.IoKind> = try {
+                .Ok(c.try_wait()?)
+            } catch {
+                std.sys.IoError { kind, .. } => .Err(kind),
+            }
+            match res {
+                .Ok(.Some(_)) => detach_child(move c),
+                .Ok(.None) => stow_child(mut st, move c)
+                .Err(_) => stow_child(mut st, move c)
+            }
+        }
+        .None => {}
+    }
+    // Finish stopping the whole process group.
+    let alive = group_alive(st.pgid)
+    if !alive {
+        if st.child is .Some(_) {
+            // A live unreaped child keeps the group visible; wait for it to be reaped.
+        } else {
+            return PollOutcome.Done(into_result(move st))
+        }
+    }
+    if !st.group_term_sent {
+        group_signal(st.pgid, std.os.SIGTERM)
+        st.group_term_sent = true
+        if st.group_kill_deadline_ns is .None {
+            st.group_kill_deadline_ns = .Some(now + saturating_ns(KILL_GRACE_MS))
+        }
+    }
+    if st.group_kill_deadline_ns is .Some(d) {
+        if now >= d && !st.group_kill_sent {
+            group_signal(st.pgid, std.sys.SIGKILL)
+            st.group_kill_sent = true
+        }
+    }
+    PollOutcome.Running(st)
+}
+
+fn bump_grace(mut r: Run, now: u64) {
+    r.chunk_count += 1u64
+    if r.exited {
+        r.idle_deadline_ns = .Some(now + saturating_ns(PIPE_EOF_GRACE_MS))
+    }
+}
+
+pub fn Run.poll(move run: Run) -> PollOutcome needs { std.sys.Process, ProcHost } {
+    let r: Run = move run
+    if r.failed_start {
+        r.final_exit_code = .None
+        r.final_held = false
+        return PollOutcome.Done(into_result(move r))
+    }
+    if r.finishing {
+        return poll_finishing(move r)
+    }
+    let now = std.perf.now_ns()
+    let child_slot: Option<std.sys.IoChild> = std.mem.replace(mut r.child, .None)
+    let .Some(c) = child_slot else {
+        r.final_exit_code = .None
+        r.final_held = false
+        return PollOutcome.Done(into_result(move r))
+    }
+
+    // A timeout still due starts the same kill path as stop.
+    if r.killed is .None && now >= r.started_ns + r.timeout_ns {
+        let grace = saturating_ns(KILL_GRACE_MS)
+        r.killed = .Some(KillReason.Timeout)
+        group_signal(r.pgid, std.os.SIGTERM)
+        r.kill_deadline_ns = .Some(now + grace)
+        r.stop_deadline_ns = .Some(now + grace)
+    }
+    if r.kill_deadline_ns is .Some(d) {
+        if now >= d {
+            group_signal(r.pgid, std.sys.SIGKILL)
+            r.kill_deadline_ns = .None
+        }
+    }
+
+    // Feed stdin without blocking; a broken pipe is ignored, as before.
+    if !r.stdin_closed {
+        let len = r.stdin_buf.len()
+        if r.stdin_off >= len {
+            c.close_stdin()
+            r.stdin_closed = true
+        } else {
+            let res: Result<u64, std.sys.IoKind> = {
+                let bytes: [u8] = r.stdin_buf.view_of()
+                let slice = bytes[r.stdin_off..len]
+                try {
+                    .Ok(c.write_some(slice)?)
+                } catch {
+                    std.sys.IoError { kind, .. } => .Err(kind),
+                }
+            }
+            match res {
+                .Ok(n) => {
+                    if n > 0u64 { r.stdin_off += n }
+                    if r.stdin_off >= len {
+                        c.close_stdin()
+                        r.stdin_closed = true
+                    }
+                }
+                .Err(kind) => {
+                    if !(kind is .WouldBlock) {
+                        c.close_stdin()
+                        r.stdin_closed = true
+                    }
+                }
+            }
+        }
+    }
+
+    // One bounded read per stream per poll; each buffer grows in place.
+    if !r.stdout_eof {
+        match read_stdout_once(mut c, mut r.stdout) {
+            .Eof => { r.stdout_eof = true }
+            .Data { n: _ } => { bump_grace(mut r, now) }
+            .Idle => {}
+        }
+    }
+    if !r.stderr_eof {
+        match read_stderr_once(mut c, mut r.stderr) {
+            .Eof => { r.stderr_eof = true }
+            .Data { n: _ } => { bump_grace(mut r, now) }
+            .Idle => {}
+        }
+    }
+
+    // Non-blocking child status; the first exit observation starts the grace and drain clocks.
+    if !r.exited {
+        let res: Result<Option<std.sys.Exit>, std.sys.IoKind> = try {
+            .Ok(c.try_wait()?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind),
+        }
+        match res {
+            .Ok(.Some(exit)) => {
+                r.exited = true
+                r.exit_code = exit_code_of(exit)
+                r.idle_deadline_ns = .Some(now + saturating_ns(PIPE_EOF_GRACE_MS))
+                r.drain_deadline_ns = .Some(now + saturating_ns(PIPE_DRAIN_MAX_MS))
+            }
+            .Ok(.None) => {}
+            .Err(_) => {}
+        }
+    }
+
+    // Natural close: exit observed and both pipes reached EOF.
+    if r.exited && r.stdout_eof && r.stderr_eof {
+        detach_child(move c)
+        r.final_exit_code = r.exit_code
+        r.final_held = false
+        r.finishing = true
+        return poll_finishing(move r)
+    }
+
+    // Held-cutoff timers: stopTimer (force), drainTimer (force), idle grace (not forced).
+    let cut = false
+    if r.stop_deadline_ns is .Some(d) {
+        if now >= d { cut = true }
+    }
+    if !cut && r.drain_deadline_ns is .Some(d) {
+        if now >= d { cut = true }
+    }
+    if !cut && r.exited && r.idle_deadline_ns is .Some(d) {
+        if now >= d { cut = true }
+    }
+    if cut {
+        r.final_exit_code = r.exit_code
+        r.final_held = r.exited && r.killed is .None && !(r.stdout_eof && r.stderr_eof)
+        if r.exited {
+            detach_child(move c)
+        } else {
+            stow_child(mut r, move c)
+        }
+        group_signal(r.pgid, std.os.SIGTERM)
+        r.group_term_sent = true
+        r.group_kill_sent = false
+        r.group_kill_deadline_ns = .Some(now + saturating_ns(KILL_GRACE_MS))
+        r.kill_deadline_ns = .None
+        r.stop_deadline_ns = .None
+        r.finishing = true
+        return poll_finishing(move r)
+    }
+
+    stow_child(mut r, move c)
+    PollOutcome.Running(r)
+}

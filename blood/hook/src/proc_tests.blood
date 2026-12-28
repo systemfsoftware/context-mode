@@ -1,0 +1,12 @@
+namespace context_mode_hook
+
+test "cap bytes plain" {
+    let r = cap_bytes("hello", 100u64)
+    assert r.text == "hello"
+    assert !r.cut
+    assert r.full_bytes == 5u64
+    let c = cap_bytes("abcdef", 3u64)
+    assert c.text == "abc"
+    assert c.cut
+    assert c.full_bytes == 6u64
+}
