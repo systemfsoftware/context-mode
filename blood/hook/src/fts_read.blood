@@ -1,0 +1,2668 @@
+namespace context_mode_hook
+
+// Port of the reading half of src/core/store/fts.ts and src/core/store/snippet.ts.
+// Every function takes an already-open store handle (u64) and never opens, closes or locks it.
+// SQL keeps the old statements' text and ranking numbers; named placeholders become positional ?N.
+// The one in-memory connection is queryStems' private FTS5 scratch table, as in the old code.
+
+const FR_ECHO_MAX_BYTES: i64 = 256i64
+const FR_LABEL_PREVIEW_BYTES: i64 = 32i64
+const FR_RRF_K: f64 = 60.0
+const FR_RRF_K_INT: i64 = 60i64
+const FR_SNIPPET_MAX_BYTES: i64 = 800i64
+const FR_SNIPPET_CODE_MAX_BYTES: i64 = 2048i64
+const FR_SOURCE_HANDLE_MAX_DIGITS: u64 = 10u64
+const FR_RECALL_QUERY_MAX_TERMS: u64 = 64u64
+const FR_MEMORY_LABEL_PREFIX: str = "memory "
+const FR_DECISION_SOURCE: str = "decision"
+const FR_RAW_LABEL_SUFFIX: str = " (raw)"
+const FR_BASE36: str = "0123456789abcdefghijklmnopqrstuvwxyz"
+const FR_LABEL_SUFFIX_SEP: str = "#"
+const FR_SQLITE_ROW: i32 = 100i32
+const FR_SQLITE_DONE: i32 = 101i32
+const FR_SQLITE_NULL: i32 = 5i32
+const FR_TYPO_MIN_LEN: u64 = 5u64
+const FR_TYPO_MAX_DIST: i64 = 2i64
+const FR_SNIPPET_K1: f64 = 1.2
+const FR_SNIPPET_B: f64 = 0.75
+const FR_SNIPPET_MAX_POSITIONS: u64 = 4096u64
+
+@derive(Copy, Eq)
+pub enum SearchScope {
+    Session,
+    Worktree,
+    Project,
+}
+
+@derive(Copy, Eq)
+pub enum TimelineOrigin {
+    Content,
+    Session,
+    Memory,
+}
+
+pub struct Hit {
+    pub source_id: i64
+    pub label: str
+    pub ord: i64
+    pub snippet: str
+    pub score: f64
+    pub full: bool
+}
+
+pub struct TimelineRow {
+    pub origin: TimelineOrigin
+    pub ts: i64
+    pub seq: Option<i64>
+    pub source_id: Option<i64>
+    pub path: Option<str>
+    pub label: str
+    pub text: str
+}
+
+pub struct TimelinePage {
+    pub rows: Vec<TimelineRow>
+    pub more: bool
+}
+
+pub struct UnitCandidate {
+    pub source_id: i64
+    pub ord: i64
+    pub label: str
+    pub body: str
+    pub score: f64
+}
+
+@derive(Copy, Eq)
+pub enum SourceVia {
+    Label,
+    Handle,
+    Suffix,
+    None,
+}
+
+pub struct SourceOther {
+    pub id: i64
+    pub label: str
+}
+
+pub struct SourcePick {
+    pub label: str
+    pub id: Option<i64>
+    pub via: SourceVia
+    pub other: Option<SourceOther>
+}
+
+pub struct PickScope {
+    pub scope: SearchScope
+    pub session_id: str
+    pub worktree: str
+}
+
+pub struct SourceCardRow {
+    pub label: str
+    pub bytes: i64
+    pub chunks: i64
+    pub kind: str
+}
+
+pub struct SessionSource {
+    pub id: i64
+    pub label: str
+    pub bytes: i64
+}
+
+pub struct LabelPage {
+    pub text: str
+    pub next: Option<i64>
+    pub total: i64
+}
+
+fn fr_scope_name(scope: SearchScope) -> str {
+    match scope {
+        .Session => "session",
+        .Worktree => "worktree",
+        .Project => "project",
+    }
+}
+
+fn fr_every_row() -> PickScope {
+    PickScope { scope: .Project, session_id: "".clone(), worktree: "".clone() }
+}
+
+fn fr_opt_clone(o: Option<str>) -> Option<str> {
+    match o {
+        .Some(v) => .Some(v.clone()),
+        .None => .None,
+    }
+}
+
+fn fr_join(items: Vec<str>, sep: str) -> str {
+    let b = std.text.Builder.new()
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 { b.push_str(sep.clone()) }
+        b.push_str(items[i].clone())
+        i += 1u64
+    }
+    b.finish()
+}
+
+fn fr_ids_json(ids: Vec<i64>) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("[")
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if i > 0u64 { b.push_str(",") }
+        b.push_str(std.text.show(ids[i]))
+        i += 1u64
+    }
+    b.push_str("]")
+    b.finish()
+}
+
+fn fr_char_u32(c: u32) -> u32 {
+    c
+}
+
+fn fr_utf16_len(s: str) -> u64 {
+    let n = s.len()
+    let i: u64 = 0u64
+    let units: u64 = 0u64
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        units += if d.c >= 0x10000u32 { 2u64 } else { 1u64 }
+        i += d.len
+    }
+    units
+}
+
+fn fr_utf16_units(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        if d.c >= 0x10000u32 {
+            let v = d.c - 0x10000u32
+            out.push(0xd800u32 + (v >> 10u32))
+            out.push(0xdc00u32 + (v & 0x3ffu32))
+        } else {
+            out.push(fr_char_u32(d.c))
+        }
+        i += d.len
+    }
+    out
+}
+
+fn fr_utf16_lt(a: str, b: str) -> bool {
+    let ua = fr_utf16_units(a)
+    let ub = fr_utf16_units(b)
+    let n = if ua.len() < ub.len() { ua.len() } else { ub.len() }
+    let i: u64 = 0u64
+    while i < n {
+        if ua[i] < ub[i] { return true }
+        if ua[i] > ub[i] { return false }
+        i += 1u64
+    }
+    ua.len() < ub.len()
+}
+
+fn fr_js_lower(s: str) -> str {
+    let fixed = std.text.replace(s, "İ", "i\u{0307}")
+    std.text.lower(fixed)
+}
+
+fn fr_bind_ok(stmt: u64, r: Result<(), StoreError>) -> Result<(), StoreError> needs { Sqlite } {
+    match r {
+        .Ok(_) => .Ok(()),
+        .Err(e) => {
+            stmt_finalize(stmt)
+            let copy = StoreError { kind: e.kind, code: e.code, message: e.message.clone(), found: e.found }
+            .Err(copy)
+        },
+    }
+}
+
+fn fr_col_text(stmt: u64, col: i32) -> str needs { Sqlite } {
+    let n = Sqlite.column_bytes(stmt, col)
+    if n <= 0i64 { return "" }
+    let len = n.to_u64()
+    let buf: Vec<u8> = Vec.filled<u8>(len, 0u8)
+    let got = Sqlite.column_text(stmt, col, mut buf.items.slice_mut(0u64, len))
+    let m = if got <= 0i64 {
+        0u64
+    } else {
+        let g = got.to_u64()
+        if g > len { len } else { g }
+    }
+    let view = buf.view_of()
+    std.text.from_utf8_lossy(view[0u64..m])
+}
+
+fn fr_col_text_opt(stmt: u64, col: i32) -> Option<str> needs { Sqlite } {
+    if Sqlite.column_type(stmt, col) == FR_SQLITE_NULL {
+        .None
+    } else {
+        .Some(fr_col_text(stmt, col))
+    }
+}
+
+// ---- SQL (same statements and weights as src/core/store/fts.ts) ----
+
+const FR_PORTER_RANK_PROJECT: str = "
+WITH m AS (
+  SELECT chunks.rowid AS rid, chunks.source_id AS source_id, chunks.session_id AS session_id,
+         chunks.worktree AS worktree, chunks.ord AS ord, s.created_ts AS created_ts,
+         bm25(chunks, 0, 0, 0, 0, 0, 1.0, 1.0) AS bm,
+         (chunks.rowid IN (SELECT rowid FROM chunks WHERE chunks MATCH ?7)) AS full
+  FROM chunks JOIN sources s ON s.id = chunks.source_id
+  WHERE chunks MATCH ?6
+    AND (?1 <> 'session' OR chunks.session_id = ?2)
+    AND (?1 <> 'worktree' OR chunks.worktree = ?3)
+    AND (?4 IS NULL OR s.label = ?4)
+    AND (?5 IS NULL OR s.id IN (SELECT value FROM json_each(?5)))
+    AND (?4 IS NOT NULL OR substr(s.label, -6) <> ' (raw)')
+), r AS (
+  SELECT *,
+         ROW_NUMBER() OVER (ORDER BY full DESC, bm ASC, source_id DESC, ord ASC) AS rank_a,
+         ROW_NUMBER() OVER (ORDER BY created_ts DESC, source_id DESC, ord ASC) AS rank_b
+  FROM m
+)
+SELECT rid, source_id, session_id, worktree, ord, full, 1.0 / (?8 + rank_a) + 1.0 / (?8 + rank_b) AS score
+FROM r
+ORDER BY (session_id = ?2) DESC, (worktree = ?3) DESC, full DESC, score DESC, source_id DESC, ord ASC"
+
+const FR_PORTER_RANK_BM25: str = "
+WITH m AS (
+  SELECT chunks.rowid AS rid, chunks.source_id AS source_id, chunks.session_id AS session_id,
+         chunks.worktree AS worktree, chunks.ord AS ord, s.created_ts AS created_ts,
+         bm25(chunks, 0, 0, 0, 0, 0, 1.0, 1.0) AS bm,
+         (chunks.rowid IN (SELECT rowid FROM chunks WHERE chunks MATCH ?7)) AS full
+  FROM chunks JOIN sources s ON s.id = chunks.source_id
+  WHERE chunks MATCH ?6
+    AND (?1 <> 'session' OR chunks.session_id = ?2)
+    AND (?1 <> 'worktree' OR chunks.worktree = ?3)
+    AND (?4 IS NULL OR s.label = ?4)
+    AND (?5 IS NULL OR s.id IN (SELECT value FROM json_each(?5)))
+    AND (?4 IS NOT NULL OR substr(s.label, -6) <> ' (raw)')
+)
+SELECT rid, source_id, session_id, worktree, ord, full, -bm AS score
+FROM m
+ORDER BY (session_id = ?2) DESC, (worktree = ?3) DESC, full DESC, score DESC, source_id DESC, ord ASC"
+
+const FR_TRI_RANK: str = "
+SELECT t.rowid AS rid, c.source_id AS source_id, c.session_id AS session_id, c.worktree AS worktree, c.ord AS ord
+FROM chunks_tri t JOIN chunks c ON c.rowid = t.rowid JOIN sources s ON s.id = c.source_id
+WHERE chunks_tri MATCH ?6
+  AND (?1 <> 'session' OR c.session_id = ?2)
+  AND (?1 <> 'worktree' OR c.worktree = ?3)
+  AND (?4 IS NULL OR s.label = ?4)
+  AND (?5 IS NULL OR s.id IN (SELECT value FROM json_each(?5)))
+  AND (?4 IS NOT NULL OR substr(s.label, -6) <> ' (raw)')
+ORDER BY bm25(chunks_tri, 1.0, 1.0) ASC, c.source_id DESC, c.ord ASC"
+
+const FR_PAGE_ROWS: str = "
+SELECT c.rowid AS rid, c.source_id AS source_id, c.ord AS ord, c.body AS body, s.label AS label
+FROM chunks c JOIN sources s ON s.id = c.source_id
+WHERE c.rowid IN (SELECT value FROM json_each(?1))"
+
+const FR_LIST: str = "
+WITH p AS (
+  SELECT c.rowid AS rid, c.source_id AS source_id, c.ord AS ord, s.session_id AS session_id,
+         s.worktree AS worktree, s.label AS label
+  FROM chunks c JOIN sources s ON s.id = c.source_id
+  WHERE c.source_id IN (
+    SELECT id FROM sources
+    WHERE label = ?1
+      AND (?2 <> 'session' OR session_id = ?3)
+      AND (?2 <> 'worktree' OR worktree = ?4))
+  ORDER BY (s.session_id = ?3) DESC, (s.worktree = ?4) DESC, c.source_id DESC, c.ord ASC
+  LIMIT ?5 OFFSET ?6
+)
+SELECT p.source_id AS source_id, p.label AS label, p.ord AS ord, c.body AS body, 0 AS score
+FROM p JOIN chunks c ON c.rowid = p.rid
+ORDER BY (p.session_id = ?3) DESC, (p.worktree = ?4) DESC, p.source_id DESC, p.ord ASC"
+
+const FR_TL_EVENTS: str = "
+WITH e AS (
+  SELECT seq, kind, key, path, body, created_at FROM events
+  WHERE created_at > ?5
+    AND (?1 <> 'session' OR session_id = ?2)
+    AND (?1 <> 'worktree' OR worktree = ?3)
+    AND (?4 IS NULL OR kind = ?4)
+)
+SELECT seq, kind, key, path, body, created_at FROM e
+WHERE created_at <= IFNULL((SELECT created_at FROM e ORDER BY created_at, seq LIMIT 1 OFFSET ?6), created_at)
+ORDER BY created_at ASC, seq ASC"
+
+const FR_TL_SOURCES: str = "
+WITH s AS (
+  SELECT id, label, created_ts FROM sources
+  WHERE created_ts > ?5
+    AND (?1 <> 'session' OR session_id = ?2)
+    AND (?1 <> 'worktree' OR worktree = ?3)
+    AND (?4 IS NULL OR label = ?4)
+    AND label <> ?7
+)
+SELECT id, label, created_ts FROM s
+WHERE created_ts <= IFNULL((SELECT created_ts FROM s ORDER BY created_ts, id LIMIT 1 OFFSET ?6), created_ts)
+ORDER BY created_ts ASC, id ASC"
+
+const FR_TL_FIRST_CHUNK: str = "
+SELECT source_id, body FROM chunks WHERE ord = 0 AND source_id IN (SELECT value FROM json_each(?1))"
+
+const FR_TL_MORE: str = "
+SELECT EXISTS(SELECT 1 FROM events WHERE created_at > ?5
+    AND (?1 <> 'session' OR session_id = ?2)
+    AND (?1 <> 'worktree' OR worktree = ?3)
+    AND (?4 IS NULL OR kind = ?4))
+    OR EXISTS(SELECT 1 FROM sources WHERE created_ts > ?5
+    AND (?1 <> 'session' OR session_id = ?2)
+    AND (?1 <> 'worktree' OR worktree = ?3)
+    AND (?4 IS NULL OR label = ?4)
+                 AND label <> ?6) AS more"
+
+const FR_LABEL_SERIAL: str = "
+SELECT COALESCE(MAX(CAST(substr(label, length(?1) + 1) AS INTEGER)), 0) + 1 AS n
+FROM sources WHERE session_id = ?2 AND substr(label, 1, length(?1)) = ?1"
+
+const FR_IN_SCOPE: str = "(?2 <> 'session' OR session_id = ?3) AND (?2 <> 'worktree' OR worktree = ?4)"
+
+struct FrRankRow {
+    rid: i64
+    source_id: i64
+    session_id: str
+    worktree: str
+    ord: i64
+    full: i64
+}
+
+fn fr_bind_rank_filter(
+    store: u64, stmt: u64, scope: SearchScope, session_id: str, worktree: str,
+    source: Option<str>, ids: Option<str>,
+) -> Result<(), StoreError> needs { Sqlite } {
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 1i32, fr_scope_name(scope)))?;
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 2i32, session_id.clone()))?;
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 3i32, worktree.clone()))?;
+    fr_bind_ok(stmt, bind_text_opt(store, stmt, 4i32, source))?;
+    fr_bind_ok(stmt, bind_text_opt(store, stmt, 5i32, ids))?;
+    .Ok(())
+}
+
+fn fr_run_porter(
+    store: u64, scope: SearchScope, session_id: str, worktree: str,
+    source: Option<str>, ids: Option<str>, match_text: str, all_text: str,
+) -> Result<Vec<FrRankRow>, StoreError> needs { Sqlite } {
+    let sql = if scope is .Project { FR_PORTER_RANK_PROJECT } else { FR_PORTER_RANK_BM25 }
+    let stmt = db_prepare(store, sql)?
+    fr_bind_rank_filter(store, stmt, scope, session_id.clone(), worktree.clone(), fr_opt_clone(source), fr_opt_clone(ids))?;
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 6i32, match_text))?;
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 7i32, all_text))?;
+    if scope is .Project {
+        fr_bind_ok(stmt, bind_int64_checked(store, stmt, 8i32, FR_RRF_K_INT))?;
+    }
+    let out: Vec<FrRankRow> = []
+    loop {
+        let rc = Sqlite.step(stmt)
+        if rc == FR_SQLITE_ROW {
+            out.push(FrRankRow {
+                rid: Sqlite.column_int64(stmt, 0i32),
+                source_id: Sqlite.column_int64(stmt, 1i32),
+                session_id: fr_col_text(stmt, 2i32),
+                worktree: fr_col_text(stmt, 3i32),
+                ord: Sqlite.column_int64(stmt, 4i32),
+                full: Sqlite.column_int64(stmt, 5i32),
+            })
+            continue
+        }
+        if rc == FR_SQLITE_DONE { break }
+        let e = sqlite_error(store, rc)
+        stmt_finalize(stmt)
+        return .Err(e)
+    }
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(store, frc)) }
+    .Ok(out)
+}
+
+fn fr_run_tri(
+    store: u64, scope: SearchScope, session_id: str, worktree: str,
+    source: Option<str>, ids: Option<str>, match_text: str,
+) -> Result<Vec<FrRankRow>, StoreError> needs { Sqlite } {
+    let stmt = db_prepare(store, FR_TRI_RANK)?
+    fr_bind_rank_filter(store, stmt, scope, session_id.clone(), worktree.clone(), source, ids)?;
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 6i32, match_text))?;
+    let out: Vec<FrRankRow> = []
+    loop {
+        let rc = Sqlite.step(stmt)
+        if rc == FR_SQLITE_ROW {
+            out.push(FrRankRow {
+                rid: Sqlite.column_int64(stmt, 0i32),
+                source_id: Sqlite.column_int64(stmt, 1i32),
+                session_id: fr_col_text(stmt, 2i32),
+                worktree: fr_col_text(stmt, 3i32),
+                ord: Sqlite.column_int64(stmt, 4i32),
+                full: 0i64,
+            })
+            continue
+        }
+        if rc == FR_SQLITE_DONE { break }
+        let e = sqlite_error(store, rc)
+        stmt_finalize(stmt)
+        return .Err(e)
+    }
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(store, frc)) }
+    .Ok(out)
+}
+
+// ---- typo correction ----
+
+fn fr_edit_distance(a: str, b: str, max: i64) -> i64 {
+    let ua = fr_utf16_units(a)
+    let ub = fr_utf16_units(b)
+    let la = ua.len().to_i64()
+    let lb = ub.len().to_i64()
+    let diff = if la > lb { la - lb } else { lb - la }
+    if diff > max { return max + 1i64 }
+    let mut_prev: Vec<i64> = Vec.with_capacity(lb.to_u64() + 1u64)
+    let j: i64 = 0i64
+    while j <= lb {
+        mut_prev.push(j)
+        j += 1i64
+    }
+    let mut_i: i64 = 1i64
+    while mut_i <= la {
+        let mut_cur: Vec<i64> = Vec.with_capacity(lb.to_u64() + 1u64)
+        mut_cur.push(mut_i)
+        let mut_low_r: i64 = mut_i
+        let mut_j: i64 = 1i64
+        while mut_j <= lb {
+            let v1 = mut_prev[mut_j.to_u64()] + 1i64
+            let v2 = mut_cur[(mut_j - 1i64).to_u64()] + 1i64
+            let same = if ua[(mut_i - 1i64).to_u64()] == ub[(mut_j - 1i64).to_u64()] { 0i64 } else { 1i64 }
+            let v3 = mut_prev[(mut_j - 1i64).to_u64()] + same
+            let m = if v1 < v2 { if v1 < v3 { v1 } else { v3 } } else { if v2 < v3 { v2 } else { v3 } }
+            mut_cur.push(m)
+            if m < mut_low_r { mut_low_r = m }
+            mut_j += 1i64
+        }
+        if mut_low_r > max { return max + 1i64 }
+        mut_prev = mut_cur
+        mut_i += 1i64
+    }
+    mut_prev[lb.to_u64()]
+}
+
+fn fr_exec_ok(db: u64, sql: str) -> Result<(), StoreError> needs { Sqlite } {
+    let b = std.bytes.of_str(sql)
+    let rc = Sqlite.exec(db, b.view_of())
+    if rc == 0i32 { .Ok(()) } else { .Err(sqlite_error(db, rc)) }
+}
+
+fn fr_query_stems(q: str) -> Result<Vec<str>, StoreError> needs { Sqlite } {
+    let path = std.bytes.of_str(":memory:")
+    let ebuf: Vec<u8> = Vec.filled<u8>(512u64, 0u8)
+    let mem = Sqlite.open(path.view_of(), mut ebuf.items.slice_mut(0u64, 512u64))
+    if mem == 0u64 {
+        return .Err(StoreError { kind: .Sqlite, code: 0i64, message: err_buffer_text(ebuf), found: 0i64 })
+    }
+    let ddl = "CREATE VIRTUAL TABLE q USING fts5(body, tokenize = 'porter unicode61 remove_diacritics 2'); CREATE VIRTUAL TABLE v USING fts5vocab(q, 'row');"
+    let out: Vec<str> = []
+    match fr_exec_ok(mem, ddl) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let _ = Sqlite.close(mem)
+            return .Err(e)
+        },
+    }
+    let ins = match db_prepare(mem, "INSERT INTO q(body) VALUES (?1)") {
+        .Ok(s) => s,
+        .Err(e) => {
+            let _ = Sqlite.close(mem)
+            return .Err(e)
+        },
+    }
+    let bind_r = bind_text_checked(mem, ins, 1i32, q)
+    match bind_r {
+        .Ok(_) => {}
+        .Err(e) => {
+            stmt_finalize(ins)
+            let _ = Sqlite.close(mem)
+            return .Err(e)
+        },
+    }
+    let irc = Sqlite.step(ins)
+    if irc != FR_SQLITE_DONE {
+        let e = sqlite_error(mem, irc)
+        stmt_finalize(ins)
+        let _ = Sqlite.close(mem)
+        return .Err(e)
+    }
+    let ifrc = Sqlite.finalize(ins)
+    if ifrc != 0i32 {
+        let e = sqlite_error(mem, ifrc)
+        let _ = Sqlite.close(mem)
+        return .Err(e)
+    }
+    let sel = match db_prepare(mem, "SELECT term FROM v") {
+        .Ok(s) => s,
+        .Err(e) => {
+            let _ = Sqlite.close(mem)
+            return .Err(e)
+        },
+    }
+    loop {
+        let rc = Sqlite.step(sel)
+        if rc == FR_SQLITE_ROW {
+            out.push(fr_col_text(sel, 0i32))
+            continue
+        }
+        if rc == FR_SQLITE_DONE { break }
+        let e = sqlite_error(mem, rc)
+        stmt_finalize(sel)
+        let _ = Sqlite.close(mem)
+        return .Err(e)
+    }
+    let sfrc = Sqlite.finalize(sel)
+    if sfrc != 0i32 {
+        let e = sqlite_error(mem, sfrc)
+        let _ = Sqlite.close(mem)
+        return .Err(e)
+    }
+    let _ = Sqlite.close(mem)
+    .Ok(out)
+}
+
+fn fr_typo_terms(store: u64, words: Vec<str>) -> Result<Option<Vec<str>>, StoreError> needs { Sqlite } {
+    let stems = fr_query_stems(fr_join(words, " "))?
+    if stems.len() == 0u64 { return .Ok(.None) }
+    let has = db_prepare(store, "SELECT 1 AS x FROM chunks_vocab WHERE term = ?1")?
+    let miss: Vec<bool> = []
+    let i: u64 = 0u64
+    while i < stems.len() {
+        let present = {
+            match fr_bind_ok(has, bind_text_checked(store, has, 1i32, stems[i].clone())) {
+                .Ok(_) => {}
+                .Err(e) => {
+                    return .Err(e)
+                },
+            }
+            let rc = Sqlite.step(has)
+            if rc != FR_SQLITE_ROW && rc != FR_SQLITE_DONE {
+                let e = sqlite_error(store, rc)
+                stmt_finalize(has)
+                return .Err(e)
+            }
+            let found = rc == FR_SQLITE_ROW
+            let _ = Sqlite.reset(has)
+            found
+        }
+        miss.push(present == false && fr_utf16_len(stems[i]) >= FR_TYPO_MIN_LEN)
+        i += 1u64
+    }
+    let hfrc = Sqlite.finalize(has)
+    if hfrc != 0i32 { return .Err(sqlite_error(store, hfrc)) }
+    let any_miss = {
+        let k: u64 = 0u64
+        let mut_found = false
+        while k < miss.len() {
+            if miss[k] { mut_found = true }
+            k += 1u64
+        }
+        mut_found
+    }
+    if !any_miss { return .Ok(.None) }
+    // One read covers every missing stem's length window.
+    let mut_min: i64 = -1i64
+    let mut_max: i64 = -1i64
+    let j: u64 = 0u64
+    while j < stems.len() {
+        if miss[j] {
+            let l = fr_utf16_len(stems[j]).to_i64()
+            if mut_min < 0i64 || l < mut_min { mut_min = l }
+            if mut_max < 0i64 || l > mut_max { mut_max = l }
+        }
+        j += 1u64
+    }
+    let near = db_prepare(store, "SELECT term, doc, length(term) AS n FROM chunks_vocab WHERE length(term) BETWEEN ?1 AND ?2")?
+    fr_bind_ok(near, bind_int64_checked(store, near, 1i32, mut_min - FR_TYPO_MAX_DIST))?;
+    fr_bind_ok(near, bind_int64_checked(store, near, 2i32, mut_max + FR_TYPO_MAX_DIST))?;
+    let r_terms: Vec<str> = []
+    let r_docs: Vec<i64> = []
+    let r_lens: Vec<i64> = []
+    loop {
+        let rc = Sqlite.step(near)
+        if rc == FR_SQLITE_ROW {
+            r_terms.push(fr_col_text(near, 0i32))
+            r_docs.push(Sqlite.column_int64(near, 1i32))
+            r_lens.push(Sqlite.column_int64(near, 2i32))
+            continue
+        }
+        if rc == FR_SQLITE_DONE { break }
+        let e = sqlite_error(store, rc)
+        stmt_finalize(near)
+        return .Err(e)
+    }
+    let nfrc = Sqlite.finalize(near)
+    if nfrc != 0i32 { return .Err(sqlite_error(store, nfrc)) }
+    let mut_changed = false
+    let out: Vec<str> = []
+    let si: u64 = 0u64
+    while si < stems.len() {
+        if !miss[si] {
+            out.push(stems[si].clone())
+            si += 1u64
+            continue
+        }
+        let slen = fr_utf16_len(stems[si]).to_i64()
+        let mut_best_term: Option<str> = .None
+        let mut_best_d: i64 = 0i64
+        let mut_best_doc: i64 = 0i64
+        let ri: u64 = 0u64
+        while ri < r_terms.len() {
+            let n = r_lens[ri]
+            if n >= slen - FR_TYPO_MAX_DIST && n <= slen + FR_TYPO_MAX_DIST {
+                let d = fr_edit_distance(stems[si], r_terms[ri], FR_TYPO_MAX_DIST)
+                if d <= FR_TYPO_MAX_DIST {
+                    let better = match mut_best_term {
+                        .None => true,
+                        .Some(bt) => {
+                            if d < mut_best_d {
+                                true
+                            } else if d == mut_best_d {
+                                if r_docs[ri] > mut_best_doc {
+                                    true
+                                } else if r_docs[ri] == mut_best_doc {
+                                    fr_utf16_lt(r_terms[ri], bt)
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        },
+                    }
+                    if better {
+                        mut_best_term = .Some(r_terms[ri].clone())
+                        mut_best_d = d
+                        mut_best_doc = r_docs[ri]
+                    }
+                }
+            }
+            ri += 1u64
+        }
+        match mut_best_term {
+            .Some(bt) => {
+                out.push(bt)
+                mut_changed = true
+            },
+            .None => {},
+        }
+        si += 1u64
+    }
+    if !mut_changed { return .Ok(.None) }
+    let fixed: Vec<str> = []
+    let oi: u64 = 0u64
+    while oi < out.len() {
+        let b = std.text.Builder.new()
+        b.push_str("\"")
+        let t = out[oi].clone()
+        rank_push_quoted_body(mut b, t)
+        b.push_str("\"*")
+        fixed.push(b.finish())
+        oi += 1u64
+    }
+    .Ok(.Some(fixed))
+}
+
+fn fr_trigram_match(q: str) -> str {
+    let words = blank_tokens(q)
+    let kept: Vec<str> = []
+    let wi: u64 = 0u64
+    while wi < words.len() {
+        if !rank_is_stopword(words[wi].clone()) {
+            kept.push(words[wi].clone())
+        }
+        wi += 1u64
+    }
+    let source_words = if kept.len() > 0u64 { kept } else { words.clone() }
+    let parts: Vec<str> = []
+    let seen = std.Set.new<str>()
+    let si: u64 = 0u64
+    while si < source_words.len() {
+        let w = source_words[si].clone()
+        if fr_utf16_len(w) >= 3u64 {
+            if seen.insert(w.clone()) { parts.push(w) }
+        }
+        si += 1u64
+    }
+    let whole = fr_join(words.clone(), " ")
+    if words.len() > 1u64 && fr_utf16_len(whole) >= 3u64 {
+        if seen.insert(whole.clone()) { parts.push(whole) }
+    }
+    let quoted: Vec<str> = []
+    let pi: u64 = 0u64
+    while pi < parts.len() {
+        let b = std.text.Builder.new()
+        b.push_str("\"")
+        let t = parts[pi].clone()
+        rank_push_quoted_body(mut b, t)
+        b.push_str("\"")
+        quoted.push(b.finish())
+        pi += 1u64
+    }
+    fr_join(quoted, " OR ")
+}
+
+struct FrFused {
+    row: FrRankRow
+    score: f64
+    full: i64
+    p: i64
+}
+
+fn fr_js_slice_bounds(len: i64, start: i64, end: i64) -> (i64, i64) {
+    let s = if start < 0i64 {
+        let v = len + start
+        if v < 0i64 { 0i64 } else { v }
+    } else if start > len {
+        len
+    } else {
+        start
+    }
+    let e0 = if end < 0i64 { len + end } else { end }
+    let e1 = if e0 < 0i64 { 0i64 } else if e0 > len { len } else { e0 }
+    let e = if e1 < s { s } else { e1 }
+    (s, e)
+}
+
+// Picks the source rows for one fallback pass: bound = 1.0/(k + index + 1) in list order.
+//
+// One match set for every scope filter (same as ftsQuery): porter list first, then trigram list.
+pub fn fts_query(
+    store: u64,
+    q: str,
+    scope: SearchScope,
+    worktree: str,
+    session_id: str,
+    limit: i64,
+    offset: i64,
+    source: Option<str>,
+    source_ids: Option<Vec<i64>>,
+) -> Result<Vec<Hit>, StoreError> needs { Sqlite } {
+    let terms = rank_search_terms(q)
+    if terms.len() == 0u64 { return .Ok([]) }
+    let ids: Option<str> = match source_ids {
+        .Some(v) => .Some(fr_ids_json(v)),
+        .None => .None,
+    }
+    let mut_p_list = fr_run_porter(
+        store, scope, session_id.clone(), worktree.clone(),
+        fr_opt_clone(source), fr_opt_clone(ids),
+        fr_join(terms.clone(), " OR "), fr_join(terms.clone(), " "),
+    )?
+    if mut_p_list.len() == 0u64 {
+        let plain: Vec<str> = []
+        let ti: u64 = 0u64
+        while ti < terms.len() {
+            let t = terms[ti].clone()
+            // t.slice(1, -2).replaceAll('""', '"')
+            let unquoted = t[1u64..t.len() - 2u64].clone()
+            plain.push(std.text.replace(unquoted, "\"\"", "\""))
+            ti += 1u64
+        }
+        match fr_typo_terms(store, plain)? {
+            .Some(fixed) => {
+                mut_p_list = fr_run_porter(
+                    store, scope, session_id.clone(), worktree.clone(),
+                    fr_opt_clone(source), fr_opt_clone(ids),
+                    fr_join(fixed.clone(), " OR "), fr_join(fixed.clone(), " "),
+                )?
+            },
+            .None => {},
+        }
+    }
+    let tm = fr_trigram_match(q)
+    let mut_t_list: Vec<FrRankRow> = []
+    if tm != "" {
+        mut_t_list = fr_run_tri(
+            store, scope, session_id.clone(), worktree.clone(),
+            fr_opt_clone(source), fr_opt_clone(ids), tm,
+        )?
+    }
+    // Reciprocal Rank Fusion inside each session/worktree tier; full (AND) matches stay first.
+    let fused: Vec<FrFused> = []
+    let index_of = std.Map.new<i64, u64>()
+    let pi: u64 = 0u64
+    while pi < mut_p_list.len() {
+        let r = FrRankRow {
+            rid: mut_p_list[pi].rid,
+            source_id: mut_p_list[pi].source_id,
+            session_id: mut_p_list[pi].session_id.clone(),
+            worktree: mut_p_list[pi].worktree.clone(),
+            ord: mut_p_list[pi].ord,
+            full: mut_p_list[pi].full,
+        }
+        let s = 1.0 / (FR_RRF_K + pi.to_f64() + 1.0)
+        index_of.insert(r.rid, fused.len())
+        fused.push(FrFused { row: r, score: s, full: mut_p_list[pi].full, p: pi.to_i64() })
+        pi += 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < mut_t_list.len() {
+        let rid = mut_t_list[ti].rid
+        match index_of.lookup(rid) {
+            .Some(fi) => {
+                fused[fi].score = fused[fi].score + 1.0 / (FR_RRF_K + ti.to_f64() + 1.0)
+            },
+            .None => {
+                index_of.insert(rid, fused.len())
+                let r = FrRankRow {
+                    rid,
+                    source_id: mut_t_list[ti].source_id,
+                    session_id: mut_t_list[ti].session_id.clone(),
+                    worktree: mut_t_list[ti].worktree.clone(),
+                    ord: mut_t_list[ti].ord,
+                    full: 0i64,
+                }
+                fused.push(FrFused { row: r, score: 1.0 / (FR_RRF_K + ti.to_f64() + 1.0), full: 0i64, p: 9007199254740991i64 })
+            },
+        }
+        ti += 1u64
+    }
+    let scope_session = session_id.clone()
+    let scope_worktree = worktree.clone()
+    fused.sort_by { (a: FrFused, b: FrFused) -> std.Ordering => {
+        let ta = (if a.row.session_id == scope_session { 2i64 } else { 0i64 }) + (if a.row.worktree == scope_worktree { 1i64 } else { 0i64 })
+        let tb = (if b.row.session_id == scope_session { 2i64 } else { 0i64 }) + (if b.row.worktree == scope_worktree { 1i64 } else { 0i64 })
+        if ta != tb { return tb.cmp(ta) }
+        if a.full != b.full { return b.full.cmp(a.full) }
+        if a.score != b.score { return if b.score < a.score { .Less } else { .Greater } }
+        if a.p != b.p { return a.p.cmp(b.p) }
+        if a.row.source_id != b.row.source_id { return b.row.source_id.cmp(a.row.source_id) }
+        a.row.ord.cmp(b.row.ord)
+    } }
+    let (slice_start, slice_end) = fr_js_slice_bounds(fused.len().to_i64(), offset, offset + limit)
+    let page: Vec<FrFused> = []
+    let pg_i = slice_start
+    while pg_i < slice_end {
+        page.push(FrFused {
+            row: FrRankRow {
+                rid: fused[pg_i.to_u64()].row.rid,
+                source_id: fused[pg_i.to_u64()].row.source_id,
+                session_id: fused[pg_i.to_u64()].row.session_id.clone(),
+                worktree: fused[pg_i.to_u64()].row.worktree.clone(),
+                ord: fused[pg_i.to_u64()].row.ord,
+                full: fused[pg_i.to_u64()].row.full,
+            },
+            score: fused[pg_i.to_u64()].score,
+            full: fused[pg_i.to_u64()].full,
+            p: fused[pg_i.to_u64()].p,
+        })
+        pg_i += 1i64
+    }
+    if page.len() == 0u64 { return .Ok([]) }
+    let rid_list: Vec<i64> = []
+    let pgi: u64 = 0u64
+    while pgi < page.len() {
+        rid_list.push(page[pgi].row.rid)
+        pgi += 1u64
+    }
+    let ids_json = fr_ids_json(rid_list)
+    let ps = db_prepare(store, FR_PAGE_ROWS)?
+    fr_bind_ok(ps, bind_text_checked(store, ps, 1i32, ids_json))?;
+    let page_rid: Vec<i64> = []
+    let page_source: Vec<i64> = []
+    let page_ord: Vec<i64> = []
+    let page_body: Vec<str> = []
+    let page_label: Vec<str> = []
+    loop {
+        let rc = Sqlite.step(ps)
+        if rc == FR_SQLITE_ROW {
+            page_rid.push(Sqlite.column_int64(ps, 0i32))
+            page_source.push(Sqlite.column_int64(ps, 1i32))
+            page_ord.push(Sqlite.column_int64(ps, 2i32))
+            page_body.push(fr_col_text(ps, 3i32))
+            page_label.push(fr_col_text(ps, 4i32))
+            continue
+        }
+        if rc == FR_SQLITE_DONE { break }
+        let e = sqlite_error(store, rc)
+        stmt_finalize(ps)
+        return .Err(e)
+    }
+    let pfrc = Sqlite.finalize(ps)
+    if pfrc != 0i32 { return .Err(sqlite_error(store, pfrc)) }
+    let mapped: Vec<Hit> = []
+    let hi: u64 = 0u64
+    while hi < page.len() {
+        let rid = page[hi].row.rid
+        let ri: u64 = 0u64
+        while ri < page_rid.len() {
+            if page_rid[ri] == rid {
+                mapped.push(Hit {
+                    source_id: page_source[ri],
+                    label: page_label[ri].clone(),
+                    ord: page_ord[ri],
+                    snippet: fr_highlight(page_body[ri].clone(), q, FR_SNIPPET_MAX_BYTES),
+                    score: page[hi].score,
+                    full: page[hi].full == 1i64,
+                })
+                break
+            }
+            ri += 1u64
+        }
+        hi += 1u64
+    }
+    .Ok(mapped)
+}
+
+pub fn fts_list_source(
+    store: u64,
+    source: str,
+    scope: SearchScope,
+    worktree: str,
+    session_id: str,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<Hit>, StoreError> needs { Sqlite } {
+    let stmt = db_prepare(store, FR_LIST)?
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 1i32, source))?;
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 2i32, fr_scope_name(scope)))?;
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 3i32, session_id))?;
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 4i32, worktree))?;
+    fr_bind_ok(stmt, bind_int64_checked(store, stmt, 5i32, limit))?;
+    fr_bind_ok(stmt, bind_int64_checked(store, stmt, 6i32, offset))?;
+    let out: Vec<Hit> = []
+    loop {
+        let rc = Sqlite.step(stmt)
+        if rc == FR_SQLITE_ROW {
+            out.push(Hit {
+                source_id: Sqlite.column_int64(stmt, 0i32),
+                label: fr_col_text(stmt, 1i32),
+                ord: Sqlite.column_int64(stmt, 2i32),
+                snippet: fr_highlight(fr_col_text(stmt, 3i32), "", FR_SNIPPET_MAX_BYTES),
+                score: Sqlite.column_int64(stmt, 4i32).to_f64(),
+                full: false,
+            })
+            continue
+        }
+        if rc == FR_SQLITE_DONE { break }
+        let e = sqlite_error(store, rc)
+        stmt_finalize(stmt)
+        return .Err(e)
+    }
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(store, frc)) }
+    .Ok(out)
+}
+
+fn fr_timeline_cmp(a: TimelineRow, b: TimelineRow) -> std.Ordering {
+    if a.ts != b.ts { return a.ts.cmp(b.ts) }
+    let ca: i64 = match a.seq {
+        .Some(_) => 0i64,
+        .None => match a.source_id { .Some(_) => 1i64, .None => 2i64 },
+    }
+    let cb: i64 = match b.seq {
+        .Some(_) => 0i64,
+        .None => match b.source_id { .Some(_) => 1i64, .None => 2i64 },
+    }
+    if ca != cb { return ca.cmp(cb) }
+    if ca == 0i64 {
+        let sa = match a.seq { .Some(v) => v, .None => 0i64 }
+        let sb = match b.seq { .Some(v) => v, .None => 0i64 }
+        return sa.cmp(sb)
+    }
+    if ca == 1i64 {
+        let sa = match a.source_id { .Some(v) => v, .None => 0i64 }
+        let sb = match b.source_id { .Some(v) => v, .None => 0i64 }
+        return sa.cmp(sb)
+    }
+    let pa = match a.path { .Some(v) => v, .None => "" }
+    let pb = match b.path { .Some(v) => v, .None => "" }
+    if fr_utf16_lt(pa, pb) { return .Less }
+    if fr_utf16_lt(pb, pa) { return .Greater }
+    .Equal
+}
+
+pub fn fts_query_timeline(
+    store: u64,
+    scope: SearchScope,
+    worktree: str,
+    session_id: str,
+    limit: i64,
+    after: Option<i64>,
+    source: Option<str>,
+    memory: Vec<TimelineRow>,
+) -> Result<TimelinePage, StoreError> needs { Sqlite } {
+    let from = match after {
+        .Some(v) => v,
+        .None => -1i64,
+    }
+    let off = limit - 1i64
+    let merged: Vec<TimelineRow> = []
+    // events
+    let ev = db_prepare(store, FR_TL_EVENTS)?
+    fr_bind_ok(ev, bind_text_checked(store, ev, 1i32, fr_scope_name(scope)))?;
+    fr_bind_ok(ev, bind_text_checked(store, ev, 2i32, session_id.clone()))?;
+    fr_bind_ok(ev, bind_text_checked(store, ev, 3i32, worktree.clone()))?;
+    fr_bind_ok(ev, bind_text_opt(store, ev, 4i32, fr_opt_clone(source)))?;
+    fr_bind_ok(ev, bind_int64_checked(store, ev, 5i32, from))?;
+    fr_bind_ok(ev, bind_int64_checked(store, ev, 6i32, off))?;
+    loop {
+        let rc = Sqlite.step(ev)
+        if rc == FR_SQLITE_ROW {
+            let seq = Sqlite.column_int64(ev, 0i32)
+            let kind = fr_col_text(ev, 1i32)
+            let key = fr_col_text_opt(ev, 2i32)
+            let path = fr_col_text_opt(ev, 3i32)
+            let body = fr_col_text_opt(ev, 4i32)
+            let created = Sqlite.column_int64(ev, 5i32)
+            let text = match body {
+                .Some(v) => v,
+                .None => match key {
+                    .Some(v) => v,
+                    .None => match path.clone() {
+                        .Some(v) => v,
+                        .None => "".clone(),
+                    },
+                },
+            }
+            merged.push(TimelineRow {
+                origin: .Session,
+                ts: created,
+                seq: .Some(seq),
+                source_id: .None,
+                path,
+                label: kind,
+                text,
+            })
+            continue
+        }
+        if rc == FR_SQLITE_DONE { break }
+        let e = sqlite_error(store, rc)
+        stmt_finalize(ev)
+        return .Err(e)
+    }
+    let efrc = Sqlite.finalize(ev)
+    if efrc != 0i32 { return .Err(sqlite_error(store, efrc)) }
+
+    let src = db_prepare(store, FR_TL_SOURCES)?
+    fr_bind_ok(src, bind_text_checked(store, src, 1i32, fr_scope_name(scope)))?;
+    fr_bind_ok(src, bind_text_checked(store, src, 2i32, session_id.clone()))?;
+    fr_bind_ok(src, bind_text_checked(store, src, 3i32, worktree.clone()))?;
+    fr_bind_ok(src, bind_text_opt(store, src, 4i32, fr_opt_clone(source)))?;
+    fr_bind_ok(src, bind_int64_checked(store, src, 5i32, from))?;
+    fr_bind_ok(src, bind_int64_checked(store, src, 6i32, off))?;
+    fr_bind_ok(src, bind_text_checked(store, src, 7i32, FR_DECISION_SOURCE))?;
+    let src_ids: Vec<i64> = []
+    let src_labels: Vec<str> = []
+    let src_created: Vec<i64> = []
+    loop {
+        let rc = Sqlite.step(src)
+        if rc == FR_SQLITE_ROW {
+            src_ids.push(Sqlite.column_int64(src, 0i32))
+            src_labels.push(fr_col_text(src, 1i32))
+            src_created.push(Sqlite.column_int64(src, 2i32))
+            continue
+        }
+        if rc == FR_SQLITE_DONE { break }
+        let e = sqlite_error(store, rc)
+        stmt_finalize(src)
+        return .Err(e)
+    }
+    let sfrc = Sqlite.finalize(src)
+    if sfrc != 0i32 { return .Err(sqlite_error(store, sfrc)) }
+    if src_ids.len() > 0u64 {
+        let fc = db_prepare(store, FR_TL_FIRST_CHUNK)?
+        fr_bind_ok(fc, bind_text_checked(store, fc, 1i32, fr_ids_json(src_ids.clone())))?;
+        let body_ids: Vec<i64> = []
+        let body_texts: Vec<str> = []
+        loop {
+            let rc = Sqlite.step(fc)
+            if rc == FR_SQLITE_ROW {
+                body_ids.push(Sqlite.column_int64(fc, 0i32))
+                body_texts.push(fr_col_text(fc, 1i32))
+                continue
+            }
+            if rc == FR_SQLITE_DONE { break }
+            let e = sqlite_error(store, rc)
+            stmt_finalize(fc)
+            return .Err(e)
+        }
+        let fcfrc = Sqlite.finalize(fc)
+        if fcfrc != 0i32 { return .Err(sqlite_error(store, fcfrc)) }
+        let si: u64 = 0u64
+        while si < src_ids.len() {
+            let id = src_ids[si]
+            let mut_text = "".clone()
+            let bi: u64 = 0u64
+            while bi < body_ids.len() {
+                if body_ids[bi] == id {
+                    mut_text = body_texts[bi].clone()
+                    break
+                }
+                bi += 1u64
+            }
+            merged.push(TimelineRow {
+                origin: .Content,
+                ts: src_created[si],
+                seq: .None,
+                source_id: .Some(id),
+                path: .None,
+                label: src_labels[si].clone(),
+                text: mut_text,
+            })
+            si += 1u64
+        }
+    }
+
+    let mi: u64 = 0u64
+    while mi < memory.len() {
+        let m = memory[mi]
+        let keep = m.ts > from && (match source {
+            .None => true,
+            .Some(s) => m.label == s || "${FR_MEMORY_LABEL_PREFIX}${m.label}" == s,
+        })
+        if keep {
+            merged.push(TimelineRow {
+                origin: m.origin,
+                ts: m.ts,
+                seq: m.seq,
+                source_id: m.source_id,
+                path: fr_opt_clone(m.path),
+                label: m.label.clone(),
+                text: m.text.clone(),
+            })
+        }
+        mi += 1u64
+    }
+
+    merged.sort_by { (a: TimelineRow, b: TimelineRow) -> std.Ordering => fr_timeline_cmp(a, b) }
+    let mut_end = if limit < merged.len().to_i64() { limit } else { merged.len().to_i64() }
+    if mut_end < 0i64 { mut_end = 0i64 }
+    if mut_end > 0i64 {
+        let last = merged[(mut_end - 1i64).to_u64()].ts
+        while mut_end < merged.len().to_i64() && merged[mut_end.to_u64()].ts == last {
+            mut_end += 1i64
+        }
+    }
+    let rows: Vec<TimelineRow> = []
+    let ri: i64 = 0i64
+    while ri < mut_end {
+        let r = merged[ri.to_u64()]
+        rows.push(TimelineRow {
+            origin: r.origin,
+            ts: r.ts,
+            seq: r.seq,
+            source_id: r.source_id,
+            path: fr_opt_clone(r.path),
+            label: r.label.clone(),
+            text: r.text.clone(),
+        })
+        ri += 1i64
+    }
+    if rows.len() == 0u64 { return .Ok(TimelinePage { rows, more: false }) }
+    if merged.len().to_i64() > mut_end { return .Ok(TimelinePage { rows, more: true }) }
+    let more_stmt = db_prepare(store, FR_TL_MORE)?
+    fr_bind_ok(more_stmt, bind_text_checked(store, more_stmt, 1i32, fr_scope_name(scope)))?;
+    fr_bind_ok(more_stmt, bind_text_checked(store, more_stmt, 2i32, session_id))?;
+    fr_bind_ok(more_stmt, bind_text_checked(store, more_stmt, 3i32, worktree))?;
+    fr_bind_ok(more_stmt, bind_text_opt(store, more_stmt, 4i32, source))?;
+    fr_bind_ok(more_stmt, bind_int64_checked(store, more_stmt, 5i32, rows[rows.len() - 1u64].ts))?;
+    fr_bind_ok(more_stmt, bind_text_checked(store, more_stmt, 6i32, FR_DECISION_SOURCE))?;
+    let rc = Sqlite.step(more_stmt)
+    if rc != FR_SQLITE_ROW {
+        let e = sqlite_error(store, rc)
+        stmt_finalize(more_stmt)
+        return .Err(e)
+    }
+    let more_val = Sqlite.column_int64(more_stmt, 0i32)
+    let mfrc = Sqlite.finalize(more_stmt)
+    if mfrc != 0i32 { return .Err(sqlite_error(store, mfrc)) }
+    .Ok(TimelinePage { rows, more: more_val == 1i64 })
+}
+
+// ---- source handles, labels and picking ----
+
+fn fr_base36(n: i64) -> str {
+    let v: i64 = if n < 0i64 { 0i64 } else { n }
+    if v == 0i64 { return "0".clone() }
+    let rev = std.bytes.Bytes.new()
+    let x: i64 = v
+    while x > 0i64 {
+        let d = (x % 36i64).to_u64()
+        rev.push_byte(FR_BASE36.byte(d))
+        x = x / 36i64
+    }
+    let out = std.bytes.Bytes.new()
+    let len = rev.len()
+    let i: u64 = 0u64
+    while i < len {
+        out.push_byte(rev.byte(len - 1u64 - i))
+        i += 1u64
+    }
+    out.to_str() ?? "0"
+}
+
+pub fn source_handle(id: i64) -> str {
+    "s${fr_base36(id)}"
+}
+
+pub fn parse_source_handle(s: str) -> Option<i64> {
+    if !s.starts_with("s") { return .None }
+    let n = s.len()
+    if n <= 1u64 || n > 1u64 + FR_SOURCE_HANDLE_MAX_DIGITS { return .None }
+    let mut_v: i64 = 0i64
+    let i: u64 = 1u64
+    while i < n {
+        let c = s.byte(i)
+        let d: i64 = if c >= '0' && c <= '9' {
+            (c - '0').to_i64()
+        } else if c >= 'a' && c <= 'z' {
+            (c - 'a').to_i64() + 10i64
+        } else {
+            return .None
+        }
+        mut_v = mut_v * 36i64 + d
+        i += 1u64
+    }
+    if mut_v > 0i64 && source_handle(mut_v) == s { .Some(mut_v) } else { .None }
+}
+
+pub fn path_label(p: str) -> str {
+    if p.contains("\\") { std.text.replace(p, "\\", "/") } else { p.clone() }
+}
+
+fn fr_label_stored(store: u64, label: str, w: PickScope) -> Result<bool, StoreError> needs { Sqlite } {
+    let sql = "SELECT 1 AS x FROM sources WHERE label = ?1 AND (?2 <> 'session' OR session_id = ?3) AND (?2 <> 'worktree' OR worktree = ?4) LIMIT 1"
+    let stmt = db_prepare(store, sql)?
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 1i32, label))?;
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 2i32, fr_scope_name(w.scope)))?;
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 3i32, w.session_id))?;
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 4i32, w.worktree))?;
+    let rc = Sqlite.step(stmt)
+    if rc != FR_SQLITE_ROW && rc != FR_SQLITE_DONE {
+        let e = sqlite_error(store, rc)
+        stmt_finalize(stmt)
+        return .Err(e)
+    }
+    let found = rc == FR_SQLITE_ROW
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(store, frc)) }
+    .Ok(found)
+}
+
+pub fn stored_label(store: u64, source: str, w: PickScope) -> Result<str, StoreError> needs { Sqlite } {
+    if fr_label_stored(store, source.clone(), w.clone())? { return .Ok(source.clone()) }
+    let canon = path_label(source.clone())
+    if canon != source && fr_label_stored(store, canon.clone(), w)? {
+        return .Ok(canon)
+    }
+    .Ok(source.clone())
+}
+
+fn fr_newest_id(store: u64, label: str, w: PickScope) -> Result<Option<i64>, StoreError> needs { Sqlite } {
+    let sql = "SELECT id FROM sources WHERE label = ?1 AND (?2 <> 'session' OR session_id = ?3) AND (?2 <> 'worktree' OR worktree = ?4) ORDER BY id DESC LIMIT 1"
+    let stmt = db_prepare(store, sql)?
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 1i32, label))?;
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 2i32, fr_scope_name(w.scope)))?;
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 3i32, w.session_id))?;
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 4i32, w.worktree))?;
+    let rc = Sqlite.step(stmt)
+    if rc != FR_SQLITE_ROW && rc != FR_SQLITE_DONE {
+        let e = sqlite_error(store, rc)
+        stmt_finalize(stmt)
+        return .Err(e)
+    }
+    let out: Option<i64> = if rc == FR_SQLITE_ROW { .Some(Sqlite.column_int64(stmt, 0i32)) } else { .None }
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(store, frc)) }
+    .Ok(out)
+}
+
+fn fr_label_of_id(store: u64, id: i64, w: PickScope) -> Result<Option<str>, StoreError> needs { Sqlite } {
+    let sql = "SELECT label FROM sources WHERE id = ?1 AND (?2 <> 'session' OR session_id = ?3) AND (?2 <> 'worktree' OR worktree = ?4)"
+    let stmt = db_prepare(store, sql)?
+    fr_bind_ok(stmt, bind_int64_checked(store, stmt, 1i32, id))?;
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 2i32, fr_scope_name(w.scope)))?;
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 3i32, w.session_id))?;
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 4i32, w.worktree))?;
+    let rc = Sqlite.step(stmt)
+    if rc != FR_SQLITE_ROW && rc != FR_SQLITE_DONE {
+        let e = sqlite_error(store, rc)
+        stmt_finalize(stmt)
+        return .Err(e)
+    }
+    let out: Option<str> = if rc == FR_SQLITE_ROW { .Some(fr_col_text(stmt, 0i32)) } else { .None }
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(store, frc)) }
+    .Ok(out)
+}
+
+fn fr_pick_in(store: u64, source: str, suffix: bool, w: PickScope) -> Result<SourcePick, StoreError> needs { Sqlite } {
+    let named = stored_label(store, source.clone(), w.clone())?
+    let id = parse_source_handle(source.clone())
+    let own = fr_newest_id(store, named.clone(), w.clone())?
+    match own {
+        .Some(own_id) => {
+            let mut_other: Option<SourceOther> = .None
+            match id {
+                .Some(handle_id) => {
+                    if handle_id != own_id {
+                        match fr_label_of_id(store, handle_id, fr_every_row())? {
+                            .Some(other_label) => {
+                                if other_label != named {
+                                    mut_other = .Some(SourceOther { id: handle_id, label: other_label })
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                },
+                .None => {},
+            }
+            return .Ok(SourcePick { label: named, id: .Some(own_id), via: .Label, other: mut_other })
+        },
+        .None => {},
+    }
+    match id {
+        .Some(handle_id) => {
+            match fr_label_of_id(store, handle_id, w.clone())? {
+                .Some(label) => return .Ok(SourcePick { label, id: .Some(handle_id), via: .Handle, other: .None }),
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    if suffix {
+        let prefix = "${named}${FR_LABEL_SUFFIX_SEP}"
+        let n_len = fr_utf16_len(prefix).to_i64()
+        let sql = "SELECT id, label FROM sources WHERE substr(label, 1, ?1) = ?2 AND (?3 <> 'session' OR session_id = ?4) AND (?3 <> 'worktree' OR worktree = ?5) ORDER BY id DESC"
+        let stmt = db_prepare(store, sql)?
+        fr_bind_ok(stmt, bind_int64_checked(store, stmt, 1i32, n_len))?;
+        fr_bind_ok(stmt, bind_text_checked(store, stmt, 2i32, prefix))?;
+        fr_bind_ok(stmt, bind_text_checked(store, stmt, 3i32, fr_scope_name(w.scope)))?;
+        fr_bind_ok(stmt, bind_text_checked(store, stmt, 4i32, w.session_id.clone()))?;
+        fr_bind_ok(stmt, bind_text_checked(store, stmt, 5i32, w.worktree.clone()))?;
+        let row_ids: Vec<i64> = []
+        let row_labels: Vec<str> = []
+        loop {
+            let rc = Sqlite.step(stmt)
+            if rc == FR_SQLITE_ROW {
+                row_ids.push(Sqlite.column_int64(stmt, 0i32))
+                row_labels.push(fr_col_text(stmt, 1i32))
+                continue
+            }
+            if rc == FR_SQLITE_DONE { break }
+            let e = sqlite_error(store, rc)
+            stmt_finalize(stmt)
+            return .Err(e)
+        }
+        let frc = Sqlite.finalize(stmt)
+        if frc != 0i32 { return .Err(sqlite_error(store, frc)) }
+        let named_u16 = fr_utf16_len(named.clone())
+        let ri: u64 = 0u64
+        while ri < row_labels.len() {
+            let label = row_labels[ri].clone()
+            // lastIndexOf("#") === named.length in JS UTF-16 units
+            let last_hash = fr_last_byte_index(label.clone(), '#')
+            match last_hash {
+                .Some(bpos) => {
+                    let prefix_part = label[0u64..bpos].clone()
+                    if fr_utf16_len(prefix_part) == named_u16 {
+                        return .Ok(SourcePick { label, id: .Some(row_ids[ri]), via: .Suffix, other: .None })
+                    }
+                },
+                .None => {},
+            }
+            ri += 1u64
+        }
+    }
+    .Ok(SourcePick { label: source.clone(), id: .None, via: .None, other: .None })
+}
+
+fn fr_last_byte_index(s: str, ch: u8) -> Option<u64> {
+    let n = s.len()
+    if n == 0u64 { return .None }
+    let mut_i = n - 1u64
+    loop {
+        if s.byte(mut_i) == ch { return .Some(mut_i) }
+        if mut_i == 0u64 { break }
+        mut_i -= 1u64
+    }
+    .None
+}
+
+pub fn pick_source(store: u64, source: str, suffix: bool, w: PickScope) -> Result<SourcePick, StoreError> needs { Sqlite } {
+    if !(w.scope is .Project) {
+        let here = fr_pick_in(store, source.clone(), suffix, w)?
+        if !(here.via is .None) { return .Ok(here) }
+    }
+    fr_pick_in(store, source, suffix, fr_every_row())
+}
+
+pub fn resolve_source_label(store: u64, source: str) -> Result<str, StoreError> needs { Sqlite } {
+    let pick = pick_source(store, source, true, fr_every_row())?
+    .Ok(pick.label)
+}
+
+pub fn collision_line(value: str, pick: SourcePick) -> Option<str> {
+    match pick.other {
+        .None => .None,
+        .Some(other) => match pick.id {
+            .None => .None,
+            .Some(pid) => {
+                let b = std.text.Builder.new()
+                b.push_str("Source ")
+                b.push_str(quote_json(value))
+                b.push_str(": used the label ")
+                b.push_str(fr_shown_label(pick.label.clone(), .None))
+                b.push_str(" (")
+                b.push_str(source_handle(pid))
+                b.push_str("); handle ")
+                b.push_str(source_handle(other.id))
+                b.push_str(" is ")
+                b.push_str(fr_shown_label(other.label.clone(), .None))
+                if is_long_label(other.label.clone()) {
+                    b.push_str(", search it by its full label.")
+                } else {
+                    b.push_str(", search it with source:")
+                    b.push_str(quote_json(other.label.clone()))
+                    b.push_str(".")
+                }
+                .Some(b.finish())
+            },
+        },
+    }
+}
+
+pub fn label_page(label: str, offset: i64, max: i64) -> LabelPage {
+    let len = label.len().to_i64()
+    let mut_start = if offset < len { offset } else { len }
+    let mut_end_scan = mut_start
+    if offset >= 0i64 {
+        while mut_start < len && (label.byte(mut_start.to_u64()) & 0xc0u8) == 0x80u8 {
+            mut_start += 1i64
+        }
+        let mut_e = mut_start + max
+        if mut_e > len { mut_e = len }
+        if mut_e < 0i64 { mut_e = 0i64 }
+        mut_end_scan = mut_e
+        while mut_end_scan < len && mut_end_scan > mut_start && (label.byte(mut_end_scan.to_u64()) & 0xc0u8) == 0x80u8 {
+            mut_end_scan -= 1i64
+        }
+    } else {
+        // Buffer.from(label) start/end semantics for a negative offset.
+        let s = if len + offset < 0i64 { 0i64 } else { len + offset }
+        let e0 = s + max
+        let e = if e0 < 0i64 { 0i64 } else if e0 > len { len } else { e0 }
+        let out_text = if e > s { label[s.to_u64()..e.to_u64()].clone() } else { "".clone() }
+        return LabelPage { text: out_text, next: if e < len { .Some(e) } else { .None }, total: len }
+    }
+    let mut_end = mut_end_scan
+    if mut_end < mut_start { mut_end = mut_start }
+    let text = if mut_end > mut_start { label[mut_start.to_u64()..mut_end.to_u64()].clone() } else { "".clone() }
+    LabelPage { text, next: if mut_end < len { .Some(mut_end) } else { .None }, total: len }
+}
+
+pub fn group_digits(n: i64) -> str {
+    let s = std.text.show(n)
+    let len = s.len()
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < len {
+        if i > 0u64 && (len - i) % 3u64 == 0u64 {
+            out.push_byte(',')
+        }
+        out.push_byte(s.byte(i))
+        i += 1u64
+    }
+    out.to_str() ?? s
+}
+
+pub fn head_bytes(s: str, max: i64) -> str {
+    let n = s.len()
+    let i: u64 = 0u64
+    let used: i64 = 0i64
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        let cplen = d.len.to_i64()
+        if used + cplen > max { break }
+        used = used + cplen
+        i += d.len
+    }
+    if i >= n { s.clone() } else { s[0u64..i].clone() }
+}
+
+pub fn is_long_label(label: str) -> bool {
+    label.len().to_i64() > FR_ECHO_MAX_BYTES
+}
+
+fn fr_label_preview(label: str) -> str {
+    let bytes = label.len().to_i64()
+    let head = head_bytes(label, FR_LABEL_PREVIEW_BYTES)
+    "label (${group_digits(bytes)} B): ${head}\u{2026}"
+}
+
+fn fr_shown_label(label: str, id: Option<i64>) -> str {
+    if !is_long_label(label.clone()) {
+        return label.clone()
+    }
+    let handle = match id {
+        .Some(v) => "${source_handle(v)} ",
+        .None => "",
+    }
+    "${handle}[${fr_label_preview(label)}]"
+}
+
+pub fn indexed_label_line(label: str, id: i64) -> str {
+    if !is_long_label(label.clone()) {
+        return "Label: ${label}"
+    }
+    let bytes = label.len().to_i64()
+    let head = head_bytes(label, FR_LABEL_PREVIEW_BYTES)
+    "Its label (${group_digits(bytes)} B): ${head}\u{2026}; ctx_search({queries:[], source:${quote_json(source_handle(id))}}) reads it whole."
+}
+
+pub fn source_arg(label: str, id: Option<i64>) -> str {
+    match id {
+        .Some(v) => if is_long_label(label.clone()) { source_handle(v) } else { label.clone() },
+        .None => label.clone(),
+    }
+}
+
+pub fn source_card_row(store: u64, id: i64) -> Result<Option<SourceCardRow>, StoreError> needs { Sqlite } {
+    let stmt = db_prepare(store, "SELECT label, bytes_total, chunk_count, kind FROM sources WHERE id = ?1")?
+    fr_bind_ok(stmt, bind_int64_checked(store, stmt, 1i32, id))?;
+    let rc = Sqlite.step(stmt)
+    if rc != FR_SQLITE_ROW && rc != FR_SQLITE_DONE {
+        let e = sqlite_error(store, rc)
+        stmt_finalize(stmt)
+        return .Err(e)
+    }
+    let out: Option<SourceCardRow> = if rc == FR_SQLITE_ROW {
+        .Some(SourceCardRow {
+            label: fr_col_text(stmt, 0i32),
+            bytes: Sqlite.column_int64(stmt, 1i32),
+            chunks: Sqlite.column_int64(stmt, 2i32),
+            kind: fr_col_text(stmt, 3i32),
+        })
+    } else { .None }
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(store, frc)) }
+    .Ok(out)
+}
+
+pub fn list_session_sources(store: u64, session_id: str, limit: i64) -> Result<Vec<SessionSource>, StoreError> needs { Sqlite } {
+    let stmt = db_prepare(store, "SELECT id, label, bytes_total FROM sources WHERE session_id = ?1 ORDER BY id DESC LIMIT ?2")?
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 1i32, session_id))?;
+    fr_bind_ok(stmt, bind_int64_checked(store, stmt, 2i32, limit))?;
+    let out: Vec<SessionSource> = []
+    loop {
+        let rc = Sqlite.step(stmt)
+        if rc == FR_SQLITE_ROW {
+            out.push(SessionSource {
+                id: Sqlite.column_int64(stmt, 0i32),
+                label: fr_col_text(stmt, 1i32),
+                bytes: Sqlite.column_int64(stmt, 2i32),
+            })
+            continue
+        }
+        if rc == FR_SQLITE_DONE { break }
+        let e = sqlite_error(store, rc)
+        stmt_finalize(stmt)
+        return .Err(e)
+    }
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(store, frc)) }
+    .Ok(out)
+}
+
+pub fn next_label_serial(store: u64, session_id: str, prefix: str) -> Result<i64, StoreError> needs { Sqlite } {
+    let stmt = db_prepare(store, FR_LABEL_SERIAL)?
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 1i32, prefix))?;
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 2i32, session_id))?;
+    let rc = Sqlite.step(stmt)
+    if rc != FR_SQLITE_ROW {
+        let e = sqlite_error(store, rc)
+        stmt_finalize(stmt)
+        return .Err(e)
+    }
+    let n = Sqlite.column_int64(stmt, 0i32)
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(store, frc)) }
+    .Ok(n)
+}
+
+pub fn read_max_source_id(store: u64) -> Result<i64, StoreError> needs { Sqlite } {
+    let stmt = db_prepare(store, "SELECT COALESCE(MAX(id), 0) AS n FROM sources")?
+    let rc = Sqlite.step(stmt)
+    if rc != FR_SQLITE_ROW {
+        let e = sqlite_error(store, rc)
+        stmt_finalize(stmt)
+        return .Err(e)
+    }
+    let n = Sqlite.column_int64(stmt, 0i32)
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(store, frc)) }
+    .Ok(n)
+}
+
+pub fn recall_query_text(prompt: str) -> str {
+    let kept: Vec<str> = []
+    let kept_seen = std.Set.new<str>()
+    let all: Vec<str> = []
+    let all_seen = std.Set.new<str>()
+    let n = prompt.len()
+    let i: u64 = 0u64
+    let mut_cur_start: i64 = -1i64
+    let mut_cur_end: u64 = 0u64
+    while i < n {
+        if kept.len() >= FR_RECALL_QUERY_MAX_TERMS { break }
+        let d = std.text.decode_char(prompt, i)
+        let is_sep = rank_is_blank(d.c)
+        if is_sep {
+            if mut_cur_start >= 0i64 {
+                let w = prompt[mut_cur_start.to_u64()..mut_cur_end].clone()
+                if all.len() < FR_RECALL_QUERY_MAX_TERMS {
+                    if all_seen.insert(w.clone()) { all.push(w.clone()) }
+                }
+                if !rank_is_stopword(w.clone()) {
+                    if kept_seen.insert(w.clone()) { kept.push(w) }
+                }
+                mut_cur_start = -1i64
+            }
+        } else {
+            if mut_cur_start < 0i64 { mut_cur_start = i.to_i64() }
+            mut_cur_end = i + d.len
+        }
+        i += d.len
+    }
+    if mut_cur_start >= 0i64 && kept.len() < FR_RECALL_QUERY_MAX_TERMS {
+        let w = prompt[mut_cur_start.to_u64()..mut_cur_end].clone()
+        if all.len() < FR_RECALL_QUERY_MAX_TERMS {
+            if all_seen.insert(w.clone()) { all.push(w.clone()) }
+        }
+        if !rank_is_stopword(w.clone()) {
+            if kept_seen.insert(w.clone()) { kept.push(w) }
+        }
+    }
+    if kept.len() > 0u64 { fr_join(kept, " ") } else { fr_join(all, " ") }
+}
+
+fn fr_unit_in_span(id: i64, los: Vec<i64>, his: Vec<i64>) -> bool {
+    let mut_a: i64 = 0i64
+    let mut_b: i64 = los.len().to_i64() - 1i64
+    while mut_a <= mut_b {
+        let m = (mut_a + mut_b) >> 1i64
+        if id < los[m.to_u64()] {
+            mut_b = m - 1i64
+        } else if id > his[m.to_u64()] {
+            mut_a = m + 1i64
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+pub fn query_units(
+    store: u64,
+    session_id: str,
+    q: str,
+    limit: i64,
+    max_source_id: i64,
+) -> Result<Vec<UnitCandidate>, StoreError> needs { Sqlite } {
+    let terms = rank_search_terms(q)
+    let match_text = fr_join(terms, " OR ")
+    if match_text == "" || session_id == "" { return .Ok([]) }
+    if limit <= 0i64 { return .Ok([]) }
+    let spans = db_prepare(store, "SELECT unit_lo AS lo, unit_hi AS hi FROM sources WHERE session_id = ?1 AND id <= ?2 AND unit_lo IS NOT NULL ORDER BY unit_lo")?
+    fr_bind_ok(spans, bind_text_checked(store, spans, 1i32, session_id.clone()))?;
+    fr_bind_ok(spans, bind_int64_checked(store, spans, 2i32, max_source_id))?;
+    let los: Vec<i64> = []
+    let his: Vec<i64> = []
+    loop {
+        let rc = Sqlite.step(spans)
+        if rc == FR_SQLITE_ROW {
+            let lo = Sqlite.column_int64(spans, 0i32)
+            let hi = Sqlite.column_int64(spans, 1i32)
+            let end = his.len()
+            if end > 0u64 && lo <= his[end - 1u64] + 1i64 {
+                let prev = his[end - 1u64]
+                his[end - 1u64] = if prev > hi { prev } else { hi }
+            } else {
+                los.push(lo)
+                his.push(hi)
+            }
+            continue
+        }
+        if rc == FR_SQLITE_DONE { break }
+        let e = sqlite_error(store, rc)
+        stmt_finalize(spans)
+        return .Err(e)
+    }
+    let spfrc = Sqlite.finalize(spans)
+    if spfrc != 0i32 { return .Err(sqlite_error(store, spfrc)) }
+    if los.len() == 0u64 { return .Ok([]) }
+    let rank_sql = "SELECT rowid AS id, -bm25(line_units) AS score FROM line_units WHERE line_units MATCH ?1 AND rowid BETWEEN ?2 AND ?3 ORDER BY bm25(line_units) LIMIT ?4"
+    let unit_sql = "SELECT source_id, session_id, ord, body FROM line_units WHERE rowid = ?1"
+    let label_sql = "SELECT label FROM sources WHERE id = ?1"
+    let labels = std.Map.new<i64, str>()
+    let read_cache = std.Map.new<i64, Option<UnitCandidate>>()
+    let mut_window = limit * 2i64
+    loop {
+        let rank = db_prepare(store, rank_sql)?
+        fr_bind_ok(rank, bind_text_checked(store, rank, 1i32, match_text.clone()))?;
+        fr_bind_ok(rank, bind_int64_checked(store, rank, 2i32, los[0u64]))?;
+        fr_bind_ok(rank, bind_int64_checked(store, rank, 3i32, his[his.len() - 1u64]))?;
+        fr_bind_ok(rank, bind_int64_checked(store, rank, 4i32, mut_window))?;
+        let ranked_ids: Vec<i64> = []
+        let ranked_scores: Vec<f64> = []
+        loop {
+            let rc = Sqlite.step(rank)
+            if rc == FR_SQLITE_ROW {
+                ranked_ids.push(Sqlite.column_int64(rank, 0i32))
+                ranked_scores.push(Sqlite.column_double(rank, 1i32))
+                continue
+            }
+            if rc == FR_SQLITE_DONE { break }
+            let e = sqlite_error(store, rc)
+            stmt_finalize(rank)
+            return .Err(e)
+        }
+        let rfrc = Sqlite.finalize(rank)
+        if rfrc != 0i32 { return .Err(sqlite_error(store, rfrc)) }
+        let out: Vec<UnitCandidate> = []
+        let ri: u64 = 0u64
+        while ri < ranked_ids.len() {
+            let id = ranked_ids[ri]
+            if fr_unit_in_span(id, los.clone(), his.clone()) {
+                let hit_cache = read_cache.lookup(id)
+                let mut_have: bool = false
+                let mut_u: Option<UnitCandidate> = .None
+                match hit_cache {
+                    .Some(u) => {
+                        mut_have = true
+                        mut_u = u
+                    },
+                    .None => {},
+                }
+                if !mut_have {
+                    let urow = db_prepare(store, unit_sql)?
+                    fr_bind_ok(urow, bind_int64_checked(store, urow, 1i32, id))?;
+                    let urc = Sqlite.step(urow)
+                    if urc != FR_SQLITE_ROW && urc != FR_SQLITE_DONE {
+                        let e = sqlite_error(store, urc)
+                        stmt_finalize(urow)
+                        return .Err(e)
+                    }
+                    let loaded: Option<UnitCandidate> = if urc == FR_SQLITE_ROW {
+                        let sid = Sqlite.column_int64(urow, 0i32)
+                        let row_session = fr_col_text(urow, 1i32)
+                        let ord = Sqlite.column_int64(urow, 2i32)
+                        let body = fr_col_text(urow, 3i32)
+                        let ufrc = Sqlite.finalize(urow)
+                        if ufrc != 0i32 { return .Err(sqlite_error(store, ufrc)) }
+                        if row_session != session_id || sid > max_source_id {
+                            .None
+                        } else {
+                            let mut_label = "".clone()
+                            let mut_got = false
+                            match labels.lookup(sid) {
+                                .Some(l) => {
+                                    mut_label = l.clone()
+                                    mut_got = true
+                                },
+                                .None => {},
+                            }
+                            if !mut_got {
+                                let lstmt = db_prepare(store, label_sql)?
+                                fr_bind_ok(lstmt, bind_int64_checked(store, lstmt, 1i32, sid))?;
+                                let lrc = Sqlite.step(lstmt)
+                                if lrc != FR_SQLITE_ROW && lrc != FR_SQLITE_DONE {
+                                    let e = sqlite_error(store, lrc)
+                                    stmt_finalize(lstmt)
+                                    return .Err(e)
+                                }
+                                if lrc == FR_SQLITE_ROW {
+                                    mut_label = fr_col_text(lstmt, 0i32)
+                                }
+                                let lfrc = Sqlite.finalize(lstmt)
+                                if lfrc != 0i32 { return .Err(sqlite_error(store, lfrc)) }
+                                labels.insert(sid, mut_label.clone())
+                            }
+                            .Some(UnitCandidate { source_id: sid, ord, label: mut_label, body, score: ranked_scores[ri] })
+                        }
+                    } else {
+                        let ufrc = Sqlite.finalize(urow)
+                        if ufrc != 0i32 { return .Err(sqlite_error(store, ufrc)) }
+                        .None
+                    }
+                    match loaded {
+                        .Some(u) => {
+                            read_cache.insert(id, .Some(UnitCandidate {
+                                source_id: u.source_id,
+                                ord: u.ord,
+                                label: u.label.clone(),
+                                body: u.body.clone(),
+                                score: u.score,
+                            }))
+                            mut_u = .Some(u)
+                        },
+                        .None => {
+                            read_cache.insert(id, .None)
+                            mut_u = .None
+                        },
+                    }
+                }
+                match mut_u {
+                    .Some(u) => {
+                        out.push(UnitCandidate {
+                            source_id: u.source_id,
+                            ord: u.ord,
+                            label: u.label,
+                            body: u.body,
+                            score: u.score,
+                        })
+                        if out.len() >= limit.to_u64() { return .Ok(out) }
+                    },
+                    .None => {},
+                }
+            }
+            ri += 1u64
+        }
+        if ranked_ids.len() < mut_window.to_u64() { return .Ok(out) }
+        mut_window = mut_window * 4i64
+    }
+}
+
+// ---- snippet (src/core/store/snippet.ts) ----
+
+struct FrTerm {
+    text: str
+    weight: f64
+    symbol: bool
+}
+
+@derive(Copy)
+struct FrBlock {
+    first: u64
+    last: u64
+    code: bool
+    close: i64
+}
+
+fn fr_is_alnum(c: u32) -> bool {
+    (c >= 48u32 && c <= 57u32) || (c >= 97u32 && c <= 122u32) || (c >= 65u32 && c <= 90u32) || c > 127u32
+}
+
+fn fr_is_upper(c: u32) -> bool {
+    c >= 65u32 && c <= 90u32
+}
+
+fn fr_is_lower_or_digit(c: u32) -> bool {
+    (c >= 97u32 && c <= 122u32) || (c >= 48u32 && c <= 57u32)
+}
+
+fn fr_ident_parts(w: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let mut_cur: i64 = -1i64
+    let mut_prev: u32 = 0u32
+    let n = w.len()
+    let i: u64 = 0u64
+    while i < n {
+        let d = std.text.decode_char(w, i)
+        let c = d.c
+        if !fr_is_alnum(c) {
+            if mut_cur >= 0i64 {
+                parts.push(w[mut_cur.to_u64()..i].clone())
+                mut_cur = -1i64
+            }
+        } else {
+            if mut_cur >= 0i64 && fr_is_upper(c) && fr_is_lower_or_digit(mut_prev) {
+                parts.push(w[mut_cur.to_u64()..i].clone())
+                mut_cur = i.to_i64()
+            } else if mut_cur < 0i64 {
+                mut_cur = i.to_i64()
+            }
+        }
+        mut_prev = fr_char_u32(c)
+        i += d.len
+    }
+    if mut_cur >= 0i64 {
+        parts.push(w[mut_cur.to_u64()..n].clone())
+    }
+    parts
+}
+
+fn fr_term_add(mut out: Vec<FrTerm>, text: str, weight: f64, symbol: bool) {
+    if text == "" { return }
+    let i: u64 = 0u64
+    while i < out.len() {
+        if out[i].text == text {
+            if out[i].weight < weight {
+                out[i].weight = weight
+                out[i].symbol = symbol
+            }
+            return
+        }
+        i += 1u64
+    }
+    out.push(FrTerm { text: text.clone(), weight, symbol })
+}
+
+pub fn snippet_terms(words: Vec<str>) -> Vec<FrTerm> {
+    let out: Vec<FrTerm> = []
+    let wi: u64 = 0u64
+    while wi < words.len() {
+        let raw = words[wi].clone()
+        let n = raw.len()
+        let mut_a: i64 = -1i64
+        let mut_b: i64 = -1i64
+        let i: u64 = 0u64
+        while i < n {
+            let d = std.text.decode_char(raw, i)
+            if fr_is_alnum(d.c) {
+                if mut_a < 0i64 { mut_a = i.to_i64() }
+                mut_b = (i + d.len).to_i64()
+            }
+            i += d.len
+        }
+        if mut_a < 0i64 { wi += 1u64; continue }
+        let w = raw[mut_a.to_u64()..mut_b.to_u64()].clone()
+        let parts = fr_ident_parts(w.clone())
+        if parts.len() > 1u64 {
+            fr_term_add(mut out, fr_js_lower(w.clone()), 2.0, true)
+            let pi: u64 = 0u64
+            while pi < parts.len() {
+                if fr_utf16_len(parts[pi].clone()) >= 2u64 {
+                    fr_term_add(mut out, fr_js_lower(parts[pi].clone()), 1.0, false)
+                }
+                pi += 1u64
+            }
+        } else {
+            fr_term_add(mut out, fr_js_lower(w), 1.0, false)
+        }
+        wi += 1u64
+    }
+    out
+}
+
+fn fr_snippet_find_from(hay: str, needle: str, from: u64) -> Option<u64> {
+    let r: Result<u64, std.NotFound> = try std.text.find_from(hay, needle, from)
+    match r {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+fn fr_prev_codepoint(s: str, byte_pos: u64) -> u32 {
+    if byte_pos == 0u64 { return 32u32 }
+    let mut_q = byte_pos - 1u64
+    while mut_q > 0u64 && (s.byte(mut_q) & 0xc0u8) == 0x80u8 {
+        mut_q -= 1u64
+    }
+    std.text.decode_char(s, mut_q).c
+}
+
+fn fr_find_positions(row: str, hay: str, t: FrTerm) -> Vec<i64> {
+    let out: Vec<i64> = []
+    if t.text == "" { return out }
+    let mut_from: u64 = 0u64
+    loop {
+        if out.len() >= FR_SNIPPET_MAX_POSITIONS { break }
+        let found = fr_snippet_find_from(hay, t.text.clone(), mut_from)
+        let p = match found {
+            .Some(v) => v,
+            .None => break,
+        }
+        let prev = fr_prev_codepoint(row, p)
+        let cur = row.byte(p).to_u32()
+        if !fr_is_alnum(prev) || (fr_is_lower_or_digit(prev) && fr_is_upper(cur)) {
+            out.push(p.to_i64())
+        }
+        mut_from = p + 1u64
+    }
+    out
+}
+
+fn fr_slice_u16_prefix(s: str, limit: u64) -> str {
+    let n = s.len()
+    let i: u64 = 0u64
+    let mut_units: u64 = 0u64
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        let u = if d.c >= 0x10000u32 { 2u64 } else { 1u64 }
+        if mut_units + u > limit { break }
+        mut_units += u
+        i += d.len
+    }
+    if i >= n { s.clone() } else { s[0u64..i].clone() }
+}
+
+fn fr_fence_of(row: str, ls_i: u64, le_i: u64) -> str {
+    let mut_p = ls_i
+    let end = if le_i < ls_i + 3u64 { le_i } else { ls_i + 3u64 }
+    while mut_p < end && row.byte(mut_p) == 0x20u8 {
+        mut_p += 1u64
+    }
+    if mut_p + 2u64 >= le_i { return "".clone() }
+    let c = row.byte(mut_p)
+    if (c != 96u8 && c != 126u8) || row.byte(mut_p + 1u64) != c || row.byte(mut_p + 2u64) != c {
+        return "".clone()
+    }
+    row[mut_p..mut_p + 3u64].clone()
+}
+
+fn fr_line_blank(row: str, ls_i: u64, le_i: u64) -> bool {
+    let p = ls_i
+    while p < le_i {
+        let c = row.byte(p)
+        if c != 0x20u8 && c != 0x09u8 && c != 0x0du8 { return false }
+        p += 1u64
+    }
+    true
+}
+
+fn fr_range_bytes(cb: Vec<i64>, lb: Vec<i64>, i: u64, j: u64) -> i64 {
+    cb[j] + lb[j] - cb[i]
+}
+
+fn fr_slice_lines(row: str, ls: Vec<i64>, le: Vec<i64>, i: u64, j: u64) -> str {
+    let a = ls[i].to_u64()
+    let b = le[j].to_u64()
+    if b <= a { "".clone() } else { row[a..b].clone() }
+}
+
+struct FrSnip {
+    row: str
+    terms: Vec<FrTerm>
+    pos: Vec<Vec<i64>>
+    idf: Vec<f64>
+    ls: Vec<i64>
+    le: Vec<i64>
+    lb: Vec<i64>
+    cb: Vec<i64>
+    blocks: Vec<FrBlock>
+    scores: Vec<f64>
+    max_bytes: i64
+    code_cap: i64
+}
+
+fn fr_snip_count(s: FrSnip, ti: u64, a: i64, b: i64) -> i64 {
+    let mut_lo: u64 = 0u64
+    let mut_hi = s.pos[ti].len()
+    while mut_lo < mut_hi {
+        let m = (mut_lo + mut_hi) >> 1u64
+        if s.pos[ti][m] < a { mut_lo = m + 1u64 } else { mut_hi = m }
+    }
+    let mut_n: i64 = 0i64
+    let k = mut_lo
+    while k < s.pos[ti].len() && s.pos[ti][k] < b {
+        mut_n += 1i64
+        k += 1u64
+    }
+    mut_n
+}
+
+fn fr_snip_weight(s: FrSnip, ti: u64, code: bool) -> f64 {
+    let sym = if s.terms[ti].symbol && code { 2.0 } else { 1.0 }
+    s.terms[ti].weight * sym * s.idf[ti]
+}
+
+fn fr_snip_line_score(s: FrSnip, i: u64, code: bool) -> f64 {
+    let mut_sum: f64 = 0.0
+    let ti: u64 = 0u64
+    while ti < s.terms.len() {
+        if fr_snip_count(s, ti, s.ls[i], s.le[i]) > 0i64 {
+            mut_sum = mut_sum + fr_snip_weight(s, ti, code)
+        }
+        ti += 1u64
+    }
+    mut_sum
+}
+
+fn fr_snip_first_hit(s: FrSnip, i: u64, code: bool) -> i64 {
+    let mut_at: i64 = -1i64
+    let mut_w: f64 = -1.0
+    let ti: u64 = 0u64
+    while ti < s.terms.len() {
+        let c = fr_snip_count(s, ti, s.ls[i], s.le[i])
+        if c > 0i64 {
+            let wt = fr_snip_weight(s, ti, code)
+            if wt > mut_w {
+                let mut_lo: u64 = 0u64
+                let mut_hi = s.pos[ti].len()
+                while mut_lo < mut_hi {
+                    let m = (mut_lo + mut_hi) >> 1u64
+                    if s.pos[ti][m] < s.ls[i] { mut_lo = m + 1u64 } else { mut_hi = m }
+                }
+                if mut_lo < s.pos[ti].len() {
+                    mut_at = s.pos[ti][mut_lo]
+                    mut_w = wt
+                }
+            }
+        }
+        ti += 1u64
+    }
+    mut_at
+}
+
+fn fr_snip_range(s: FrSnip, i: u64, j: u64) -> i64 {
+    s.cb[j] + s.lb[j] - s.cb[i]
+}
+
+fn fr_snip_line_window(s: FrSnip, a: i64, b: i64, budget: i64, code: bool) -> Option<(i64, i64)> {
+    let mut_anchor = a
+    let mut_top: f64 = -1.0
+    let mut_i = a
+    while mut_i <= b {
+        let sc = fr_snip_line_score(s, mut_i.to_u64(), code)
+        if sc > mut_top {
+            mut_top = sc
+            mut_anchor = mut_i
+        }
+        mut_i += 1i64
+    }
+    if s.lb[mut_anchor.to_u64()] > budget { return .None }
+    let mut_lo = mut_anchor
+    let mut_hi = mut_anchor
+    loop {
+        let up = mut_lo > a && fr_snip_range(s, (mut_lo - 1i64).to_u64(), mut_hi.to_u64()) <= budget
+        let down = mut_hi < b && fr_snip_range(s, mut_lo.to_u64(), (mut_hi + 1i64).to_u64()) <= budget
+        if !up && !down { break }
+        if up && down {
+            let ul = fr_snip_line_score(s, (mut_lo - 1i64).to_u64(), code)
+            let dl = fr_snip_line_score(s, (mut_hi + 1i64).to_u64(), code)
+            if ul > dl { mut_lo -= 1i64 } else { mut_hi += 1i64 }
+        } else if up {
+            mut_lo -= 1i64
+        } else {
+            mut_hi += 1i64
+        }
+    }
+    .Some((mut_lo, mut_hi))
+}
+
+fn fr_snip_grow(s: FrSnip, k: u64) -> str {
+    let mut_a = k
+    let mut_b = k
+    let mut_code = s.blocks[k].code
+    let n = s.blocks.len()
+    loop {
+        let mut_up = false
+        if mut_a > 0u64 {
+            let c_up = mut_code || s.blocks[mut_a - 1u64].code
+            let cap = if c_up { s.code_cap } else { s.max_bytes }
+            mut_up = fr_snip_range(s, s.blocks[mut_a - 1u64].first, s.blocks[mut_b].last) <= cap
+        }
+        let mut_down = false
+        if mut_b + 1u64 < n {
+            let c_down = mut_code || s.blocks[mut_b + 1u64].code
+            let cap = if c_down { s.code_cap } else { s.max_bytes }
+            mut_down = fr_snip_range(s, s.blocks[mut_a].first, s.blocks[mut_b + 1u64].last) <= cap
+        }
+        if !mut_up && !mut_down { break }
+        if mut_up && mut_down {
+            if s.scores[mut_a - 1u64] > s.scores[mut_b + 1u64] {
+                mut_a -= 1u64
+            } else {
+                mut_b += 1u64
+            }
+        } else if mut_up {
+            mut_a -= 1u64
+        } else {
+            mut_b += 1u64
+        }
+        mut_code = mut_code || s.blocks[mut_a].code || s.blocks[mut_b].code
+    }
+    fr_slice_lines(s.row, s.ls, s.le, s.blocks[mut_a].first, s.blocks[mut_b].last)
+}
+
+pub fn build_snippet(row: str, given: Vec<FrTerm>, max_bytes: i64, code_max_bytes: i64) -> str {
+    if row == "" { return "" }
+    let code_cap = if max_bytes > code_max_bytes { max_bytes } else { code_max_bytes }
+    let n_i64 = row.len().to_i64()
+    let ls: Vec<i64> = []
+    let le: Vec<i64> = []
+    let mut_p: i64 = 0i64
+    loop {
+        let mut_n: i64 = -1i64
+        let k = mut_p
+        while k < n_i64 {
+            if row.byte(k.to_u64()) == 10u8 {
+                mut_n = k
+                break
+            }
+            k += 1i64
+        }
+        ls.push(mut_p)
+        if mut_n < 0i64 {
+            le.push(n_i64)
+            break
+        }
+        le.push(mut_n)
+        mut_p = mut_n + 1i64
+    }
+    let n_lines = ls.len()
+    let lb: Vec<i64> = []
+    let cb: Vec<i64> = []
+    let mut_acc: i64 = 0i64
+    let li: u64 = 0u64
+    while li < n_lines {
+        cb.push(mut_acc)
+        let w = if n_lines == 1u64 {
+            n_i64
+        } else {
+            le[li] - ls[li]
+        }
+        lb.push(w)
+        mut_acc += w + 1i64
+        li += 1u64
+    }
+
+    let blocks: Vec<FrBlock> = []
+    let mut_i: u64 = 0u64
+    while mut_i < n_lines {
+        let f = fr_fence_of(row, ls[mut_i].to_u64(), le[mut_i].to_u64())
+        if f != "" {
+            let mut_j = mut_i + 1u64
+            while mut_j < n_lines && fr_fence_of(row, ls[mut_j].to_u64(), le[mut_j].to_u64()) != f {
+                mut_j += 1u64
+            }
+            let closed = mut_j < n_lines
+            blocks.push(FrBlock {
+                first: mut_i,
+                last: if closed { mut_j } else { n_lines - 1u64 },
+                code: true,
+                close: if closed { mut_j.to_i64() } else { -1i64 },
+            })
+            mut_i = (if closed { mut_j } else { n_lines - 1u64 }) + 1u64
+            continue
+        }
+        if fr_line_blank(row, ls[mut_i].to_u64(), le[mut_i].to_u64()) {
+            mut_i += 1u64
+            continue
+        }
+        let mut_j = mut_i
+        while mut_j + 1u64 < n_lines
+            && !fr_line_blank(row, ls[mut_j + 1u64].to_u64(), le[mut_j + 1u64].to_u64())
+            && fr_fence_of(row, ls[mut_j + 1u64].to_u64(), le[mut_j + 1u64].to_u64()) == "" {
+            mut_j += 1u64
+        }
+        blocks.push(FrBlock { first: mut_i, last: mut_j, code: false, close: -1i64 })
+        mut_i = mut_j + 1u64
+    }
+    if blocks.len() == 0u64 {
+        return fr_clip_line(row, 0i64, n_i64, -1i64, max_bytes)
+    }
+
+    let lower = fr_js_lower(row.clone())
+    let hay = if fr_utf16_len(lower.clone()) == fr_utf16_len(row.clone()) { lower } else { row.clone() }
+    let terms: Vec<FrTerm> = []
+    let ti0: u64 = 0u64
+    while ti0 < given.len() {
+        terms.push(FrTerm { text: given[ti0].text.clone(), weight: given[ti0].weight, symbol: given[ti0].symbol })
+        ti0 += 1u64
+    }
+    let pos: Vec<Vec<i64>> = []
+    let ti1: u64 = 0u64
+    while ti1 < terms.len() {
+        pos.push(fr_find_positions(row, hay.clone(), FrTerm {
+            text: terms[ti1].text.clone(),
+            weight: terms[ti1].weight,
+            symbol: terms[ti1].symbol,
+        }))
+        ti1 += 1u64
+    }
+    let mut_all_empty = true
+    let pe: u64 = 0u64
+    while pe < pos.len() {
+        if pos[pe].len() > 0u64 { mut_all_empty = false }
+        pe += 1u64
+    }
+    let mut_terms = terms
+    let mut_pos = pos
+    if mut_all_empty {
+        let fallback: Vec<FrTerm> = []
+        let g: u64 = 0u64
+        while g < given.len() {
+            let raw = given[g].text.clone()
+            let len = fr_utf16_len(raw.clone())
+            if len >= 5u64 {
+                let cut = if len - 2u64 > 4u64 { len - 2u64 } else { 4u64 }
+                fallback.push(FrTerm {
+                    text: fr_slice_u16_prefix(raw, cut),
+                    weight: given[g].weight,
+                    symbol: given[g].symbol,
+                })
+            }
+            g += 1u64
+        }
+        mut_terms = fallback
+        let fpos: Vec<Vec<i64>> = []
+        let fi: u64 = 0u64
+        while fi < mut_terms.len() {
+            fpos.push(fr_find_positions(row, hay.clone(), FrTerm {
+                text: mut_terms[fi].text.clone(),
+                weight: mut_terms[fi].weight,
+                symbol: mut_terms[fi].symbol,
+            }))
+            fi += 1u64
+        }
+        mut_pos = fpos
+    }
+    let n_blocks = blocks.len()
+    let n_f = n_blocks.to_f64()
+    let blen: Vec<i64> = []
+    let mut_sum_len: f64 = 0.0
+    let bk_i: u64 = 0u64
+    while bk_i < n_blocks {
+        let b = cb[blocks[bk_i].last] + lb[blocks[bk_i].last] - cb[blocks[bk_i].first]
+        blen.push(b)
+        mut_sum_len += b.to_f64()
+        bk_i += 1u64
+    }
+    let mut_avg = mut_sum_len / n_f
+    if mut_avg == 0.0 || mut_avg != mut_avg { mut_avg = 1.0 }
+    let tf: Vec<Vec<i64>> = []
+    let bk2: u64 = 0u64
+    while bk2 < n_blocks {
+        let prow: Vec<i64> = []
+        let t2: u64 = 0u64
+        let a_line = ls[blocks[bk2].first]
+        let b_line = le[blocks[bk2].last]
+        while t2 < mut_terms.len() {
+            let ps = mut_pos[t2]
+            let mut_lo: u64 = 0u64
+            let mut_hi = ps.len()
+            while mut_lo < mut_hi {
+                let m = (mut_lo + mut_hi) >> 1u64
+                if ps[m] < a_line { mut_lo = m + 1u64 } else { mut_hi = m }
+            }
+            let mut_n: i64 = 0i64
+            let kk = mut_lo
+            while kk < ps.len() && ps[kk] < b_line {
+                mut_n += 1i64
+                kk += 1u64
+            }
+            prow.push(mut_n)
+            t2 += 1u64
+        }
+        tf.push(prow)
+        bk2 += 1u64
+    }
+    let idf: Vec<f64> = []
+    let t3: u64 = 0u64
+    while t3 < mut_terms.len() {
+        let mut_df: i64 = 0i64
+        let k3: u64 = 0u64
+        while k3 < n_blocks {
+            if tf[k3][t3] > 0i64 { mut_df += 1i64 }
+            k3 += 1u64
+        }
+        idf.push(std.f64.ln(1.0 + (n_f - mut_df.to_f64() + 0.5) / (mut_df.to_f64() + 0.5)))
+        t3 += 1u64
+    }
+    let scores: Vec<f64> = []
+    let k4: u64 = 0u64
+    while k4 < n_blocks {
+        let norm = FR_SNIPPET_K1 * (1.0 - FR_SNIPPET_B + (FR_SNIPPET_B * blen[k4].to_f64()) / mut_avg)
+        let mut_s: f64 = 0.0
+        let t4: u64 = 0u64
+        while t4 < mut_terms.len() {
+            let f = tf[k4][t4]
+            if f > 0i64 {
+                let sym = if mut_terms[t4].symbol && blocks[k4].code { 2.0 } else { 1.0 }
+                let w = mut_terms[t4].weight * sym * idf[t4]
+                mut_s += (w * f.to_f64() * (FR_SNIPPET_K1 + 1.0)) / (f.to_f64() + norm)
+            }
+            t4 += 1u64
+        }
+        scores.push(mut_s)
+        k4 += 1u64
+    }
+    let mut_best: u64 = 0u64
+    let k5: u64 = 1u64
+    while k5 < n_blocks {
+        if scores[k5] > scores[mut_best] { mut_best = k5 }
+        k5 += 1u64
+    }
+    let s = FrSnip {
+        row: row.clone(),
+        terms: mut_terms,
+        pos: mut_pos,
+        idf,
+        ls: ls.clone(),
+        le: le.clone(),
+        lb: lb.clone(),
+        cb: cb.clone(),
+        blocks,
+        scores,
+        max_bytes,
+        code_cap,
+    }
+    let bk = s.blocks[mut_best]
+    let blen_best = fr_snip_range(s, bk.first, bk.last)
+    if bk.code {
+        if blen_best <= s.code_cap {
+            return fr_snip_grow(s, mut_best)
+        }
+        let close = bk.close
+        let open = bk.first
+        let inner_a: i64 = open.to_i64() + 1i64
+        let inner_b: i64 = if close >= 0i64 { close - 1i64 } else { bk.last.to_i64() }
+        let total = inner_b - inner_a + 1i64
+        let open_text = fr_slice_lines(row, ls.clone(), le.clone(), open, open)
+        let close_text = if close >= 0i64 {
+            fr_slice_lines(row, ls.clone(), le.clone(), close.to_u64(), close.to_u64())
+        } else {
+            fr_fence_of(row, ls[open].to_u64(), le[open].to_u64())
+        }
+        let marker = "\n[lines ${total}-${total} of ${total}]"
+        let marker_max = marker.len().to_i64()
+        let budget = s.code_cap - s.lb[open] - 1i64 - 1i64 - close_text.len().to_i64() - marker_max
+        if total <= 0i64 {
+            return fr_clip_line(row, ls[open], le[bk.last], -1i64, s.code_cap)
+        }
+        match fr_snip_line_window(s, inner_a, inner_b, budget, bk.code) {
+            .Some(win) => {
+                let body = fr_slice_lines(row, ls.clone(), le.clone(), win.0.to_u64(), win.1.to_u64())
+                return "${open_text}\n${body}\n${close_text}\n[lines ${win.0 - inner_a + 1i64}-${win.1 - inner_a + 1i64} of ${total}]"
+            },
+            .None => {
+                let mut_anchor = inner_a
+                let mut_top: f64 = -1.0
+                let ii = inner_a
+                while ii <= inner_b {
+                    let sc = fr_snip_line_score(s, ii.to_u64(), bk.code)
+                    if sc > mut_top {
+                        mut_top = sc
+                        mut_anchor = ii
+                    }
+                    ii += 1i64
+                }
+                let hit = fr_snip_first_hit(s, mut_anchor.to_u64(), bk.code)
+                let clip_budget = if budget > 0i64 { budget } else { 0i64 }
+                let body = fr_clip_line(row, ls[mut_anchor.to_u64()], le[mut_anchor.to_u64()], hit, clip_budget)
+                let n = mut_anchor - inner_a + 1i64
+                return "${open_text}\n${body}\n${close_text}\n[lines ${n}-${n} of ${total}]"
+            },
+        }
+    }
+    if blen_best <= s.max_bytes {
+        return fr_snip_grow(s, mut_best)
+    }
+    match fr_snip_line_window(s, bk.first.to_i64(), bk.last.to_i64(), s.max_bytes, bk.code) {
+        .Some(win) => {
+            return fr_slice_lines(row, ls, le, win.0.to_u64(), win.1.to_u64())
+        },
+        .None => {},
+    }
+    let mut_anchor = bk.first
+    let mut_top: f64 = -1.0
+    let ii = bk.first
+    while ii <= bk.last {
+        let sc = fr_snip_line_score(s, ii, bk.code)
+        if sc > mut_top {
+            mut_top = sc
+            mut_anchor = ii
+        }
+        ii += 1u64
+    }
+    let hit = fr_snip_first_hit(s, mut_anchor, bk.code)
+    fr_clip_line(row, ls[mut_anchor], le[mut_anchor], hit, s.max_bytes)
+}
+
+pub fn highlight(row: str, terms: str, max_bytes: i64) -> str {
+    let words = blank_tokens(terms)
+    let kept: Vec<str> = []
+    let wi: u64 = 0u64
+    while wi < words.len() {
+        if !rank_is_stopword(words[wi].clone()) {
+            kept.push(words[wi].clone())
+        }
+        wi += 1u64
+    }
+    let chosen = if kept.len() > 0u64 { kept } else { words }
+    build_snippet(row, snippet_terms(chosen), max_bytes, FR_SNIPPET_CODE_MAX_BYTES)
+}
+
+fn fr_highlight(row: str, terms: str, max_bytes: i64) -> str {
+    highlight(row, terms, max_bytes)
+}
+
+fn fr_byte_to_u16(s: str, target: u64) -> u64 {
+    let n = s.len()
+    let i: u64 = 0u64
+    let mut_units: u64 = 0u64
+    while i < n && i < target {
+        let d = std.text.decode_char(s, i)
+        mut_units += if d.c >= 0x10000u32 { 2u64 } else { 1u64 }
+        i += d.len
+    }
+    mut_units
+}
+
+fn fr_u16_to_byte(s: str, target: u64) -> u64 {
+    let n = s.len()
+    let i: u64 = 0u64
+    let mut_units: u64 = 0u64
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        let u = if d.c >= 0x10000u32 { 2u64 } else { 1u64 }
+        if target < mut_units + u {
+            if target == mut_units { return i }
+            return i
+        }
+        mut_units += u
+        i += d.len
+        if target == mut_units { return i }
+    }
+    n
+}
+
+fn fr_u16_char_at(s: str, target: u64) -> u32 {
+    let n = s.len()
+    let i: u64 = 0u64
+    let mut_units: u64 = 0u64
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        let u = if d.c >= 0x10000u32 { 2u64 } else { 1u64 }
+        if target < mut_units + u {
+            if u == 2u64 {
+                let v = d.c - 0x10000u32
+                if target == mut_units { return 0xd800u32 + (v >> 10u32) }
+                return 0xdc00u32 + (v & 0x3ffu32)
+            }
+            return d.c
+        }
+        mut_units += u
+        i += d.len
+    }
+    0xffffffffu32
+}
+
+fn fr_u16_find_space_from(s: str, target: u64) -> Option<u64> {
+    let n = s.len()
+    let i: u64 = 0u64
+    let mut_units: u64 = 0u64
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        if d.c == 32u32 && mut_units >= target { return .Some(mut_units) }
+        mut_units += if d.c >= 0x10000u32 { 2u64 } else { 1u64 }
+        i += d.len
+    }
+    .None
+}
+
+fn fr_u16_last_space_before(s: str, target: u64) -> Option<u64> {
+    let n = s.len()
+    let i: u64 = 0u64
+    let mut_units: u64 = 0u64
+    let mut_at: Option<u64> = .None
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        if d.c == 32u32 && mut_units <= target { mut_at = .Some(mut_units) }
+        mut_units += if d.c >= 0x10000u32 { 2u64 } else { 1u64 }
+        i += d.len
+    }
+    mut_at
+}
+
+fn fr_clip_line(row: str, s_b: i64, e_b: i64, hit_b: i64, budget: i64) -> str {
+    if budget <= 0i64 { return "" }
+    let s = fr_byte_to_u16(row, s_b.to_u64()).to_i64()
+    let e = fr_byte_to_u16(row, e_b.to_u64()).to_i64()
+    let hit = if hit_b < 0i64 { -1i64 } else { fr_byte_to_u16(row, hit_b.to_u64()).to_i64() }
+    let mut_start = s
+    if hit > s {
+        let cand = hit - (budget >> 2i64)
+        if cand > mut_start { mut_start = cand }
+        if mut_start > s {
+            match fr_u16_find_space_from(row, mut_start.to_u64()) {
+                .Some(sp) => {
+                    if sp.to_i64() < hit { mut_start = sp.to_i64() + 1i64 }
+                },
+                .None => {},
+            }
+        }
+    }
+    let cu = fr_u16_char_at(row, mut_start.to_u64())
+    if mut_start > s && cu >= 0xdc00u32 && cu <= 0xdfffu32 {
+        mut_start += 1i64
+    }
+    let mut_used: i64 = 0i64
+    let mut_end = mut_start
+    let mut_bi = fr_u16_to_byte(row, mut_start.to_u64())
+    while mut_end < e {
+        let d = std.text.decode_char(row, mut_bi)
+        let c = d.c
+        let pair = c >= 0x10000u32 && mut_end + 1i64 < e
+        let n: i64 = if c < 0x80u32 { 1i64 } else if c < 0x800u32 { 2i64 } else if pair { 4i64 } else { 3i64 }
+        if mut_used + n > budget { break }
+        mut_used += n
+        mut_end += if pair { 2i64 } else { 1i64 }
+        mut_bi += d.len
+    }
+    if mut_end < e {
+        let max_u = if mut_end <= 0i64 { 0u64 } else { (mut_end - 1i64).to_u64() }
+        match fr_u16_last_space_before(row, max_u) {
+            .Some(sp) => {
+                let spi = sp.to_i64()
+                if spi > mut_start && spi - mut_start >= (mut_end - mut_start) >> 1i64 {
+                    mut_end = spi
+                }
+            },
+            .None => {},
+        }
+    }
+    let b0 = fr_u16_to_byte(row, mut_start.to_u64())
+    let b1 = if mut_end == e { e_b.to_u64() } else if mut_end == mut_start { mut_bi } else { fr_u16_to_byte(row, mut_end.to_u64()) }
+    if b1 <= b0 { return "" }
+    row[b0..b1].clone()
+}
