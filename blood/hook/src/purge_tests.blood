@@ -106,6 +106,62 @@ test "delete helpers remove chunks line units and trigram rows together" {
     }
 }
 
+test "range delete helpers clear sparse labels and walk rowids" {
+    provide { Sqlite, std.sys.Host, ShimSafe } {
+        let tmp = std.r#test.TempDir.with_prefix("ctx-purge-range-")?
+        defer tmp.close_quiet()
+        let store = open_store(std.path.join(tmp.path().clone(), "store.db"))?
+        let _ = pt_test_source(store, "sparse-a.txt", "needle alpha")?
+        let id_b = pt_test_source(store, "sparse-b.txt", "needle beta")?
+        let mut_chunk_rows = 0i64
+        let mut_chunk_cursor = 0i64
+        let mut_chunk_steps = 0i64
+        let mut_chunk_done = false
+        while !mut_chunk_done {
+            let step = store_delete_chunks_range(store, StoreChunkScope.Label { label: "sparse-a.txt".clone() }, mut_chunk_cursor, 1i64)?
+            mut_chunk_rows = mut_chunk_rows + step.rows
+            mut_chunk_cursor = step.next
+            mut_chunk_steps = mut_chunk_steps + 1i64
+            mut_chunk_done = step.done
+        }
+        assert mut_chunk_rows == 2i64
+        assert mut_chunk_steps >= 3i64
+        assert pt_test_count(store, "SELECT COUNT(*) FROM chunks") == 2i64
+        assert pt_test_count(store, "SELECT COUNT(*) FROM chunks WHERE source_id = ${id_b}") == 2i64
+        assert pt_test_count(store, "SELECT COUNT(*) FROM chunks_tri WHERE chunks_tri MATCH '\"beta\"'") == 2i64
+        assert pt_test_count(store, "SELECT COUNT(*) FROM chunks_tri WHERE chunks_tri MATCH '\"alpha\"'") == 0i64
+        let mut_unit_rows = 0i64
+        let mut_unit_cursor = 0i64
+        let mut_unit_done = false
+        while !mut_unit_done {
+            let step = store_delete_line_units_range(store, StoreChunkScope.Label { label: "sparse-a.txt".clone() }, mut_unit_cursor, 1i64)?
+            mut_unit_rows = mut_unit_rows + step.rows
+            mut_unit_cursor = step.next
+            mut_unit_done = step.done
+        }
+        assert mut_unit_rows == 2i64
+        assert pt_test_count(store, "SELECT COUNT(*) FROM line_units WHERE source_id = ${id_b}") == 2i64
+        let mut_all_done = false
+        let mut_all_cursor = 0i64
+        while !mut_all_done {
+            let step = store_delete_chunks_range(store, StoreChunkScope.All, mut_all_cursor, 1i64)?
+            mut_all_cursor = step.next
+            mut_all_done = step.done
+        }
+        assert pt_test_count(store, "SELECT COUNT(*) FROM chunks") == 0i64
+        assert pt_test_count(store, "SELECT COUNT(*) FROM chunks_tri WHERE chunks_tri MATCH '\"needle\"'") == 0i64
+        let mut_units_all_done = false
+        let mut_units_all_cursor = 0i64
+        while !mut_units_all_done {
+            let step = store_delete_line_units_range(store, StoreChunkScope.All, mut_units_all_cursor, 1i64)?
+            mut_units_all_cursor = step.next
+            mut_units_all_done = step.done
+        }
+        assert pt_test_count(store, "SELECT COUNT(*) FROM line_units") == 0i64
+        close_store(store)
+    }
+}
+
 test "purge validation matches the old argument lines" {
     let cases: [str; 7] = [
         "{}",

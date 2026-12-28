@@ -1004,6 +1004,95 @@ pub enum StoreChunkScope {
     Label { label: str },
 }
 
+/// One rowid-window delete step: how many rows left, the next cursor, and whether the table has no rows after it.
+pub struct StoreRangeStep {
+    pub rows: i64,
+    pub next: i64,
+    pub done: bool,
+}
+
+fn db_exec_int3(db: u64, sql: str, first: i64, second: i64, third: i64) -> Result<i64, StoreError> needs { Sqlite } {
+    let stmt = db_prepare(db, sql)?
+    let b1 = Sqlite.bind_int64(stmt, 1i32, first)
+    if b1 != 0i32 {
+        let err = sqlite_error(db, b1)
+        stmt_finalize(stmt)
+        return .Err(err)
+    }
+    let b2 = Sqlite.bind_int64(stmt, 2i32, second)
+    if b2 != 0i32 {
+        let err = sqlite_error(db, b2)
+        stmt_finalize(stmt)
+        return .Err(err)
+    }
+    let b3 = Sqlite.bind_int64(stmt, 3i32, third)
+    if b3 != 0i32 {
+        let err = sqlite_error(db, b3)
+        stmt_finalize(stmt)
+        return .Err(err)
+    }
+    let rc = Sqlite.step(stmt)
+    if rc != SQLITE_DONE && rc != SQLITE_ROW {
+        let err = sqlite_error(db, rc)
+        stmt_finalize(stmt)
+        return .Err(err)
+    }
+    let changes = Sqlite.changes(db)
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(db, frc)) }
+    .Ok(changes)
+}
+
+fn db_exec_text_int_int(db: u64, sql: str, text: str, second: i64, third: i64) -> Result<i64, StoreError> needs { Sqlite } {
+    let stmt = db_prepare(db, sql)?
+    match bind_text_checked(db, stmt, 1i32, text) {
+        .Ok(_) => {}
+        .Err(e) => {
+            stmt_finalize(stmt)
+            return .Err(e)
+        }
+    }
+    let b2 = Sqlite.bind_int64(stmt, 2i32, second)
+    if b2 != 0i32 {
+        let err = sqlite_error(db, b2)
+        stmt_finalize(stmt)
+        return .Err(err)
+    }
+    let b3 = Sqlite.bind_int64(stmt, 3i32, third)
+    if b3 != 0i32 {
+        let err = sqlite_error(db, b3)
+        stmt_finalize(stmt)
+        return .Err(err)
+    }
+    let rc = Sqlite.step(stmt)
+    if rc != SQLITE_DONE && rc != SQLITE_ROW {
+        let err = sqlite_error(db, rc)
+        stmt_finalize(stmt)
+        return .Err(err)
+    }
+    let changes = Sqlite.changes(db)
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(db, frc)) }
+    .Ok(changes)
+}
+
+fn db_max_rowid(db: u64, sql: str) -> Result<i64, StoreError> needs { Sqlite } {
+    let stmt = db_prepare(db, sql)?
+    let rc = Sqlite.step(stmt)
+    if rc == SQLITE_ROW {
+        let value = Sqlite.column_int64(stmt, 0i32)
+        stmt_finalize(stmt)
+        return .Ok(value)
+    }
+    if rc == SQLITE_DONE {
+        stmt_finalize(stmt)
+        return .Ok(0i64)
+    }
+    let err = sqlite_error(db, rc)
+    stmt_finalize(stmt)
+    .Err(err)
+}
+
 fn db_exec_changes(db: u64, sql: str) -> Result<i64, StoreError> needs { Sqlite } {
     match db_exec(db, sql) {
         .Ok(_) => .Ok(Sqlite.changes(db)),
@@ -1078,43 +1167,53 @@ pub fn store_delete_sources_label(store: u64, label: str) -> Result<i64, StoreEr
     db_exec_text_changes(store, "DELETE FROM sources WHERE label = ?1", label)
 }
 
-/// One bounded delete step over chunk rows of a scope, removing their chunks_tri rows first.
-/// Returns the number of chunk rows deleted (0 means the scope has no chunks left).
-pub fn store_delete_chunks_batch(store: u64, scope: StoreChunkScope, limit: i64) -> Result<i64, StoreError> needs { Sqlite } {
-    if limit <= 0i64 { return .Ok(0i64) }
-    match scope {
+/// One bounded delete step over the chunks of a scope, by rowid window. Advances past gaps and
+/// scans each row at most twice, so a sparse label never rescans earlier rows. Returns chunks deleted.
+pub fn store_delete_chunks_range(store: u64, scope: StoreChunkScope, after: i64, span: i64) -> Result<StoreRangeStep, StoreError> needs { Sqlite } {
+    if span <= 0i64 { return .Ok(StoreRangeStep{rows:0, next:after, done:true}) }
+    let max_rowid = db_max_rowid(store, "SELECT COALESCE(MAX(rowid), 0) FROM chunks")?
+    if after >= max_rowid { return .Ok(StoreRangeStep{rows:0, next:after, done:true}) }
+    let hi_raw = after + span
+    let hi = if hi_raw < max_rowid { hi_raw } else { max_rowid }
+    let rows = match scope {
         .All => {
-            let _ = db_exec_int(store, "INSERT INTO chunks_tri(chunks_tri, rowid, body, title) SELECT 'delete', rowid, body, title FROM chunks ORDER BY rowid LIMIT ?1", limit)?
-            db_exec_int(store, "DELETE FROM chunks WHERE rowid IN (SELECT rowid FROM chunks ORDER BY rowid LIMIT ?1)", limit)
+            let _ = db_exec(store, "INSERT INTO chunks_tri(chunks_tri) VALUES ('delete-all')")?
+            db_exec_int_int(store, "DELETE FROM chunks WHERE rowid > ?1 AND rowid <= ?2", after, hi)?
         },
         .SourceId { id } => {
-            let _ = db_exec_int_int(store, "INSERT INTO chunks_tri(chunks_tri, rowid, body, title) SELECT 'delete', rowid, body, title FROM chunks WHERE source_id = ?1 ORDER BY rowid LIMIT ?2", id, limit)?
-            db_exec_int_int(store, "DELETE FROM chunks WHERE rowid IN (SELECT rowid FROM chunks WHERE source_id = ?1 ORDER BY rowid LIMIT ?2)", id, limit)
+            let _ = db_exec_int3(store, "INSERT INTO chunks_tri(chunks_tri, rowid, body, title) SELECT 'delete', rowid, body, title FROM chunks WHERE source_id = ?1 AND rowid > ?2 AND rowid <= ?3", id, after, hi)?
+            db_exec_int3(store, "DELETE FROM chunks WHERE source_id = ?1 AND rowid > ?2 AND rowid <= ?3", id, after, hi)?
         },
         .Label { label } => {
-            let _ = db_exec_text_int(store, "INSERT INTO chunks_tri(chunks_tri, rowid, body, title) SELECT 'delete', rowid, body, title FROM chunks WHERE source_id IN (SELECT id FROM sources WHERE label = ?1) ORDER BY rowid LIMIT ?2", label.clone(), limit)?
-            db_exec_text_int(store, "DELETE FROM chunks WHERE rowid IN (SELECT rowid FROM chunks WHERE source_id IN (SELECT id FROM sources WHERE label = ?1) ORDER BY rowid LIMIT ?2)", label, limit)
+            let _ = db_exec_text_int_int(store, "INSERT INTO chunks_tri(chunks_tri, rowid, body, title) SELECT 'delete', rowid, body, title FROM chunks WHERE source_id IN (SELECT id FROM sources WHERE label = ?1) AND rowid > ?2 AND rowid <= ?3", label.clone(), after, hi)?
+            db_exec_text_int_int(store, "DELETE FROM chunks WHERE source_id IN (SELECT id FROM sources WHERE label = ?1) AND rowid > ?2 AND rowid <= ?3", label, after, hi)?
         },
     }
+    .Ok(StoreRangeStep{rows:rows, next:hi, done:hi >= max_rowid})
 }
 
-/// One bounded delete step over line_units rows of a scope.
-pub fn store_delete_line_units_batch(store: u64, scope: StoreChunkScope, limit: i64) -> Result<i64, StoreError> needs { Sqlite } {
-    if limit <= 0i64 { return .Ok(0i64) }
-    match scope {
-        .All => db_exec_int(store, "DELETE FROM line_units WHERE rowid IN (SELECT rowid FROM line_units ORDER BY rowid LIMIT ?1)", limit),
-        .SourceId { id } => db_exec_int_int(store, "DELETE FROM line_units WHERE rowid IN (SELECT rowid FROM line_units WHERE source_id = ?1 ORDER BY rowid LIMIT ?2)", id, limit),
-        .Label { label } => db_exec_text_int(store, "DELETE FROM line_units WHERE rowid IN (SELECT rowid FROM line_units WHERE source_id IN (SELECT id FROM sources WHERE label = ?1) ORDER BY rowid LIMIT ?2)", label, limit),
+/// One bounded delete step over line_units of a scope, by rowid window. Returns rows deleted.
+pub fn store_delete_line_units_range(store: u64, scope: StoreChunkScope, after: i64, span: i64) -> Result<StoreRangeStep, StoreError> needs { Sqlite } {
+    if span <= 0i64 { return .Ok(StoreRangeStep{rows:0, next:after, done:true}) }
+    let max_rowid = db_max_rowid(store, "SELECT COALESCE(MAX(rowid), 0) FROM line_units")?
+    if after >= max_rowid { return .Ok(StoreRangeStep{rows:0, next:after, done:true}) }
+    let hi_raw = after + span
+    let hi = if hi_raw < max_rowid { hi_raw } else { max_rowid }
+    let rows = match scope {
+        .All => db_exec_int_int(store, "DELETE FROM line_units WHERE rowid > ?1 AND rowid <= ?2", after, hi)?,
+        .SourceId { id } => db_exec_int3(store, "DELETE FROM line_units WHERE source_id = ?1 AND rowid > ?2 AND rowid <= ?3", id, after, hi)?,
+        .Label { label } => db_exec_text_int_int(store, "DELETE FROM line_units WHERE source_id IN (SELECT id FROM sources WHERE label = ?1) AND rowid > ?2 AND rowid <= ?3", label, after, hi)?,
     }
+    .Ok(StoreRangeStep{rows:rows, next:hi, done:hi >= max_rowid})
 }
 
 /// One bounded step clearing the unit span columns of sources in a scope.
 pub fn store_clear_unit_spans_batch(store: u64, scope: StoreChunkScope, limit: i64) -> Result<i64, StoreError> needs { Sqlite } {
     if limit <= 0i64 { return .Ok(0i64) }
     match scope {
-        .All => db_exec_int(store, "UPDATE sources SET unit_lo = NULL, unit_hi = NULL WHERE rowid IN (SELECT rowid FROM sources WHERE unit_lo IS NOT NULL OR unit_hi IS NOT NULL ORDER BY rowid LIMIT ?1)", limit),
-        .SourceId { id } => db_exec_int_int(store, "UPDATE sources SET unit_lo = NULL, unit_hi = NULL WHERE rowid IN (SELECT rowid FROM sources WHERE (unit_lo IS NOT NULL OR unit_hi IS NOT NULL) AND id = ?1 ORDER BY rowid LIMIT ?2)", id, limit),
-        .Label { label } => db_exec_text_int(store, "UPDATE sources SET unit_lo = NULL, unit_hi = NULL WHERE rowid IN (SELECT rowid FROM sources WHERE (unit_lo IS NOT NULL OR unit_hi IS NOT NULL) AND label = ?1 ORDER BY rowid LIMIT ?2)", label, limit),
+        .All => db_exec_int(store, "UPDATE sources SET unit_lo = NULL, unit_hi = NULL WHERE rowid IN (SELECT rowid FROM sources WHERE unit_lo IS NOT NULL OR unit_hi IS NOT NULL LIMIT ?1)", limit),
+        .SourceId { id } => db_exec_int_int(store, "UPDATE sources SET unit_lo = NULL, unit_hi = NULL WHERE rowid IN (SELECT rowid FROM sources WHERE (unit_lo IS NOT NULL OR unit_hi IS NOT NULL) AND id = ?1 LIMIT ?2)", id, limit),
+        .Label { label } => db_exec_text_int(store, "UPDATE sources SET unit_lo = NULL, unit_hi = NULL WHERE rowid IN (SELECT rowid FROM sources WHERE (unit_lo IS NOT NULL OR unit_hi IS NOT NULL) AND label = ?1 LIMIT ?2)", label, limit),
     }
 }
 

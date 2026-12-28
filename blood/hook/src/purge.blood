@@ -236,7 +236,8 @@ pub fn purge_params_error(params_raw: str) -> Option<str> {
 
 // ---------- job ----------
 
-const PURGE_BATCH_ROWS: i64 = 4096i64
+const PURGE_BATCH_ROWS: i64 = 32768i64
+const PURGE_PROJECT_SPAN_ROWS: i64 = 131072i64
 
 fn purge_is_busy(e: StoreError) -> bool {
     e.kind is .Sqlite && e.code == PURGE_SQLITE_BUSY
@@ -279,6 +280,8 @@ pub struct PurgeJob {
     deleted_chunks: i64
     deleted_events: i64
     deleted_sources: i64
+    chunk_cursor: i64
+    unit_cursor: i64
 }
 
 pub enum PurgePoll {
@@ -318,6 +321,8 @@ fn purge_base_job(
         deleted_chunks: 0i64
         deleted_events: 0i64
         deleted_sources: 0i64
+        chunk_cursor: 0i64
+        unit_cursor: 0i64
     }
 }
 
@@ -405,6 +410,14 @@ fn purge_chunk_scope(scope: PurgeScope, label: str) -> StoreChunkScope {
     }
 }
 
+fn purge_range_span(scope: PurgeScope) -> i64 {
+    match scope {
+        .Project => PURGE_PROJECT_SPAN_ROWS,
+        .Source => PURGE_BATCH_ROWS,
+        .Session => PURGE_BATCH_ROWS,
+    }
+}
+
 fn purge_tx_failed(move job: PurgeJob, error: StoreError) -> PurgeJob needs { Sqlite, std.sys.Fs, std.sys.Clock } {
     let _ = store_tx_rollback(job.store)
     let _ = Sqlite.busy_timeout(job.store, PURGE_DB_BUSY_TIMEOUT)
@@ -475,6 +488,8 @@ fn purge_step(move job: PurgeJob) -> PurgeJob needs { Sqlite, std.sys.Fs, std.sy
         job.deleted_chunks = 0i64
         job.deleted_events = 0i64
         job.deleted_sources = 0i64
+        job.chunk_cursor = 0i64
+        job.unit_cursor = 0i64
         job.stage = if job.scope is .Session { .Events } else { .Chunks }
     }
     let mut_budget = PURGE_BATCH_ROWS
@@ -483,21 +498,23 @@ fn purge_step(move job: PurgeJob) -> PurgeJob needs { Sqlite, std.sys.Fs, std.sy
         match job.stage {
             .Chunks => {
                 let scope = purge_chunk_scope(job.scope, job.source_label.clone())
-                match store_delete_chunks_batch(job.store, scope, want) {
-                    .Ok(rows) => {
-                        job.deleted_chunks = job.deleted_chunks + rows
-                        mut_budget = mut_budget - rows
-                        if rows < want { job.stage = .LineUnits }
+                match store_delete_chunks_range(job.store, scope, job.chunk_cursor, purge_range_span(job.scope)) {
+                    .Ok(step) => {
+                        job.chunk_cursor = step.next
+                        job.deleted_chunks = job.deleted_chunks + step.rows
+                        if step.done { job.stage = .LineUnits }
+                        mut_budget = 0i64
                     },
                     .Err(e) => return purge_tx_failed(move job, e),
                 }
             },
             .LineUnits => {
                 let scope = purge_chunk_scope(job.scope, job.source_label.clone())
-                match store_delete_line_units_batch(job.store, scope, want) {
-                    .Ok(rows) => {
-                        mut_budget = mut_budget - rows
-                        if rows < want { job.stage = .ClearUnits }
+                match store_delete_line_units_range(job.store, scope, job.unit_cursor, purge_range_span(job.scope)) {
+                    .Ok(step) => {
+                        job.unit_cursor = step.next
+                        if step.done { job.stage = .ClearUnits }
+                        mut_budget = 0i64
                     },
                     .Err(e) => return purge_tx_failed(move job, e),
                 }
