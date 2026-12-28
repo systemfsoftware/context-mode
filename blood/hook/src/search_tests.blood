@@ -1,0 +1,201 @@
+namespace context_mode_hook
+
+test "search argument checks cover defaults, missing and bad fields" {
+    let ok = search_check_arguments(
+        "{\"queries\":[\"x\"],\"scope\":\"project\",\"source\":\"s\",\"offset\":2,\"sort\":\"timeline\",\"after\":10}"
+    )
+    assert ok.ok
+    assert ok.input.queries.len() == 1u64
+    assert ok.input.scope == .Some(.Project)
+    assert ok.input.source == .Some("s")
+    assert ok.input.offset == .Some(2i64)
+    assert ok.input.sort == .Some(.Timeline)
+    assert ok.input.after == .Some(10i64)
+
+    let missing = search_check_arguments("{}")
+    assert !missing.ok
+    assert missing.error_line ==
+        "ctx_search: queries: missing. Correct call: ctx_search({queries:[\"auth middleware\"]})"
+
+    let wrong = search_check_arguments("{\"queries\":\"x\"}")
+    assert !wrong.ok
+    assert wrong.error_line ==
+        "ctx_search: queries: Invalid input: expected array, received string. Correct call: ctx_search({queries:[\"auth middleware\"]})"
+
+    let unknown = search_check_arguments("{\"queries\":[\"x\"],\"query\":\"x\"}")
+    assert !unknown.ok
+    assert unknown.error_line.contains("Unknown field \"query\". Fix: use \"queries\".")
+    assert !unknown.error_line.contains("\n")
+
+    let negative = search_check_arguments("{\"queries\":[],\"offset\":-1,\"after\":-1}")
+    assert !negative.ok
+    assert negative.error_line.contains("offset: Too small: expected number to be >=0")
+    assert negative.error_line.contains("after: Too small: expected number to be >=0")
+
+    let fraction = search_check_arguments("{\"queries\":[],\"offset\":1.5}")
+    assert !fraction.ok
+    assert fraction.error_line.contains("offset: Invalid input: expected int, received number")
+
+    let huge = search_check_arguments("{\"queries\":[],\"offset\":9007199254740992}")
+    assert !huge.ok
+    assert huge.error_line.contains("offset: Too big: expected int to be <9007199254740991")
+
+    let nul = search_check_arguments("{\"queries\":[\"a\\u0000b\"],\"source\":\"  \"}")
+    assert nul.ok
+    assert nul.input.queries[0u64].len() == 3u64
+    assert nul.input.source == .Some("  ")
+
+    let dup = search_check_arguments("{\"queries\":[\"first\"],\"queries\":[\"last\"]}")
+    assert dup.ok
+    assert dup.input.queries.len() == 1u64
+    assert dup.input.queries[0u64] == "last"
+}
+
+test "search keeps every hit inside its session, worktree and project scope" {
+    provide { Sqlite, std.sys.Host, ShimSafe } {
+        let tmp = std.r#test.TempDir.with_prefix("cm-search-scope-")?
+        defer tmp.close_quiet()
+        let root = tmp.path().clone()
+        std.sys.Fs.make_dir_all(std.path.join(root.clone(), "store"))?
+        let db_path = std.path.join(std.path.join(root.clone(), "store"), "context.db")
+        let store = open_store(db_path.clone())?
+        let c1: Vec<StoreChunk> = [StoreChunk { ord: 0i64, body: "alpha first session first worktree".clone(), title: "" }]
+        let c2: Vec<StoreChunk> = [StoreChunk { ord: 0i64, body: "alpha second session first worktree".clone(), title: "" }]
+        let c3: Vec<StoreChunk> = [StoreChunk { ord: 0i64, body: "alpha first session second worktree".clone(), title: "" }]
+        let c4: Vec<StoreChunk> = [StoreChunk { ord: 0i64, body: "alpha second session second worktree".clone(), title: "" }]
+        let _ = store_index_text(store, "s1", "/wt/a", "claude-code", "content", "first.ts", 1000i64, c1)?
+        let _ = store_index_text(store, "s2", "/wt/a", "claude-code", "content", "second.ts", 2000i64, c2)?
+        let _ = store_index_text(store, "s1", "/wt/b", "claude-code", "content", "third.ts", 3000i64, c3)?
+        let _ = store_index_text(store, "s2", "/wt/b", "claude-code", "content", "fourth.ts", 4000i64, c4)?
+
+        let sess = ctx_search_run(
+            store,
+            "{\"queries\":[\"alpha\"],\"scope\":\"session\"}",
+            "s1",
+            "/wt/a",
+            "claude-code",
+            db_path.clone()
+        )
+        assert !sess.is_error
+        assert sess.text.contains("first.ts #0: alpha first session first worktree")
+        assert sess.text.contains("third.ts #0: alpha first session second worktree")
+        assert !sess.text.contains("second.ts")
+        assert !sess.text.contains("fourth.ts")
+
+        let wt = ctx_search_run(
+            store,
+            "{\"queries\":[\"alpha\"],\"scope\":\"worktree\"}",
+            "s1",
+            "/wt/a",
+            "claude-code",
+            db_path.clone()
+        )
+        assert !wt.is_error
+        assert wt.text.contains("first.ts #0: alpha first session first worktree")
+        assert wt.text.contains("second.ts #0: alpha second session first worktree")
+        assert !wt.text.contains("third.ts")
+        assert !wt.text.contains("fourth.ts")
+
+        let proj = ctx_search_run(
+            store,
+            "{\"queries\":[\"alpha\"],\"scope\":\"project\"}",
+            "s1",
+            "/wt/a",
+            "claude-code",
+            db_path.clone()
+        )
+        assert !proj.is_error
+        assert proj.text.contains("first.ts #0:")
+        assert proj.text.contains("second.ts #0:")
+        assert proj.text.contains("third.ts #0:")
+        assert proj.text.contains("fourth.ts #0:")
+
+        // A timeline has the same scope boundary and orders by time.
+        let timeline = ctx_search_run(
+            store,
+            "{\"queries\":[],\"scope\":\"session\",\"sort\":\"timeline\"}",
+            "s1",
+            "/wt/a",
+            "claude-code",
+            db_path.clone()
+        )
+        assert !timeline.is_error
+        let fi = timeline.text.find("first.ts")?
+        let ti = timeline.text.find("third.ts")?
+        assert fi < ti
+        assert !timeline.text.contains("second.ts")
+
+        let blank_source = ctx_search_run(
+            store,
+            "{\"queries\":[\"alpha\"],\"source\":\"  \"}",
+            "s1",
+            "/wt/a",
+            "claude-code",
+            db_path.clone()
+        )
+        assert !blank_source.is_error
+        assert blank_source.text.contains("first.ts #0:")
+
+        let bad_timeline = ctx_search_run(
+            store,
+            "{\"queries\":[],\"sort\":\"timeline\",\"offset\":1}",
+            "s1",
+            "/wt/a",
+            "claude-code",
+            db_path.clone()
+        )
+        assert bad_timeline.is_error
+        assert bad_timeline.text.starts_with("Invalid argument offset.")
+
+        let unknown = ctx_search_run(
+            store,
+            "{\"queries\":[\"alpha\"],\"source\":\"missing.ts\"}",
+            "s1",
+            "/wt/a",
+            "claude-code",
+            db_path.clone()
+        )
+        assert unknown.is_error
+        assert unknown.text.contains("is not a stored source")
+
+        let card = ctx_search_run(
+            store,
+            "{\"queries\":[],\"source\":\"first.ts\"}",
+            "s1",
+            "/wt/a",
+            "claude-code",
+            db_path.clone()
+        )
+        assert !card.is_error
+        assert card.text.contains("Source ")
+        assert card.text.contains("Label:\nfirst.ts")
+
+        close_store(store)
+    }
+}
+
+test "ordered read writes the lost bet after answering" {
+    provide { Sqlite, std.sys.Host, ShimSafe } {
+        let tmp = std.r#test.TempDir.with_prefix("cm-search-lost-")?
+        defer tmp.close_quiet()
+        let root = tmp.path().clone()
+        std.sys.Fs.make_dir_all(std.path.join(root.clone(), "store"))?
+        let db_path = std.path.join(std.path.join(root.clone(), "store"), "context.db")
+        let store = open_store(db_path.clone())?
+        let chunks: Vec<StoreChunk> = [StoreChunk { ord: 0i64, body: "ordered body with no query word".clone(), title: "" }]
+        let _ = store_index_text(store, "s1", "/wt/a", "claude-code", "content", "shell:echo hi#1", 1000i64, chunks)?
+        let out = ctx_search_run(
+            store,
+            "{\"queries\":[\"unmatchedterm\"],\"source\":\"shell:echo hi#1\"}",
+            "s1",
+            "/wt/a",
+            "claude-code",
+            db_path.clone()
+        )
+        assert !out.is_error
+        assert out.text.contains("in order, bytes 0-")
+        assert out.text.contains("ordered body with no query word")
+        assert sr_is_lost_bet(store, "s1", "shell:echo hi")?
+        close_store(store)
+    }
+}

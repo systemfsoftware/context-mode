@@ -2162,7 +2162,7 @@ describe("ADR-0015 repo: README thesis, links and figures (D-README-THESIS-1)", 
       // The step text is its first paragraph; an indented sub-part below it (step 5: Code Mode, D-TIC-README-2) is not counted.
       const sentences = s.split("\n\n")[0].split(". ").length;
       assert.ok(sentences >= 2 && sentences <= 6, `step has ${sentences} sentences: ${s.slice(0, 80)}`);
-      assert.ok(s.includes("](src/") || s.includes("](docs/architecture/adr/") || s.includes("](docs/v2/adr/"), `step has no source or ADR link: ${s.slice(0, 80)}`);
+      assert.ok(s.includes("](src/") || s.includes("](blood/") || s.includes("](docs/architecture/adr/") || s.includes("](docs/v2/adr/"), `step has no source or ADR link: ${s.slice(0, 80)}`);
     }
     const order = ["install", "SessionStart", "PreToolUse", "sandbox", "index", "PostToolUse", "compaction", "context.db", "exit 0"];
     let at = -1;

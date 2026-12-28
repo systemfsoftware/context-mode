@@ -10,7 +10,7 @@ import { CONC } from "./_lib/concurrency.mjs";
 import { rewriteWindowsBuildTools as rw } from "../src/core/sandbox/win-build.ts";
 import { ctxExecute } from "../src/core/tools/execute.ts";
 import { ctxIndex } from "./_lib/binary-tools.mjs";
-import { ctxSearch } from "../src/core/tools/search.ts";
+import { ctxSearch } from "./_lib/binary-tools.mjs";
 
 describe("ADR-0017: every v1 PreToolUse call through the built v2 hook bundle", () => {
   // Differential test: every PreToolUse call the v1 suite makes (tests/fixtures/v1-cases/pretooluse.json, recorded from
