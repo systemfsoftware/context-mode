@@ -396,7 +396,7 @@ pub fn idx_store_error_line(e: StoreError) -> str {
     }
 }
 
-pub fn idx_write_owner(config_dir: str, project_key: str, server_id: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ShimSafe, Sqlite } {
+pub fn idx_write_owner(config_dir: str, project_key: str, server_id: str, sweep: bool) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ShimSafe, Sqlite } {
     let dir = std.path.join(std.path.join(std.path.join(config_dir.clone(), "projects"), project_key), "owners")
     let owner_file = std.path.join(dir.clone(), "${server_id}.pid")
     let first = !pt_exists(owner_file.clone())
@@ -408,7 +408,7 @@ pub fn idx_write_owner(config_dir: str, project_key: str, server_id: str) -> boo
     }
     match res {
         .Ok(_) => {
-            if first {
+            if first && sweep {
                 store_sweep_dead_projects(config_dir)
             }
             true

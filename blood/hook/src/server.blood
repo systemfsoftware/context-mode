@@ -1209,7 +1209,7 @@ fn worker_store_handle(
                 return .Err(e)
             },
         }
-        if !idx_write_owner(config_dir.clone(), project.project_key.clone(), server_id) {
+        if !idx_write_owner(config_dir.clone(), project.project_key.clone(), server_id, true) {
             close_store(db)
             return .Err(StoreError { kind: .Io, code: 0i64, message: "owner write failed".clone(), found: 0i64 })
         }
@@ -1243,6 +1243,7 @@ priv fn idx_worker_handle_msg(
     msg: str,
     mut slots: Vec<FetchSlot>,
     mut stores: Vec<StoreEntry>,
+    mut owned: Vec<bool>,
     ctl: std.sync.Sink<str>,
     lock: Shared<Mutex<u64>>,
     agent: str,
@@ -1345,7 +1346,7 @@ priv fn idx_worker_handle_msg(
                     return true
                 },
             }
-            let reply = tool_dispatch_run(tool_name.clone(), params.clone(), agent.clone(), server_id.clone(), config_dir.clone(), project_res, session_id, node.clone(), db)
+            let reply = tool_dispatch_run(tool_name.clone(), params.clone(), agent.clone(), server_id.clone(), config_dir.clone(), project_res, session_id, node.clone(), db, mut owned)
             write_tool_reply(lock, host_id, params, reply)
             maybe_stop_for_marker(server_id.clone(), config_dir.clone())
         },
@@ -1365,6 +1366,7 @@ priv fn idx_worker_run(rx: std.sync.Receiver<str>, lock: Shared<Mutex<u64>>, ctl
     let node = match str_field(cc, "node") { .Some(v) => v, .None => "node".clone() }
     let config_dir = match str_field(cc, "configDir") { .Some(v) => v, .None => "".clone() }
     let stores: Vec<StoreEntry> = []
+    let owned: Vec<bool> = [false]
     let slots: Vec<FetchSlot> = Vec.new_linear<FetchSlot>()
     let chunk = std.bytes.Bytes.with_capacity(65536)
     let running = true
@@ -1375,7 +1377,7 @@ priv fn idx_worker_run(rx: std.sync.Receiver<str>, lock: Shared<Mutex<u64>>, ctl
                 .Ok(msg) => {
                     processed = true
                     let hs = ctl.share()
-                    let cont = idx_worker_handle_msg(msg, mut slots, mut stores, hs, lock, agent.clone(), server_id.clone(), node.clone(), config_dir.clone())
+                    let cont = idx_worker_handle_msg(msg, mut slots, mut stores, mut owned, hs, lock, agent.clone(), server_id.clone(), node.clone(), config_dir.clone())
                     hs.release()
                     if !cont {
                         abort_all_slots(move slots)
@@ -1407,7 +1409,7 @@ priv fn idx_worker_run(rx: std.sync.Receiver<str>, lock: Shared<Mutex<u64>>, ctl
                 },
             }
             let hs = ctl.share()
-            let cont = idx_worker_handle_msg(msg, mut slots, mut stores, hs, lock, agent.clone(), server_id.clone(), node.clone(), config_dir.clone())
+            let cont = idx_worker_handle_msg(msg, mut slots, mut stores, mut owned, hs, lock, agent.clone(), server_id.clone(), node.clone(), config_dir.clone())
             hs.release()
             if !cont {
                 abort_all_slots(move slots)

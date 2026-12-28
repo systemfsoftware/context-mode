@@ -23,13 +23,14 @@ pub fn tool_dispatch_run(
     project_res: IdxProjectResult,
     session_id: str,
     node: str,
-    store: u64
+    store: u64,
+    mut owned: Vec<bool>
 ) -> IndexReply needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ShimSafe } {
     if tool_name == "ctx_index" {
         return idx_ctx_index_content(params_raw, agent, server_id, project_res, session_id, node, store)
     }
     if tool_name == "ctx_stats" {
-        return stats_tool_run(params_raw, agent, project_res, session_id, server_id, config_dir, store)
+        return stats_tool_run(params_raw, agent, project_res, session_id, server_id, config_dir, store, mut owned)
     }
     IndexReply { text: "Unknown tool. Fix: run ctx_doctor.".clone(), is_error: true, sandbox_bytes: 0i64, outside_root: false }
 }
