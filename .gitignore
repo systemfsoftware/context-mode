@@ -36,7 +36,6 @@ hooks/security.bundle.mjs
 gh-cli-cache/
 tasks/
 .playwright-mcp/
-AGENTS.md
 context-mode-guidance-*/
 .claude/worktrees/
 
@@ -64,3 +63,6 @@ context-mode-guidance-*/
 tools/pricing/litellm-catalog.json
 /.cocoindex_code/
 /.kilo/
+# Compound Engineering: per-machine settings and scratch stay local.
+.compound-engineering/*.local.yaml
+.context/compound-engineering/

@@ -430,6 +430,34 @@ describe("ADR-0007 call shape on every host", () => {
     await client.close();
   });
 
+  for (const first of ["content", "path"]) {
+    test(`one server, two projects, first call by ${first}: each text is stored in its own project only`, async (t) => {
+      const client = codexClient(bundleDir);
+      t.after(() => client.kill());
+      await hello(client);
+      const call = async (cwd, name, args) => {
+        const r = await client.request("tools/call", { name, arguments: args, _meta: { [SANDBOX_META]: { sandboxCwd: pathToFileURL(cwd).href } } });
+        return { isError: r.isError === true, text: r.content[0].text };
+      };
+      const projects = ["one", "two"].map((n) => ({ dir: join(root, `${first}-${n}`), word: `${first}marker${n}` }));
+      for (const p of projects) {
+        mkdirSync(p.dir);
+        execFileSync("git", ["init", "-q", p.dir]);
+        writeFileSync(join(p.dir, "notes.txt"), `${p.word} written in this project\n`);
+      }
+      for (const p of projects) {
+        const saved = await call(p.dir, "ctx_index", first === "path" ? { path: "notes.txt" } : { content: `${p.word} written in this project`, source: p.word });
+        assert.equal(saved.isError, false, saved.text);
+      }
+      for (const [own, other] of [projects, [...projects].reverse()]) {
+        const found = await call(own.dir, "ctx_search", { queries: [own.word, other.word], scope: "project" });
+        assert.ok(found.text.includes(`${own.word} written`), found.text);
+        assert.ok(!found.text.includes(`${other.word} written`), found.text);
+      }
+      await client.close();
+    });
+  }
+
   // D-VSCODE-ROOTS-1 (host-audit vscode-1): VS Code cannot expand ${workspaceFolder} in the USER mcp.json (no folder in
   // that scope: variableResolver.ts throws, the server never starts) and spawns the server in HOME. It declares the roots
   // capability and answers roots/list with the open workspace folders (mcpServer.ts "Reflect workspaces into the MCP

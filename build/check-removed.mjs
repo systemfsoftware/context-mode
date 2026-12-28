@@ -99,6 +99,8 @@ const MAIN_TREE_SKILL_FILES = MAIN_TREE_SKILL_DIRS.flatMap((d) =>
   ["ctx-stats", "ctx-doctor", "ctx-upgrade"].map((n) => MAIN_TREE_PLUGIN_DIR + d + n + "/SKILL.md"));
 const MAIN_TREE_FILES = ["gemini-extension.json", "qwen-extension.json", "hooks/hooks.json", "hooks/qwen.json"];
 const REMOVED_BASENAMES = ["AGENTS.md", "GEMINI.md", "QWEN.md", "CLAUDE.md", "SYSTEM.md", "copilot-instructions.md"];
+// D-COMPOUND-1: the root AGENTS.md is ours; a copy anywhere else is still a retired platform file.
+const ROOT_AGENTS_FILE = "AGENTS.md";
 
 // The two retired tool names (00-architecture Assumption A3). Scan scope per D-M7-arch-4.
 const RETIRED_NAMES = ["ctx_fetch_and_index", "ctx_batch_execute"];
@@ -117,6 +119,7 @@ const ALLOWED_DIRS = [
   "scripts/release/",
   "blood/",
   "nix/",
+  "docs/solutions/", ".compound-engineering/", // D-COMPOUND-1: lessons and their tool settings; plans stay out
   ".github/",
   ".claude-plugin/", ".codex-plugin/", ".agents/plugins/",
   MAIN_TREE_PLUGIN_DIR,
@@ -138,6 +141,7 @@ const ALLOWED_FILES = [
   // Root files.
   "README.md", "CONTRIBUTING.md", "LICENSE", "stats.json", "package.json", "tsconfig.json", ".gitignore", ".gitattributes",
   ".fdignore", ".rgignore", "flake.nix", "flake.lock",
+  ROOT_AGENTS_FILE, "CODING_STANDARDS.md", "REVIEW.md",
   ...MAIN_TREE_FILES,
 ];
 
@@ -189,7 +193,7 @@ function check(repoRoot) {
     const removed =
       REMOVED_PATHS.some((e) => matchesRemoved(p, e)) ||
       (name === "SKILL.md" && !ALLOWED_SKILL_FILES.includes(p) && !MAIN_TREE_SKILL_FILES.includes(p)) ||
-      REMOVED_BASENAMES.includes(name);
+      (REMOVED_BASENAMES.includes(name) && p !== ROOT_AGENTS_FILE);
     if (removed) {
       found.push(p);
       continue;
