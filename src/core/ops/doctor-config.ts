@@ -13,6 +13,7 @@ import {
   OPENCODE_BASE_CONFIG_FILE, OPENCODE_CONFIG_FILES, OPENCODE_GIT_SPEC, OPENCODE_NPM_SPEC_PREFIX, OPENCODE_MCP_COMMAND_FIELD, OPENCODE_PACKAGE_FIELD, OPENCODE_PLUGIN_KEY, OPENCODE_PLUGIN_PATH, OPENCODE_PLUGINS_KEY, OWN_MCP_ENTRY, OWN_TOOL_PREFIX, REGEX_ESCAPE,
   REGEX_SPECIAL_CHARS, SETTINGS_FILE, TOOL_HOOK_EVENTS, V1_PATH_SEPS, VSCODE_CLAUDE_HOOKS_SETTING,
   VSCODE_DIR_NAME, VSCODE_SETTINGS_FILE, OMP_CONTENT_INFO, OMP_ENABLE_COMMAND, OMP_FLOOR_INFO, OMP_IMPORT_INFO, OMP_MIN_VERSION, OMP_PRINT_MODE_INFO,
+  HOOK_BINARY_FILE,
   OMP_SCRIPTS_INFO, PI_PACKAGE_JSON_FILE, REPLACE_TRIGGER_ENV, REPLACE_TRIGGER_RETIRED_INFO,
 } from "../contracts/constants.ts";
 import type { AdapterRow, AgentId, DoctorRow } from "../contracts/types.ts";
@@ -20,7 +21,7 @@ import { hasReplace } from "../../adapters/table.ts";
 import { claudeDirOf, codexDirOf, copilotDirOf, homeDirOf, kiroDirOf, ompPluginsDirOf, opencodeDirOf, ownMcpFileOf, piAgentDirOf } from "../project/config-dir.ts";
 import { hostText } from "./host-text.ts";
 import { detectV1, type V1Scope } from "./detect-v1.ts";
-import { hostConfigValueAt, isNodeCommand, mergeOwnEntries, opencodePluginFile, parseHostConfig, readHostConfig } from "./host-config.ts";
+import { hostConfigValueAt, isHookBinaryCommand, isNodeCommand, mergeOwnEntries, opencodePluginFile, parseHostConfig, readHostConfig } from "./host-config.ts";
 import { isBinaryOwnHookCommand } from "./hook-command.ts";
 import { marketplaceChoice, resolvePluginRoot } from "./plugin-root.ts";
 import { ownBundleDir } from "./bundle-dir.ts";
@@ -119,6 +120,7 @@ function mcpFile(row: AdapterRow, home: string, env: NodeJS.ProcessEnv): string 
 // and the switch in config.toml [plugins."context-mode@context-mode"]. D3 reads those when the switch is on.
 const CODEX_PLUGIN_KEY = `${SERVER_KEY}@${SERVER_KEY}`;
 const CODEX_PLUGIN_SUBDIR = ".codex-plugin";
+const CODEX_PLUGIN_MCP_COMMAND = "./" + HOOK_BINARY_FILE;
 const CODEX_PLUGIN_MCP_FILE = "mcp.json";
 const CODEX_PLUGIN_HOOKS_FILE = "hooks.json";
 const MCP_SERVERS_FIELD = "mcpServers";
@@ -147,14 +149,13 @@ function codexNativeDir(env: NodeJS.ProcessEnv, home: string): string | null {
   return found.length === 0 ? null : found[found.length - 1];
 }
 
-/** The plugin's MCP entry: node, the bundle, --agent codex. cwd "." is the plugin dir; the server finds the workspace in _meta. */
+/** The plugin's MCP entry: ./hook server --agent codex. cwd "." is the plugin dir; the server finds the workspace in _meta. */
 function nativeMcpWrong(dir: string, row: AdapterRow): boolean {
   try {
     const entry = hostConfigValueAt(readParsed(row.id, join(dir, CODEX_PLUGIN_MCP_FILE)).value, [MCP_SERVERS_FIELD, SERVER_KEY]);
     if (!isObject(entry)) return true;
     const args = list(entry[MCP_ARGS_FIELD]);
-    const script = args[0];
-    return entry.command !== HOST_NODE_COMMAND || typeof script !== "string" || !script.endsWith(SERVER_ENTRY_FILE)
+    return entry.command !== CODEX_PLUGIN_MCP_COMMAND || args[0] !== "server"
       || args[1] !== AGENT_ARG || args[2] !== row.id || args.length !== 3;
   } catch {
     return true;
@@ -286,8 +287,8 @@ export function opencodeDirPlugin(dirs: readonly string[]): string | undefined {
 function opencodeMcpOwn(entry: unknown): boolean {
   if (!isObject(entry)) return false;
   const cmd = Array.isArray(entry[OPENCODE_MCP_COMMAND_FIELD]) ? entry[OPENCODE_MCP_COMMAND_FIELD] as unknown[] : [entry[MCP_COMMAND_FIELD], ...list(entry[MCP_ARGS_FIELD])];
-  const [node, script, flag, agent] = cmd;
-  return isNodeCommand(node) && typeof script === "string" && lastSegment(script) === SERVER_ENTRY_FILE && flag === AGENT_ARG && agent === "opencode";
+  const [bin, sub, flag, agent] = cmd;
+  return isHookBinaryCommand(bin) && sub === "server" && flag === AGENT_ARG && agent === "opencode";
 }
 
 /** D-R49-DOCTOR-1339-2: OpenCode loads and merges every config file it finds (opencode.jsonc and opencode.json in the

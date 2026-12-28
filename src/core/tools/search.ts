@@ -4,7 +4,7 @@
 // (ContentStore + SessionDB + auto-memory, oldest first, epoch-ms `after` cursor).
 import { z } from "zod/v4";
 import { DECISION_SOURCE, LABEL_PAGE_BYTES, MAX_CHUNK_BYTES, OUTPUT_CAP, SEARCH_PAGE_SIZE, SEARCH_REPLY_HITS, SNIPPET_MAX_BYTES } from "../contracts/constants.ts";
-import { formatError } from "../contracts/errors.ts";
+import { formatError, unknownField } from "../contracts/errors.ts";
 import type { CtxSearchInput, DbHandle, Hit, SearchScope, TimelineRow, ToolContext, ToolReply } from "../contracts/types.ts";
 import { capBytes } from "../sandbox/cap.ts";
 import { closeDb, openDb } from "../store/db.ts";
@@ -16,10 +16,6 @@ import { fitRow, jsonRows, namedKeys } from "../index/shape.ts";
 // DECISIONS-r9 V23, M23: six keys, strict (unknown key -> the SDK's isError); offset/after are
 // non-negative integers; an empty `queries` array is valid input. impl/05 §6 error table, D-M2-arch-3:
 // the SDK's one isError line for an unknown key carries the UNKNOWN_FIELD text, which names "queries".
-export function unknownField(issue: z.core.$ZodRawIssue): string | undefined {
-  return issue.code === "unrecognized_keys" ? formatError("UNKNOWN_FIELD", { f: issue.keys[0] }) : undefined;
-}
-
 export const ctxSearchSchema = z.object({
   queries: z.array(z.string()),
   scope: z.enum(["session", "worktree", "project"]).optional(),

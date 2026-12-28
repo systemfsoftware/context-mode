@@ -10,7 +10,7 @@ import { z } from "zod/v4";
 import {
   BACKGROUND_HOLD_NOTE, BACKGROUND_REPLY_PREFIX, CANCELLED_LINE, EXEC_LANGUAGES, EXEC_PREVIEW_BYTES, EXEC_TIMEOUT_MS, OUTPUT_CAP, SHELL_FAMILY, SOURCE_LABEL_MAX_CHARS,
 } from "../contracts/constants.ts";
-import { CtxError } from "../contracts/errors.ts";
+import { CtxError, unknownField } from "../contracts/errors.ts";
 import type { ExecuteInput, JournalFacts, ToolContext, ToolReply } from "../contracts/types.ts";
 import { moreLine, selectChunks } from "../index/select.ts";
 import { canonicalKey } from "../journal/append.ts";
@@ -23,7 +23,6 @@ import { runProcess, type RunResult } from "../sandbox/spawn.ts";
 import { nodeLaunch } from "../sandbox/host-node.ts";
 import { closeDb, openDb } from "../store/db.ts";
 import { indexText } from "../index/text.ts";
-import { unknownField } from "./search.ts";
 
 export type { ExecuteInput } from "../contracts/types.ts";
 

@@ -1,4 +1,5 @@
 // impl/01 §4, impl/00 §3.3. Every error is one line: "<cause>. Fix: <action>" (P1, PRD §13).
+import type { z } from "zod/v4";
 
 export type ErrorCode =
   | "NODE_TOO_OLD" | "NO_SQLITE" | "DB_GONE" | "NO_PROJECT" | "UNKNOWN_FIELD"
@@ -60,6 +61,11 @@ export function formatError(code: ErrorCode, vars: Record<string, string | numbe
     i = j + 1;
   }
   return out;
+}
+
+// 00 §5.2 step 1: a strict object schema whose unknown key carries the UNKNOWN_FIELD text.
+export function unknownField(issue: z.core.$ZodRawIssue): string | undefined {
+  return issue.code === "unrecognized_keys" ? formatError("UNKNOWN_FIELD", { f: issue.keys[0] }) : undefined;
 }
 
 export class CtxError extends Error {

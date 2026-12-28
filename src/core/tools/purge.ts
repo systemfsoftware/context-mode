@@ -12,10 +12,10 @@ import {
   SQLITE_BUSY_CODE,
   SQLITE_PRIMARY_CODE_MASK,
 } from "../contracts/constants.ts";
+import { unknownField } from "../contracts/errors.ts";
 import type { CtxPurgeInput, DbHandle, ToolContext, ToolReply } from "../contracts/types.ts";
 import { closeDb, openDb, withWrite } from "../store/db.ts";
 import { deleteChunkRows, pickSource } from "../store/fts.ts";
-import { unknownField } from "./search.ts";
 
 export type { CtxPurgeInput } from "../contracts/types.ts";
 

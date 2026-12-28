@@ -8,7 +8,7 @@ import {
   UPGRADE_HOST_AREA, UPGRADE_HOST_COMMAND, UPGRADE_MODES, UPGRADE_NOT_FOUND, UPGRADE_PLUGIN_ROOT_AREA,
   UPGRADE_RESTART_LINE, UPGRADE_TABLE_HEADER, UPGRADE_TABLE_RULE,
 } from "../contracts/constants.ts";
-import { CtxError } from "../contracts/errors.ts";
+import { CtxError, unknownField } from "../contracts/errors.ts";
 import type { AdapterRow, CtxUpgradeInput, ProjectContext, ToolContext, ToolReply, UpgradeChangeRow } from "../contracts/types.ts";
 import { getAdapter } from "../../adapters/table.ts";
 import { claudeDirOf, hostUpdateCommand, copilotDirOf, geminiDirOf, kiroDirOf, opencodeDirOf, piAgentDirOf, requireHomeDir } from "../project/config-dir.ts";
@@ -18,7 +18,6 @@ import { ownBundleDir } from "../ops/bundle-dir.ts";
 import { resolvePluginRoot } from "../ops/plugin-root.ts";
 import { runUninstall } from "../ops/uninstall.ts";
 import { removeV1, type V1Removal } from "../ops/v1-remove.ts";
-import { unknownField } from "./search.ts";
 
 export type { CtxUpgradeInput } from "../contracts/types.ts";
 

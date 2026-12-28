@@ -55,9 +55,9 @@ const bundleArg = (row: AdapterRow, file: string): string => {
   const root = PLUGIN_ROOT_VAR[row.id];
   return root === undefined ? file : root + "/" + file;
 };
-const serverArg = (row: AdapterRow): string => {
+const serverBinaryArg = (row: AdapterRow): string => {
   const prefix = SERVER_PATH_PREFIX[row.id];
-  return prefix === undefined ? bundleArg(row, SERVER_BUNDLE) : prefix + SERVER_BUNDLE;
+  return prefix === undefined ? bundleArg(row, HOOK_BINARY_FILE) : prefix + HOOK_BINARY_FILE;
 };
 const bundleCmd = (row: AdapterRow, file: string): string => {
   const prefix = HOOK_PATH_PREFIX[row.id];
@@ -163,7 +163,7 @@ function mcpManifest(row: AdapterRow, version: string): JsonObject {
     name: SERVER_KEY,
     version,
     description: devMeta().description,
-    mcpServers: { [SERVER_KEY]: { command: NODE_COMMAND, args: [serverArg(row), AGENT_FLAG, row.id] } },
+    mcpServers: { [SERVER_KEY]: { command: serverBinaryArg(row), args: ["server", AGENT_FLAG, row.id] } },
   };
 }
 
@@ -206,7 +206,7 @@ function codexPlugin(row: AdapterRow, version: string): [string, JsonObject][] {
       interface: { displayName: SERVER_KEY, category: "Productivity" },
     }],
     [CODEX_PLUGIN_DIR + "/mcp.json", { mcpServers: { [SERVER_KEY]: {
-      command: NODE_COMMAND, args: ["./" + SERVER_BUNDLE, AGENT_FLAG, row.id], cwd: ".", default_tools_approval_mode: "approve" } } }],
+      command: "./" + HOOK_BINARY_FILE, args: ["server", AGENT_FLAG, row.id], cwd: ".", default_tools_approval_mode: "approve" } } }],
     [CODEX_PLUGIN_DIR + "/hooks.json", nestedShape(row, seconds(row), true, hookCmd)],
   ];
 }
@@ -230,7 +230,7 @@ function zcodePlugin(row: AdapterRow, version: string): [string, JsonObject][] {
   return [
     [ZCODE_PLUGIN_DIR + "/plugin.json", {
       name: SERVER_KEY, version, description: devMeta().description, author: author(),
-      mcpServers: { [SERVER_KEY]: { command: NODE_COMMAND, args: [ZCODE_PLUGIN_ROOT + "/" + SERVER_BUNDLE, AGENT_FLAG, row.id] } },
+      mcpServers: { [SERVER_KEY]: { command: ZCODE_PLUGIN_ROOT + "/" + HOOK_BINARY_FILE, args: ["server", AGENT_FLAG, row.id] } },
       hooks: "./" + ZCODE_PLUGIN_DIR + "/hooks.json",
     }],
     [ZCODE_PLUGIN_DIR + "/hooks.json", { hooks }],

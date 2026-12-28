@@ -990,7 +990,7 @@ function diskRow(row: CheckRow, n: NativePlugin, dir: string): CheckRow {
   const bundle = (f: string): string => path.join(dir, ...EXT_BUNDLE_DIR, f);
   const hook = [bundle(HOOK_BINARY_FILE), AGENT_FLAG, row.id, HOOK_NODE_ARG, hookNodeOf(row.hookRunCommand)];
   return { ...nativeRow(row, n), listCommand: undefined,
-    serverCommand: [row.serverCommand[0], bundle(SERVER_BUNDLE), AGENT_FLAG, row.id],
+    serverCommand: [bundle(HOOK_BINARY_FILE), "server", AGENT_FLAG, row.id, HOOK_NODE_ARG, hookNodeOf(row.hookRunCommand)],
     hookRunCommand: hook,
     ...(row.hookCommand ? { hookCommand: hook } : {}) };
 }

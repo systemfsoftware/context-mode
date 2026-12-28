@@ -50,10 +50,10 @@ export function route(argv: readonly string[], version: string, stdinTTY = true)
   }
   // D-1458-BARE-MCP-1: a host that spawns the bare bin on a pipe (Zed, v1 `"command": "context-mode", "args": []`) gets the
   // MCP server, as v1 did; a terminal gets help.
-  if (cmd === undefined && !stdinTTY) return { kind: "run", file: SERVER_FILE, args: [] };
+  if (cmd === undefined && !stdinTTY) return { kind: "run", file: HOOK_BINARY_FILE, args: ["server"], native: true };
   if (cmd === undefined || cmd === "-h" || cmd === "--help" || cmd === "help") return { kind: "exit", code: EXIT_OK, stdout: HELP };
   if (cmd === "-v" || cmd === "--version") return { kind: "exit", code: EXIT_OK, stdout: version + "\n" };
-  if (cmd === "server" || cmd === "mcp") return { kind: "run", file: SERVER_FILE, args: rest };
+  if (cmd === "server" || cmd === "mcp") return { kind: "run", file: HOOK_BINARY_FILE, args: ["server", ...rest], native: true };
   if (cmd === "hook") {
     if (rest.includes(AGENT_ARG)) return { kind: "run", file: HOOK_BINARY_FILE, args: rest, native: true };
     const [platform = ""] = rest;
