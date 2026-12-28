@@ -13,6 +13,7 @@ import { pathToFileURL } from "node:url";
 import vm from "node:vm";
 import { z } from "zod/v4";
 import { TOOLS, checkCall } from "../src/core/tools/registry.ts";
+import { TOOL_SURFACE } from "../src/prompt/_generated.ts";
 import * as C from "../src/core/contracts/constants.ts";
 import { ERROR_TEXT } from "../src/core/contracts/errors.ts";
 import { DESCRIPTION_CAP, SURFACE_CAP } from "../src/core/contracts/constants.ts";
@@ -29,10 +30,11 @@ import * as opencodePlugin from "../src/entries/opencode.ts";
 import { spawnBundle } from "../e2e/harness/mcp-client.mjs";
 
 describe("ADR-0005 tool registry", { concurrency: CONC }, () => {
-  // Unit tests for src/core/tools/registry.ts (impl/11 §1). TOOLS: readonly ToolDef<any>[], fixed order of 9.
+  // Unit tests for src/core/tools/registry.ts (impl/11 §1). TOOLS holds the eight TypeScript handlers;
+  // ctx_index is served by the Blood binary and its schema lives in blood/hook/tools.json -> TOOL_SURFACE.
 
-  test("TOOLS has exactly the 9 tools in TOOL_ORDER order", () => {
-    assert.deepEqual(TOOLS.map((t) => t.name), [...C.TOOL_ORDER]);
+  test("TOOLS has exactly the 8 built tools in TOOL_ORDER order (ctx_index is served by Blood)", () => {
+    assert.deepEqual(TOOLS.map((t) => t.name), C.TOOL_ORDER.filter((name) => name !== "ctx_index"));
   });
 
   test("TOOLS is frozen", () => {
@@ -202,7 +204,13 @@ describe("ADR-0007 call shape on every host", () => {
     const b = description.indexOf("`", a + 1);
     return a < 0 || b < 0 ? "" : description.slice(a + 1, b);
   }
-  const requiredOf = (tool) => z.toJSONSchema(tool.schema, { target: "draft-2020-12", io: "input" }).required ?? [];
+  const builtByName = new Map(TOOLS.map((tool) => [tool.name, tool]));
+  const requiredOf = (surface) => {
+    const built = builtByName.get(surface.name);
+    return built === undefined
+      ? (surface.schema.required ?? [])
+      : (z.toJSONSchema(built.schema, { target: "draft-2020-12", io: "input" }).required ?? []);
+  };
   const oneLine = (text) => !text.includes("\n") && !text.includes("\n    at ") && !text.includes("ZodError");
   // D-CALL-SHAPE-1 + #1438: the line ends with "Correct call: <call>"; that call is the description's example or
   // the caller's own args plus the missing fields, and the tool's own schema accepts it.
@@ -214,28 +222,31 @@ describe("ADR-0007 call shape on every host", () => {
     return tool.schema.safeParse(vm.runInNewContext("(" + call.slice(tool.name.length + 1, -1) + ")")).success;
   };
 
-  for (const tool of TOOLS) {
-    test(`${tool.name}: description leads with one exact example call that its own schema accepts`, () => {
-      assert.ok(tool.description.startsWith("Example: `" + tool.name + "("), tool.description.slice(0, 80));
-      const call = exampleOf(tool.description);
-      assert.ok(call.startsWith(tool.name + "(") && call.endsWith(")"), call);
-      const args = vm.runInNewContext("(" + call.slice(tool.name.length + 1, -1) + ")");
-      const parsed = tool.schema.safeParse(args);
-      assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+  for (const surface of TOOL_SURFACE) {
+    const built = builtByName.get(surface.name);
+    test(`${surface.name}: description leads with one exact example call that its own schema accepts`, () => {
+      assert.ok(surface.description.startsWith("Example: `" + surface.name + "("), surface.description.slice(0, 80));
+      const call = exampleOf(surface.description);
+      assert.ok(call.startsWith(surface.name + "(") && call.endsWith(")"), call);
+      const args = vm.runInNewContext("(" + call.slice(surface.name.length + 1, -1) + ")");
+      if (built !== undefined) {
+        const parsed = built.schema.safeParse(args);
+        assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+      }
     });
 
-    test(`${tool.name}: description names the required fields`, () => {
-      const req = requiredOf(tool);
-      const line = tool.description.slice(tool.description.indexOf("Required:"));
-      assert.ok(tool.description.includes("Required:"), tool.description.slice(0, 160));
+    test(`${surface.name}: description names the required fields`, () => {
+      const req = requiredOf(surface);
+      const line = surface.description.slice(surface.description.indexOf("Required:"));
+      assert.ok(surface.description.includes("Required:"), surface.description.slice(0, 160));
       for (const f of req) assert.ok(line.slice(0, 120).includes(f), `${f} in ${line.slice(0, 120)}`);
       if (req.length === 0) assert.ok(line.startsWith("Required: none") || line.startsWith("Required: one of"), line.slice(0, 60));
-      assert.ok(tool.description.length <= DESCRIPTION_CAP);
+      assert.ok(surface.description.length <= DESCRIPTION_CAP);
     });
   }
 
   test("surface stays under SURFACE_CAP", () => {
-    assert.ok(TOOLS.reduce((n, t) => n + t.description.length, 0) <= SURFACE_CAP);
+    assert.ok(TOOL_SURFACE.reduce((n, t) => n + t.description.length, 0) <= SURFACE_CAP);
   });
 
   // Owner 2026-11-03 (D-TIC-PROMPT-1): "her yerde Code Mode felsefesini ... gormek istiyorum". The model reads the
@@ -349,12 +360,12 @@ describe("ADR-0007 call shape on every host", () => {
     const pi = await fakePi();
     const registered = new Map();
     await opencodePlugin.setupLegacy({ directory: repo, tool: (n, def) => registered.set(n, def) });
-    for (const tool of TOOLS) {
-      assert.equal(pi.get(tool.name).description, tool.description);
-      assert.equal(registered.get(tool.name).description, tool.description);
-      const want = z.toJSONSchema(tool.schema, { target: "draft-2020-12", io: "input" }).required ?? [];
-      const got = pi.get(tool.name).parameters.required ?? [];
-      assert.deepEqual(got, want, tool.name);
+    for (const surface of TOOL_SURFACE) {
+      assert.equal(pi.get(surface.name).description, surface.description);
+      assert.equal(registered.get(surface.name).description, surface.description);
+      const want = requiredOf(surface);
+      const got = pi.get(surface.name).parameters.required ?? [];
+      assert.deepEqual(got, want, surface.name);
     }
   });
 

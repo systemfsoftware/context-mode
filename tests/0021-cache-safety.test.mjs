@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { parseExecJson, requestsFromRollout, findBreaks, hitRatio, crossSessionRead, promptsFor } from "../e2e/live/cache/codex.mjs";
 import { AGENT_IDS } from "../src/core/contracts/agents.ts";
 import { TOOL_ORDER } from "../src/core/contracts/constants.ts";
-import { TOOLS } from "../src/core/tools/registry.ts";
+import { TOOL_SURFACE } from "../src/prompt/_generated.ts";
 import { INSTRUCTIONS } from "../src/entries/server.ts";
 import { parseSession, analyzeSession, percentile, armOf, workloadOf, summarize } from "../bench/cache/mine.mjs";
 import * as opencodePlugin from "../src/entries/opencode.ts";
@@ -199,8 +199,8 @@ describe("ADR-0021 prefix determinism across starts", () => {
 
   test("prefix: instructions and every tool description are the src/prompt/*.md bytes, nothing added at run time", () => {
     assert.equal(INSTRUCTIONS, readFileSync(path.join(REPO, "src", "prompt", "instructions.md"), "utf8"));
-    assert.deepEqual(TOOLS.map((t) => t.name), [...TOOL_ORDER]);
-    for (const t of TOOLS) {
+    assert.deepEqual(TOOL_SURFACE.map((t) => t.name), [...TOOL_ORDER]);
+    for (const t of TOOL_SURFACE) {
       assert.equal(t.description, readFileSync(path.join(REPO, "src", "prompt", "tools", t.name + ".md"), "utf8"), t.name);
     }
   });
