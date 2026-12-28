@@ -285,6 +285,199 @@ fn handle_tools_list(lock: Shared<Mutex<u64>>, id_raw: str, params_raw: str) -> 
     write_json_line(lock, "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result}")
 }
 
+fn perm_str_array(items: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let i: u64 = 0
+    while i < items.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_str(quote_json(items[i].clone()))
+        i += 1
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+fn perm_request(action: str, resources: Vec<str>, save: Vec<str>) -> str {
+    "{\"action\":${quote_json(action)},\"resources\":${perm_str_array(resources)},\"save\":${perm_str_array(save)}}"
+}
+
+fn perm_input_str(c: std.json.Cursor, key: str) -> Option<str> {
+    match pt_jc_field(c, key) {
+        .Some(v) => if pt_jc_is_str(v) {
+            match pt_jc_as_str(v) {
+                .Some(s) => if s != "" { .Some(s.clone()) } else { .None },
+                .None => .None,
+            }
+        } else {
+            .None
+        },
+        .None => .None,
+    }
+}
+
+fn perm_input_is_str(c: std.json.Cursor, key: str) -> bool {
+    match pt_jc_field(c, key) {
+        .Some(v) => pt_jc_is_str(v),
+        .None => false,
+    }
+}
+
+fn perm_input_command_array(c: std.json.Cursor) -> Vec<str> {
+    let out: Vec<str> = []
+    match pt_jc_field(c, "commands") {
+        .Some(v) => if pt_jc_is_arr(v) {
+            let i: u64 = 0
+            while i < 1_000_000 {
+                match pt_jc_at(v, i) {
+                    .Some(e) => {
+                        if pt_jc_is_str(e) {
+                            match pt_jc_as_str(e) {
+                                .Some(s) => out.push(s.clone()),
+                                .None => {},
+                            }
+                        }
+                    },
+                    .None => break,
+                }
+                i += 1
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+fn perm_shell_request(commands: Vec<str>) -> str {
+    let resources: Vec<str> = []
+    let i: u64 = 0
+    while i < commands.len() {
+        let parsed = pt_parse_shell(commands[i].clone())
+        let raws: Vec<str> = []
+        if parsed.ok {
+            let j: u64 = 0
+            while j < parsed.commands.len() {
+                let r = parsed.commands[j].raw.trim()
+                if r != "" {
+                    raws.push(r)
+                }
+                j += 1
+            }
+        }
+        if raws.len() > 0 {
+            let k: u64 = 0
+            while k < raws.len() {
+                resources.push(raws[k].clone())
+                k += 1
+            }
+        } else {
+            resources.push(commands[i].trim())
+        }
+        i += 1
+    }
+    let saved = clone_strs(resources)
+    perm_request("shell", resources, saved)
+}
+
+fn perm_read_request(base: str, p: str) -> str needs { std.sys.Fs } {
+    let abs = pt_path_resolve(base, p)
+    let one: Vec<str> = []
+    one.push(std.text.replace(abs, "\\", "/"))
+    perm_request("read", clone_strs(one), one)
+}
+
+fn handle_permission_requests(lock: Shared<Mutex<u64>>, id_raw: str, params_raw: str) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let bytes = std.bytes.of_str(params_raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let tool = match str_field(c, "tool") { .Some(v) => v, .None => "".clone() }
+    let cwd = match str_field(c, "cwd") { .Some(v) => v, .None => "".clone() }
+    let base = match resolve_project("opencode", cwd.clone()) {
+        .Ok(p) => p.worktree,
+        _ => cwd.clone(),
+    }
+    let empty_bytes = std.bytes.of_str("{}")
+    let empty_cursor = std.json.Cursor.new(empty_bytes.view_of())
+    let input = match pt_jc_field(c, "input") {
+        .Some(v) => if pt_jc_is_obj(v) { v } else { empty_cursor },
+        .None => empty_cursor,
+    }
+    let out: Vec<str> = []
+    if tool == "ctx_execute" {
+        let language = match perm_input_str(input, "language") {
+            .Some(v) => v,
+            .None => "*".clone(),
+        }
+        let one: Vec<str> = []
+        one.push(language.clone())
+        out.push(perm_request(tool.clone(), clone_strs(one), one))
+        if pd_is_shell_language(.Some(language.clone())) && perm_input_is_str(input, "code") {
+            let code = match pt_jc_field(input, "code") {
+                .Some(v) => match pt_jc_as_str(v) { .Some(s) => s.clone(), .None => "".clone() },
+                .None => "".clone(),
+            }
+            let cmds: Vec<str> = []
+            cmds.push(code)
+            out.push(perm_shell_request(cmds))
+        }
+        match perm_input_str(input, "file") {
+            .Some(file) => out.push(perm_read_request(base.clone(), file)),
+            .None => {},
+        }
+    } else if tool == "ctx_batch" {
+        let commands = perm_input_command_array(input)
+        out.push(perm_request(tool.clone(), clone_strs(commands), clone_strs(commands)))
+        if commands.len() > 0 {
+            out.push(perm_shell_request(commands))
+        }
+    } else if tool == "ctx_index" {
+        let path = perm_input_str(input, "path")
+        let url = perm_input_str(input, "url")
+        let what = match path.clone() {
+            .Some(v) => v.clone(),
+            .None => match url.clone() {
+                .Some(v) => v.clone(),
+                .None => "*".clone(),
+            },
+        }
+        let one: Vec<str> = []
+        one.push(what)
+        out.push(perm_request(tool.clone(), clone_strs(one), one))
+        match path {
+            .Some(p) => out.push(perm_read_request(base.clone(), p.clone())),
+            .None => {},
+        }
+        match url.clone() {
+            .Some(u) => {
+                let urls: Vec<str> = []
+                urls.push(u.clone())
+                let any: Vec<str> = []
+                any.push("*".clone())
+                out.push(perm_request("webfetch", urls, any))
+            },
+            .None => {},
+        }
+    } else {
+        let any: Vec<str> = []
+        any.push("*".clone())
+        out.push(perm_request(tool.clone(), clone_strs(any), any))
+    }
+    let joined = std.bytes.Bytes.new()
+    joined.push_byte('[')
+    let oi: u64 = 0
+    while oi < out.len() {
+        if oi > 0 {
+            joined.push_byte(',')
+        }
+        joined.push_str(out[oi].clone())
+        oi += 1
+    }
+    joined.push_byte(']')
+    let result = joined.to_str() ?? "[]"
+    write_json_line(lock, "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result}")
+}
+
 fn handle_tools_call(
     lock: Shared<Mutex<u64>>,
     idx_sink: std.sync.Sink<str>,
@@ -306,7 +499,7 @@ fn handle_tools_call(
         .None => "".clone(),
     }
     let sid = session_id_of(meta_raw.clone(), agent.clone(), server_id.clone())
-    if name == "ctx_index" {
+    if tool_dispatch_owns(name.clone()) {
         let project_raw = match idx_resolve_project(agent.clone(), meta_raw.clone(), clone_strs(forward), state[3].clone()) {
             .Ok(p) => {
                 let common = match p.common_dir {
@@ -317,7 +510,8 @@ fn handle_tools_call(
             },
             .Err(e) => "{\"ok\":false,\"error\":${quote_json(idx_project_error_line(e))}}",
         }
-        let job = "{\"kind\":\"idx\",\"hostIdRaw\":$id_raw,\"params\":$params_raw,\"sessionId\":${quote_json(sid)},\"project\":$project_raw}"
+        let tool_name = name.clone()
+        let job = "{\"kind\":\"idx\",\"tool\":${quote_json(tool_name)},\"hostIdRaw\":$id_raw,\"params\":$params_raw,\"sessionId\":${quote_json(sid)},\"project\":$project_raw}"
         match idx_sink.send(job) {
             .Ok(_) => {}
             .Err(_) => emit_error(lock, id_raw, -32603i64, "ctx_index worker unavailable"),
@@ -422,6 +616,12 @@ priv fn handle_request(lock: Shared<Mutex<u64>>, ctl: std.sync.Sink<str>, idx_si
     if msg.method == "server/discover" {
         if msg.has_id {
             handle_server_discover(lock, msg.id_raw, msg.params_raw)
+        }
+        return
+    }
+    if msg.method == "context-mode/permission-requests" {
+        if msg.has_id {
+            handle_permission_requests(lock, msg.id_raw, msg.params_raw)
         }
         return
     }
@@ -1080,7 +1280,8 @@ priv fn idx_worker_handle_msg(
     let params = match raw_field(c, "params") { .Some(v) => v, .None => "{}".clone() }
     let session_id = match str_field(c, "sessionId") { .Some(v) => v, .None => "".clone() }
     let project_raw = match raw_field(c, "project") { .Some(v) => v, .None => "{}".clone() }
-    match idx_ctx_index_url_request(params.clone()) {
+    let tool_name = match str_field(c, "tool") { .Some(v) => v, .None => "ctx_index".clone() }
+    match tool_dispatch_url_request(tool_name.clone(), params.clone()) {
         .Some(url) => {
             let req = idx_fetch_request(url.clone())
             match idx_helper_spawn(node.clone(), req) {
@@ -1103,7 +1304,7 @@ priv fn idx_worker_handle_msg(
                             return true
                         },
                     }
-                    let reply = idx_ctx_index_url_start_failed(params.clone(), agent.clone(), server_id.clone(), project_res, session_id, db)
+                    let reply = tool_dispatch_url_start_failed(tool_name.clone(), params.clone(), agent.clone(), server_id.clone(), project_res, session_id, db)
                     write_tool_reply(lock, host_id, params, reply)
                     maybe_stop_for_marker(server_id.clone(), config_dir.clone())
                 },
@@ -1119,7 +1320,7 @@ priv fn idx_worker_handle_msg(
                     return true
                 },
             }
-            let reply = idx_ctx_index_content(params.clone(), agent.clone(), server_id.clone(), project_res, session_id, node.clone(), db)
+            let reply = tool_dispatch_run(tool_name.clone(), params.clone(), agent.clone(), server_id.clone(), project_res, session_id, node.clone(), db)
             write_tool_reply(lock, host_id, params, reply)
             maybe_stop_for_marker(server_id.clone(), config_dir.clone())
         },
@@ -1242,6 +1443,7 @@ priv fn idx_worker_run(rx: std.sync.Receiver<str>, lock: Shared<Mutex<u64>>, ctl
                     let params = match raw_field(jc, "params") { .Some(v) => v, .None => "{}".clone() }
                     let session_id = match str_field(jc, "sessionId") { .Some(v) => v, .None => "".clone() }
                     let project_raw = match raw_field(jc, "project") { .Some(v) => v, .None => "{}".clone() }
+                    let tool_name = match str_field(jc, "tool") { .Some(v) => v, .None => "ctx_index".clone() }
                     let project_res = idx_parse_project_result(project_raw)
                     let db = match worker_store_handle(mut stores, project_res.clone(), config_dir.clone(), server_id.clone()) {
                         .Ok(v) => v,
@@ -1252,9 +1454,9 @@ priv fn idx_worker_run(rx: std.sync.Receiver<str>, lock: Shared<Mutex<u64>>, ctl
                         },
                     }
                     let reply = if helper_out == "" {
-                        idx_ctx_index_url_start_failed(params.clone(), agent.clone(), server_id.clone(), project_res, session_id, db)
+                        tool_dispatch_url_start_failed(tool_name.clone(), params.clone(), agent.clone(), server_id.clone(), project_res, session_id, db)
                     } else {
-                        idx_ctx_index_url_finish(params.clone(), agent.clone(), server_id.clone(), project_res, session_id, url, helper_out, db)
+                        tool_dispatch_url_finish(tool_name.clone(), params.clone(), agent.clone(), server_id.clone(), project_res, session_id, url, helper_out, db)
                     }
                     write_tool_reply(lock, host_id, params, reply)
                     maybe_stop_for_marker(server_id.clone(), config_dir.clone())
