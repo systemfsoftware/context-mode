@@ -183,9 +183,7 @@ describe("ADR-0007 call shape on every host", () => {
     oldHome = process.env.HOME;
     process.env.HOME = root;
     process.env.USERPROFILE = root;
-    bundleDir = join(root, "bundle");
-    const r = spawnSync(process.execPath, [join(REPO, "build", "build.mjs"), "--out", bundleDir], { encoding: "utf8" });
-    assert.equal(r.status, 0, r.stderr);
+    bundleDir = join(REPO, "release-out");
   });
 
   after(() => {

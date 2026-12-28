@@ -111,7 +111,7 @@ describe("ADR-0021 prefix determinism across starts", () => {
 
 
   const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-  const SERVER = path.join(REPO, "src", "entries", "server.ts");
+  const SERVER = path.join(REPO, "release-out", "hook");
   const LINT = path.join(REPO, "build", "check-prompt-static.mjs");
   const STARTS = 5;
   const QUIET_MS = 400; // after tools/list, any list_changed the server would send arrives in this window
@@ -147,7 +147,7 @@ describe("ADR-0021 prefix determinism across starts", () => {
   function probe(agent, i) {
     const { cwd, env } = startEnv(agent, i);
     return new Promise((resolve, reject) => {
-      const p = spawn(process.execPath, [SERVER, "--agent", agent], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+      const p = spawn(SERVER, ["server", "--agent", agent], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
       let buf = "";
       let stderr = "";
       const replies = new Map();
