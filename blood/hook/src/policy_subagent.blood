@@ -526,10 +526,22 @@ fn psa_unique(names: Vec<str>) -> Vec<str> {
     out
 }
 
-pub fn tool_set_for_agent_type(agent: str, project_dir: str, agent_id: Option<str>, agent_type: Option<str>) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Fs } {
+pub fn tool_set_for_agent_type(agent: str, project_dir: str, agent_id: Option<str>, agent_type: Option<str>, manifest_tools: Option<Vec<str>>) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Fs } {
     match agent_id {
         .None => return .None,
         .Some(v) => if v == "" { return .None },
+    }
+    match manifest_tools {
+        .Some(list) => {
+            let out: Vec<str> = []
+            let i: u64 = 0
+            while i < list.len() {
+                out.push(psa_norm(agent, list[i]))
+                i += 1
+            }
+            return Option.Some(psa_unique(out))
+        },
+        .None => {},
     }
     let type = match agent_type {
         .Some(v) => v,

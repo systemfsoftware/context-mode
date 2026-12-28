@@ -575,7 +575,7 @@ fn pd_has_replace(agent: str) -> bool {
 }
 
 fn pd_dump_runs_then_replaces(agent: str) -> bool {
-    (agent == "claude-code" || agent == "copilot-cli" || agent == "pi" || agent == "omp" || agent == "opencode") && pd_has_replace(agent)
+    (agent == "claude-code" || agent == "copilot-cli" || agent == "pi" || agent == "omp") && pd_has_replace(agent)
 }
 
 fn pd_has_native_read(agent: str) -> bool {

@@ -1,9 +1,9 @@
-// src/entries/pi.ts — Pi extension, in-process (impl/12 §1-§3, impl/10 §10; DEVIATIONS D-M5-arch-1,
-// D-M5-A1-1, D-M5-P1-1). Pi loads `export default function (pi)` and wires handlers with
-// `pi.on(<event>, handler)`. No MCP child: TOOLS register through `pi.registerTool` and run in this
-// process. Every hook goes through handleHook with the D-M5-A1-1 raw shape (`type` = call-site name).
-// One instance per session (impl/12 A22): all state lives in this closure, none at module level, so a
-// reload leaves nothing behind (#983). No console writes: Pi owns the terminal (#868).
+// src/entries/pi.ts — Pi extension shim over one long-lived Blood server connection (impl/12 §1-§3,
+// impl/10 §10; DEVIATIONS D-M5-arch-1, D-M5-A1-1, D-M5-P1-1). Pi loads `export default function (pi)`
+// and wires handlers with `pi.on(<event>, handler)`. Tools and hooks go over the connection as
+// tools/call and hooks/event with the D-M5-A1-1 raw shape (`type` = call-site name); the host-specific
+// answer shapes stay here. One instance per session: all state lives in this closure, none at module
+// level, so a reload leaves nothing behind (#983). No console writes: Pi owns the terminal (#868).
 import { z } from "zod/v4";
 import { INSTRUCTIONS, TOOL_SURFACE } from "../prompt/_generated.ts";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -181,11 +181,16 @@ export function hookBinaryPath(): string {
   return existsSync(dev) ? dev : packaged;
 }
 
+const START_TIMEOUT_MS = 5000;
+export const HOOK_TIMEOUT_MS = 5000;
+
 interface PendingEntry {
   resolve: (msg: { result?: unknown; error?: { message?: string } }) => void;
   reject: (err: Error) => void;
   cleanup?: () => void;
 }
+
+type RefHandle = { ref?: () => void; unref?: () => void } | null | undefined;
 
 export class HookServer {
   private readonly agent: string;
@@ -195,6 +200,8 @@ export class HookServer {
   private pending = new Map<number, PendingEntry>();
   private instructionsVar = "";
   private closed = false;
+  private activeCalls = 0;
+  private held = false;
 
   constructor(agent: string) {
     this.agent = agent;
@@ -204,7 +211,75 @@ export class HookServer {
     return this.instructionsVar;
   }
 
-  start(): Promise<void> {
+  private setRef(child: ChildProcess, on: boolean): void {
+    const fn = on ? "ref" : "unref";
+    const handles: RefHandle[] = [child, child.stdin as RefHandle, child.stdout as RefHandle, child.stderr as RefHandle];
+    for (const handle of handles) {
+      try { handle?.[fn]?.(); } catch {}
+    }
+  }
+
+  private holdChild(): void {
+    if (this.held || this.child === undefined) return;
+    this.setRef(this.child, true);
+    this.held = true;
+  }
+
+  private releaseChild(): void {
+    if (!this.held) return;
+    if (this.child !== undefined) this.setRef(this.child, false);
+    this.held = false;
+  }
+
+  private beginCall(): void {
+    this.activeCalls += 1;
+    this.holdChild();
+  }
+
+  private endCall(): void {
+    if (this.activeCalls > 0) this.activeCalls -= 1;
+    if (this.activeCalls === 0) this.releaseChild();
+  }
+
+  private markDead(child: ChildProcess, err: Error = new Error("hook server unavailable")): void {
+    if (this.child !== child) return;
+    this.setRef(child, false);
+    this.child = undefined;
+    this.ready = undefined;
+    this.held = false;
+    const entries = [...this.pending.values()];
+    this.pending.clear();
+    for (const entry of entries) {
+      entry.cleanup?.();
+      entry.reject(err);
+    }
+  }
+
+  private dropStuck(): void {
+    const child = this.child;
+    if (child === undefined) return;
+    this.markDead(child);
+    try { child.kill("SIGKILL"); } catch {}
+  }
+
+  private async ensureStarted(deadline: number): Promise<boolean> {
+    if (this.closed || Date.now() >= deadline) return false;
+    const ready = this.start(deadline);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<"timeout">((resolveP) => {
+      timer = setTimeout(() => resolveP("timeout"), Math.max(1, deadline - Date.now()));
+      timer.unref();
+    });
+    try {
+      const result = await Promise.race([ready.then(() => "ok" as const, () => "fail" as const), timeout]);
+      if (result === "timeout" && this.child !== undefined) this.dropStuck();
+      return result === "ok";
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  start(deadline?: number): Promise<void> {
     if (this.closed) return Promise.reject(new Error("connection closed"));
     if (this.ready !== undefined) return this.ready;
     const binary = hookBinaryPath();
@@ -220,6 +295,9 @@ export class HookServer {
       return Promise.reject(new Error("hook binary failed to start"));
     }
     this.child = child;
+    this.held = false;
+    this.setRef(child, false);
+    if (this.activeCalls > 0) this.holdChild();
     child.stdin?.on("error", () => {});
     child.stdout?.on("error", () => {});
     child.stderr?.on("error", () => {});
@@ -236,27 +314,19 @@ export class HookServer {
         nl = buf.indexOf("\n");
       }
     });
-    const dead = (): void => {
-      if (this.child !== child) return;
-      this.child = undefined;
-      this.ready = undefined;
-      const entries = [...this.pending.values()];
-      this.pending.clear();
-      for (const entry of entries) {
-        entry.cleanup?.();
-        entry.reject(new Error("hook server unavailable"));
-      }
-    };
+    const dead = (): void => { this.markDead(child); };
     child.once("error", dead);
     child.once("exit", dead);
     child.once("close", dead);
-    child.unref();
     const ready = new Promise<void>((resolveP, rejectP) => {
       const id = ++this.nextId;
+      const budget = deadline === undefined ? START_TIMEOUT_MS : Math.max(1, Math.min(START_TIMEOUT_MS, deadline - Date.now()));
       const timer = setTimeout(() => {
         this.pending.delete(id);
+        this.markDead(child, new Error("hook server startup timed out"));
+        try { child.kill("SIGKILL"); } catch {}
         rejectP(new Error("hook server startup timed out"));
-      }, 5000);
+      }, budget);
       timer.unref();
       this.pending.set(id, {
         resolve: (msg) => {
@@ -282,8 +352,8 @@ export class HookServer {
     });
     this.ready = ready.catch((err) => {
       if (this.child === child) {
-        dead();
-        try { child.kill(); } catch {}
+        this.markDead(child, err instanceof Error ? err : new Error("hook server unavailable"));
+        try { child.kill("SIGKILL"); } catch {}
       }
       throw err;
     });
@@ -318,117 +388,143 @@ export class HookServer {
   }
 
   async callTool(name: string, args: unknown, meta: Record<string, unknown>, signal?: AbortSignal): Promise<{ text: string; isError: boolean }> {
-    if (this.closed || signal?.aborted === true) return { text: signal?.aborted === true ? CANCELLED_LINE : INTERNAL_ERROR_LINE, isError: true };
+    const aborted = (): boolean => signal?.aborted === true;
+    if (this.closed || aborted()) return { text: aborted() ? CANCELLED_LINE : INTERNAL_ERROR_LINE, isError: true };
+    this.beginCall();
     try {
-      await this.start();
-    } catch {
-      return { text: INTERNAL_ERROR_LINE, isError: true };
-    }
-    const child = this.child;
-    if (child === undefined) return { text: INTERNAL_ERROR_LINE, isError: true };
-    const id = ++this.nextId;
-    return await new Promise<{ text: string; isError: boolean }>((resolveP) => {
-      let done = false;
-      const cleanup = (): void => {
-        if (signal !== undefined) signal.removeEventListener("abort", onAbort);
-      };
-      const finish = (out: { text: string; isError: boolean }): void => {
-        if (done) return;
-        done = true;
-        this.pending.delete(id);
-        cleanup();
-        resolveP(out);
-      };
-      const onAbort = (): void => {
-        this.writeTo(child, { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id } });
-        finish({ text: CANCELLED_LINE, isError: true });
-      };
-      if (signal !== undefined) signal.addEventListener("abort", onAbort, { once: true });
-      this.pending.set(id, {
-        resolve: (msg) => {
-          const result = (typeof msg.result === "object" && msg.result !== null ? msg.result : {}) as { isError?: boolean };
-          finish({ text: toolTextOf(result), isError: result.isError === true });
-        },
-        reject: () => finish({ text: INTERNAL_ERROR_LINE, isError: true }),
-      });
-      if (!this.writeTo(child, {
-        jsonrpc: "2.0", id, method: "tools/call",
-        params: { name, arguments: args ?? {}, _meta: meta },
-      })) {
-        finish({ text: INTERNAL_ERROR_LINE, isError: true });
+      if (aborted()) return { text: CANCELLED_LINE, isError: true };
+      try {
+        await this.start();
+      } catch {
+        return { text: aborted() ? CANCELLED_LINE : INTERNAL_ERROR_LINE, isError: true };
       }
-    });
+      if (aborted()) return { text: CANCELLED_LINE, isError: true };
+      const child = this.child;
+      if (child === undefined) return { text: INTERNAL_ERROR_LINE, isError: true };
+      const id = ++this.nextId;
+      return await new Promise<{ text: string; isError: boolean }>((resolveP) => {
+        let done = false;
+        const cleanup = (): void => {
+          if (signal !== undefined) signal.removeEventListener("abort", onAbort);
+        };
+        const finish = (out: { text: string; isError: boolean }): void => {
+          if (done) return;
+          done = true;
+          this.pending.delete(id);
+          cleanup();
+          resolveP(out);
+        };
+        const onAbort = (): void => {
+          this.writeTo(child, { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id } });
+          finish({ text: CANCELLED_LINE, isError: true });
+        };
+        if (signal !== undefined) signal.addEventListener("abort", onAbort, { once: true });
+        this.pending.set(id, {
+          resolve: (msg) => {
+            const result = (typeof msg.result === "object" && msg.result !== null ? msg.result : {}) as { isError?: boolean };
+            finish({ text: toolTextOf(result), isError: result.isError === true });
+          },
+          reject: () => finish({ text: INTERNAL_ERROR_LINE, isError: true }),
+        });
+        if (!this.writeTo(child, {
+          jsonrpc: "2.0", id, method: "tools/call",
+          params: { name, arguments: args ?? {}, _meta: meta },
+        })) {
+          finish({ text: INTERNAL_ERROR_LINE, isError: true });
+        }
+      });
+    } finally {
+      this.endCall();
+    }
   }
 
-  async request(method: string, params: unknown): Promise<unknown> {
+  async request(method: string, params: unknown, timeoutMs = START_TIMEOUT_MS): Promise<unknown> {
     if (this.closed) return undefined;
+    this.beginCall();
     try {
-      await this.start();
-    } catch {
-      return undefined;
-    }
-    const child = this.child;
-    if (child === undefined) return undefined;
-    const id = ++this.nextId;
-    return await new Promise<unknown>((resolveP) => {
-      let done = false;
-      const finish = (value: unknown): void => {
-        if (done) return;
-        done = true;
-        this.pending.delete(id);
-        resolveP(value);
-      };
-      this.pending.set(id, {
-        resolve: (msg) => finish(msg.result),
-        reject: () => finish(undefined),
+      const deadline = Date.now() + timeoutMs;
+      if (!(await this.ensureStarted(deadline))) return undefined;
+      if (Date.now() >= deadline) {
+        this.dropStuck();
+        return undefined;
+      }
+      const child = this.child;
+      if (child === undefined) return undefined;
+      const id = ++this.nextId;
+      return await new Promise<unknown>((resolveP) => {
+        let done = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const finish = (value: unknown): void => {
+          if (done) return;
+          done = true;
+          if (timer !== undefined) clearTimeout(timer);
+          this.pending.delete(id);
+          resolveP(value);
+        };
+        timer = setTimeout(() => {
+          this.dropStuck();
+          finish(undefined);
+        }, Math.max(1, deadline - Date.now()));
+        timer.unref();
+        this.pending.set(id, {
+          resolve: (msg) => finish(msg.result),
+          reject: () => finish(undefined),
+        });
+        if (!this.writeTo(child, { jsonrpc: "2.0", id, method, params })) finish(undefined);
       });
-      if (!this.writeTo(child, { jsonrpc: "2.0", id, method, params })) finish(undefined);
-    });
+    } finally {
+      this.endCall();
+    }
   }
 
-  async callHook(raw: unknown): Promise<HookOutput> {
+  async callHook(raw: unknown, deadline = Date.now() + HOOK_TIMEOUT_MS): Promise<HookOutput> {
     const allow: HookOutput = { stdout: "", exitCode: 0 };
-    if (this.closed) return allow;
+    if (this.closed || Date.now() >= deadline) return allow;
+    this.beginCall();
     try {
-      await this.start();
-    } catch {
-      return allow;
-    }
-    const child = this.child;
-    if (child === undefined) return allow;
-    const id = ++this.nextId;
-    return await new Promise<HookOutput>((resolveP) => {
-      let done = false;
-      const finish = (out: HookOutput): void => {
-        if (done) return;
-        done = true;
-        this.pending.delete(id);
-        resolveP(out);
-      };
-      this.pending.set(id, {
-        resolve: (msg) => {
-          const r = (typeof msg.result === "object" && msg.result !== null ? msg.result : {}) as { stdout?: unknown; exitCode?: unknown };
-          finish({ stdout: typeof r.stdout === "string" ? r.stdout : "", exitCode: r.exitCode === 2 ? 2 : 0 });
-        },
-        reject: () => finish(allow),
+      if (!(await this.ensureStarted(deadline))) return allow;
+      if (Date.now() >= deadline) {
+        this.dropStuck();
+        return allow;
+      }
+      const child = this.child;
+      if (child === undefined) return allow;
+      const id = ++this.nextId;
+      return await new Promise<HookOutput>((resolveP) => {
+        let done = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const finish = (out: HookOutput): void => {
+          if (done) return;
+          done = true;
+          if (timer !== undefined) clearTimeout(timer);
+          this.pending.delete(id);
+          resolveP(out);
+        };
+        timer = setTimeout(() => {
+          this.dropStuck();
+          finish(allow);
+        }, Math.max(1, deadline - Date.now()));
+        timer.unref();
+        this.pending.set(id, {
+          resolve: (msg) => {
+            const r = (typeof msg.result === "object" && msg.result !== null ? msg.result : {}) as { stdout?: unknown; exitCode?: unknown };
+            finish({ stdout: typeof r.stdout === "string" ? r.stdout : "", exitCode: r.exitCode === 2 ? 2 : 0 });
+          },
+          reject: () => finish(allow),
+        });
+        if (!this.writeTo(child, { jsonrpc: "2.0", id, method: "hooks/event", params: raw })) finish(allow);
       });
-      if (!this.writeTo(child, { jsonrpc: "2.0", id, method: "hooks/event", params: raw })) finish(allow);
-    });
+    } finally {
+      this.endCall();
+    }
   }
 
   close(): void {
     if (this.closed) return;
     this.closed = true;
     const child = this.child;
-    this.child = undefined;
-    this.ready = undefined;
-    const entries = [...this.pending.values()];
-    this.pending.clear();
-    for (const entry of entries) {
-      entry.cleanup?.();
-      entry.reject(new Error("connection closed"));
-    }
     if (child !== undefined) {
+      this.markDead(child, new Error("connection closed"));
       try { child.stdin?.end(); } catch {}
       const timer = setTimeout(() => {
         try { child.kill("SIGTERM"); } catch {}
@@ -696,6 +792,12 @@ export function hostExtension(pi: PiApi, host: PiHostId = "pi"): void {
   pi.on("session_compact", () => {
     compactPending = true;
     openPrompt = undefined;
+    return undefined;
+  });
+
+  // Pi sends session_shutdown when the session ends: close the connection and let the binary exit on EOF.
+  pi.on("session_shutdown", () => {
+    client.close();
     return undefined;
   });
 

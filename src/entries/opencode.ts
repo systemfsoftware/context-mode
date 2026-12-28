@@ -2,7 +2,7 @@
 // Thin shim: every hook and tool call goes over the Blood server connection; no direct core calls.
 import { INSTRUCTIONS, TOOL_SURFACE } from "../prompt/_generated.ts";
 import { z } from "zod/v4";
-import { HookServer, checkToolCall, toolZodSchema, type HookOutput } from "./pi.ts";
+import { HookServer, HOOK_TIMEOUT_MS, checkToolCall, toolZodSchema, type HookOutput } from "./pi.ts";
 
 const AGENT = "opencode";
 const INTERNAL_ERROR_LINE = "Internal error. Fix: run ctx_doctor.";
@@ -36,17 +36,21 @@ export interface OpenCodeToolCtx {
 /** D-1331-OC-PERM-1: one OpenCode permission check, the shape the built-in tools assert. */
 export interface PermissionRequest { action: string; resources: string[]; save: string[] }
 
-async function permissionRequestsFor(client: HookServer, tool: string, input: unknown, cwd: string): Promise<PermissionRequest[]> {
-  const raw = await client.request("context-mode/permission-requests", { tool, input: input ?? {}, cwd });
-  if (!Array.isArray(raw)) return [];
+async function permissionRequestsFor(client: HookServer, tool: string, input: unknown, cwd: string): Promise<PermissionRequest[] | null> {
+  let raw: unknown;
+  try {
+    raw = await client.request("context-mode/permission-requests", { tool, input: input ?? {}, cwd });
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(raw) || raw.length === 0) return null;
   const out: PermissionRequest[] = [];
   for (const item of raw) {
-    if (typeof item !== "object" || item === null) continue;
+    if (typeof item !== "object" || item === null || Array.isArray(item)) return null;
     const row = item as { action?: unknown; resources?: unknown; save?: unknown };
-    if (typeof row.action !== "string" || !Array.isArray(row.resources) || !Array.isArray(row.save)) continue;
-    const resources = row.resources.filter((v): v is string => typeof v === "string");
-    const save = row.save.filter((v): v is string => typeof v === "string");
-    out.push({ action: row.action, resources, save });
+    if (typeof row.action !== "string" || row.action === "" || !Array.isArray(row.resources) || !Array.isArray(row.save)) return null;
+    if (!row.resources.every((v) => typeof v === "string") || !row.save.every((v) => typeof v === "string")) return null;
+    out.push({ action: row.action, resources: row.resources as string[], save: row.save as string[] });
   }
   return out;
 }
@@ -81,16 +85,16 @@ export async function setupLegacy(app: OpenCodeApp) {
   const client = new HookServer(AGENT);
   void client.start().catch(() => {});
 
-  const call = (raw: Record<string, unknown>): Promise<HookOutput> =>
-    client.callHook({ ...raw, directory: cwd });
+  const call = (raw: Record<string, unknown>, deadline = Date.now() + HOOK_TIMEOUT_MS): Promise<HookOutput> =>
+    client.callHook({ ...raw, directory: cwd }, deadline);
   const turnOf = (sessionId: string): number => turns.get(sessionId) ?? 0;
 
   // §4.4 step 2, §4.6: the first hook seen for a session computes the one system payload (the
   // SessionStart lines handleHook returns, then INSTRUCTIONS). It is never recomputed (Q12).
-  function payloadFor(sessionId: string): Promise<string> {
+  function payloadFor(sessionId: string, deadline: number): Promise<string> {
     let p = payloads.get(sessionId);
     if (p === undefined) {
-      p = call({ type: "context", sessionID: sessionId, turn: turnOf(sessionId) })
+      p = call({ type: "context", sessionID: sessionId, turn: turnOf(sessionId) }, deadline)
         .then((out) => [out.stdout, INSTRUCTIONS].filter((s) => s !== "").join("\n\n"));
       payloads.set(sessionId, p);
     }
@@ -111,7 +115,9 @@ export async function setupLegacy(app: OpenCodeApp) {
         const permission = app.permission ?? (typeof toolCtx.ask === "function" ? "wired" : undefined);
         if (permission === "wired") {
           const check = app.assert ?? legacyAsk;
-          for (const req of await permissionRequestsFor(client, tool.name, checked.data, cwd ?? "")) await check(req, toolCtx);
+          const requests = await permissionRequestsFor(client, tool.name, checked.data, cwd ?? "");
+          if (requests === null) return INTERNAL_ERROR_LINE;
+          for (const req of requests) await check(req, toolCtx);
         }
         const reply = await client.callTool(
           tool.name,
@@ -136,11 +142,12 @@ export async function setupLegacy(app: OpenCodeApp) {
     // §4.4. Deny (exit 2) throws with the reason; the reason carries any rewritten command (Q3, D-M5-P2-3).
     "tool.execute.before": async (input: ToolInput, output: { args?: unknown }) => {
       const sessionId = input.sessionID ?? "";
-      await payloadFor(sessionId);
+      const deadline = Date.now() + HOOK_TIMEOUT_MS;
+      await payloadFor(sessionId, deadline);
       const out = await call({
         type: "execute.before", sessionID: sessionId, tool: input.tool, callID: input.callID, args: output.args,
         agentID: input.agentID, agentTools: input.agentTools, turn: turnOf(sessionId),
-      });
+      }, deadline);
       if (out.exitCode === 2) throw new Error(out.stdout);
     },
 
@@ -148,19 +155,21 @@ export async function setupLegacy(app: OpenCodeApp) {
     // returns this same object to the model after the trigger; the 2.x bridge copies it into result.content (#1347).
     "tool.execute.after": async (input: ToolInput, output: { output?: unknown; isError?: boolean }) => {
       const sessionId = input.sessionID ?? "";
-      await payloadFor(sessionId);
+      const deadline = Date.now() + HOOK_TIMEOUT_MS;
+      await payloadFor(sessionId, deadline);
       const out = await call({
         type: "execute.after", sessionID: sessionId, tool: input.tool, callID: input.callID, args: input.args,
         output: output.output, isError: output.isError, agentID: input.agentID, agentTools: input.agentTools,
         turn: turnOf(sessionId),
-      });
+      }, deadline);
       if (out.stdout !== "") output.output = out.stdout;
     },
 
     // §4.6: one system entry per session, the same bytes on every request (#1085, Q12). A second
     // transform on the same array finds the entry and adds nothing.
     "experimental.chat.system.transform": async (input: { sessionID?: string }, output: { system: string[] }) => {
-      const payload = await payloadFor(input.sessionID ?? "");
+      const deadline = Date.now() + HOOK_TIMEOUT_MS;
+      const payload = await payloadFor(input.sessionID ?? "", deadline);
       if (!output.system.includes(payload)) output.system.push(payload);
     },
 
