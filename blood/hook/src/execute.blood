@@ -1,0 +1,1512 @@
+namespace context_mode_hook
+
+// ctx_execute in the native binary (ported from src/core/tools/execute.ts).
+// A call becomes an ExecuteJob: start() prepares it, poll() advances the child and returns a
+// reply when done, cancel() requests the kill. No helper in this file blocks the server loop.
+
+pub const EXE_OUTPUT_CAP: i64 = 16384i64
+pub const EXE_PREVIEW_BYTES: i64 = 4096i64
+pub const EXE_TIMEOUT_MS: u64 = 600000u64
+pub const EXE_SOURCE_LABEL_MAX: u64 = 80u64
+pub const EXE_TMP_PREFIX: str = "ctx-exec-"
+pub const EXE_HIDDEN_ARG: str = "__ctx_exec_bg"
+pub const EXE_BG_PREFIX: str = "started in background, pid "
+pub const EXE_CANCEL_LINE: str = "Cancelled."
+pub const EXE_HOLD_NOTE: str = "note: the command ended while a background process still held its output; that process was stopped, so output it would write later does not exist."
+const EXE_CORRECTED_CAP: u64 = 300u64
+const EXE_JOURNAL_WAIT_MS: u64 = 5000u64
+const EXE_DB_BUSY_TIMEOUT: i32 = 5000i32
+const EXE_DB_BUSY_MS: i64 = 5i64
+const EXE_DB_LOCKED_MS: i64 = 6i64
+const EXE_PS_BOM: str = "\u{feff}"
+const EXE_PS_PRELUDE: str = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8"
+
+// ---------- small JS-compatible text helpers ----------
+
+/// JavaScript's trim() whitespace set (ECMAScript WhiteSpace + LineTerminator).
+fn exe_find_opt(s: str, needle: str) -> Option<u64> {
+    try { .Some(std.text.find(s, needle)?) } catch { std.NotFound { .. } => .None }
+}
+
+fn exe_js_space(c: u32) -> bool {
+    if c == 0x09u32 || c == 0x0Au32 || c == 0x0Bu32 || c == 0x0Cu32 || c == 0x0Du32 || c == 0x20u32 { return true }
+    if c == 0xA0u32 || c == 0x1680u32 || c == 0x2028u32 || c == 0x2029u32 || c == 0x202Fu32 || c == 0x205Fu32 || c == 0x3000u32 { return true }
+    if c == 0xFEFFu32 { return true }
+    c >= 0x2000u32 && c <= 0x200Au32
+}
+
+fn exe_js_trim(s: str) -> str {
+    let start: u64 = 0u64
+    let end: u64 = s.len()
+    while start < end {
+        let d = std.text.decode_char(s.clone(), start)
+        if !exe_js_space(d.c) { break }
+        start = start + d.len
+    }
+    while end > start {
+        // walk back to the start byte of the last code point in [start, end)
+        let mut_i = end - 1u64
+        while mut_i > start && (s.byte(mut_i) & 0xC0u8) == 0x80u8 {
+            mut_i = mut_i - 1u64
+        }
+        let d = std.text.decode_char(s.clone(), mut_i)
+        if !exe_js_space(d.c) { break }
+        end = mut_i
+    }
+    s[start..end].clone()
+}
+
+fn exe_utf16_len(s: str) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let d = std.text.decode_char(s.clone(), i)
+        if d.c > 0xFFFFu32 { n = n + 2u64 } else { n = n + 1u64 }
+        i = i + d.len
+    }
+    n
+}
+
+/// First `max` code points of a string.
+fn exe_code_point_take(s: str, max: u64) -> str {
+    let i: u64 = 0u64
+    let n: u64 = 0u64
+    while i < s.len() && n < max {
+        let d = std.text.decode_char(s.clone(), i)
+        i = i + d.len
+        n = n + 1u64
+    }
+    s[0u64..i].clone()
+}
+
+/// Drop the first `n` code points of a string.
+fn exe_code_point_drop(s: str, n: u64) -> str {
+    let i: u64 = 0u64
+    let k: u64 = 0u64
+    while i < s.len() && k < n {
+        let d = std.text.decode_char(s.clone(), i)
+        i = i + d.len
+        k = k + 1u64
+    }
+    s[i..s.len()].clone()
+}
+
+fn exe_utf16_slice(s: str, start: u64, end: u64) -> str {
+    let i: u64 = 0u64
+    let u: u64 = 0u64
+    let from: u64 = 0u64
+    let to: u64 = s.len()
+    while i < s.len() {
+        if u >= start {
+            from = i
+            break
+        }
+        let d = std.text.decode_char(s.clone(), i)
+        let w = if d.c > 0xFFFFu32 { 2u64 } else { 1u64 }
+        u = u + w
+        i = i + d.len
+    }
+    let j: u64 = 0u64
+    let v: u64 = 0u64
+    while j < s.len() {
+        if v >= end {
+            to = j
+            break
+        }
+        let d = std.text.decode_char(s.clone(), j)
+        let w = if d.c > 0xFFFFu32 { 2u64 } else { 1u64 }
+        v = v + w
+        j = j + d.len
+    }
+    if start >= end { return "".clone() }
+    if from > to { return "".clone() }
+    s[from..to].clone()
+}
+
+fn exe_utf16_prefix(s: str, cap: u64) -> str {
+    let i: u64 = 0u64
+    let u: u64 = 0u64
+    while i < s.len() {
+        let d = std.text.decode_char(s.clone(), i)
+        let w = if d.c > 0xFFFFu32 { 2u64 } else { 1u64 }
+        if u + w > cap { break }
+        u = u + w
+        i = i + d.len
+    }
+    s[0u64..i].clone()
+}
+
+fn exe_ends_with_dot(s: str) -> bool {
+    s.len() > 0u64 && s.byte(s.len() - 1u64) == 46u8
+}
+
+fn exe_strip_dots(s: str) -> str {
+    let mut_s = s.clone()
+    while exe_ends_with_dot(mut_s.clone()) {
+        mut_s = mut_s[0u64..mut_s.len() - 1u64].clone()
+    }
+    mut_s
+}
+
+fn exe_contains_nul(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 0u8 { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+fn exe_parse_positive_decimal(s: str) -> Option<u64> {
+    if s.len() == 0u64 { return .None }
+    let mut_i: u64 = 0u64
+    let v: u64 = 0u64
+    while mut_i < s.len() {
+        let b = s.byte(mut_i)
+        if b < 48u8 || b > 57u8 { return .None }
+        let d = (b - 48u8).to_u64()
+        if v > (u64.MAX - d) / 10u64 { return .None }
+        v = v * 10u64 + d
+        mut_i = mut_i + 1u64
+    }
+    if v == 0u64 || v > 9007199254740991u64 { return .None }
+    .Some(v)
+}
+
+// ---------- input shape ----------
+
+pub struct ExecInput {
+    pub language: str
+    pub code: str
+    pub file: Option<str>
+    pub intent: str
+    pub timeout_ms: u64
+    pub background: bool
+    pub summary: bool
+}
+
+fn exe_default_input() -> ExecInput {
+    ExecInput {
+        language: "".clone()
+        code: "".clone()
+        file: .None
+        intent: "".clone()
+        timeout_ms: EXE_TIMEOUT_MS
+        background: false
+        summary: false
+    }
+}
+
+struct ExeIssue {
+    field: Option<str>
+    message: str
+    missing: bool
+}
+
+struct ExeValid {
+    ok: bool
+    line: str
+    input: ExecInput
+}
+
+fn exe_kind_word(c: std.json.Cursor) -> str {
+    match pt_jc_kind(c) {
+        .Some(k) => match k {
+            .Null => "null".clone(),
+            .Bool => "boolean".clone(),
+            .Number => "number".clone(),
+            .Str => "string".clone(),
+            .Array => "array".clone(),
+            .Object => "object".clone(),
+        },
+        .None => "undefined".clone(),
+    }
+}
+
+fn exe_known_key(k: str) -> bool {
+    k == "language" || k == "code" || k == "file" || k == "intent" || k == "timeoutMs" || k == "background" || k == "summary"
+}
+
+fn exe_timeout_valid(v: f64) -> Option<u64> {
+    if !std.f64.is_finite(v) { return .None }
+    if v != std.f64.trunc(v) { return .None }
+    if v > 9007199254740991.0f64 || v < -9007199254740991.0f64 { return .None }
+    if !(v > 0.0f64) || v > 600000.0f64 { return .None }
+    .Some(v.to_u64())
+}
+
+fn exe_timeout_checked(v: f64) -> bool {
+    exe_timeout_valid(v).is_some()
+}
+
+fn exe_validate_args(ac: std.json.Cursor) -> ExeValid {
+    let input = exe_default_input()
+    if !pt_jc_is_obj(ac) {
+        let line = "ctx_execute: Invalid input: expected object, received ${exe_kind_word(ac)}. Correct call: ctx_execute({language:\"shell\",code:\"git log --oneline -5\"})"
+        return ExeValid { ok: false, line: line, input }
+    }
+    let issues: Vec<ExeIssue> = []
+    // language
+    match pt_jc_field(ac, "language") {
+        .None => issues.push(ExeIssue { field: .Some("language".clone()), message: "Invalid input".clone(), missing: true }),
+        .Some(v) => match pt_jc_as_str(v) {
+            .Some(s) => input.language = s,
+            .None => issues.push(ExeIssue { field: .Some("language".clone()), message: "Invalid input".clone(), missing: false }),
+        },
+    }
+    // code
+    match pt_jc_field(ac, "code") {
+        .None => issues.push(ExeIssue { field: .Some("code".clone()), message: "Invalid input: expected string, received undefined".clone(), missing: true }),
+        .Some(v) => match pt_jc_as_str(v) {
+            .Some(s) => {
+                if s.len() == 0u64 {
+                    issues.push(ExeIssue { field: .Some("code".clone()), message: "Too small: expected string to have >=1 characters".clone(), missing: false })
+                } else {
+                    input.code = s
+                }
+            },
+            .None => issues.push(ExeIssue { field: .Some("code".clone()), message: "Invalid input: expected string, received ${exe_kind_word(v)}".clone(), missing: false }),
+        },
+    }
+    // file (optional)
+    match pt_jc_field(ac, "file") {
+        .None => {}
+        .Some(v) => match pt_jc_as_str(v) {
+            .Some(s) => input.file = .Some(s),
+            .None => issues.push(ExeIssue { field: .Some("file".clone()), message: "Invalid input: expected string, received ${exe_kind_word(v)}".clone(), missing: false }),
+        },
+    }
+    // intent (optional)
+    match pt_jc_field(ac, "intent") {
+        .None => {}
+        .Some(v) => match pt_jc_as_str(v) {
+            .Some(s) => input.intent = s,
+            .None => issues.push(ExeIssue { field: .Some("intent".clone()), message: "Invalid input: expected string, received ${exe_kind_word(v)}".clone(), missing: false }),
+        },
+    }
+    // timeoutMs (optional int positive <= 600000)
+    match pt_jc_field(ac, "timeoutMs") {
+        .None => {}
+        .Some(v) => match pt_jc_kind(v) {
+            .Some(.Number) => match pt_jc_as_f64(v) {
+                .None => issues.push(ExeIssue { field: .Some("timeoutMs".clone()), message: "Invalid input: expected number, received number".clone(), missing: false }),
+                .Some(n) => {
+                    if !std.f64.is_finite(n) {
+                        issues.push(ExeIssue { field: .Some("timeoutMs".clone()), message: "Invalid input: expected number, received number".clone(), missing: false })
+                    } else if n != std.f64.trunc(n) {
+                        issues.push(ExeIssue { field: .Some("timeoutMs".clone()), message: "Invalid input: expected int, received number".clone(), missing: false })
+                    } else {
+                        if n > 9007199254740991.0f64 {
+                            issues.push(ExeIssue { field: .Some("timeoutMs".clone()), message: "Too big: expected int to be <9007199254740991".clone(), missing: false })
+                        } else if n < -9007199254740991.0f64 {
+                            issues.push(ExeIssue { field: .Some("timeoutMs".clone()), message: "Too small: expected int to be >-9007199254740991".clone(), missing: false })
+                        }
+                        if !(n > 0.0f64) {
+                            issues.push(ExeIssue { field: .Some("timeoutMs".clone()), message: "Too small: expected number to be >0".clone(), missing: false })
+                        }
+                        if n > 600000.0f64 {
+                            issues.push(ExeIssue { field: .Some("timeoutMs".clone()), message: "Too big: expected number to be <=600000".clone(), missing: false })
+                        }
+                        match exe_timeout_valid(n) {
+                            .Some(t) => input.timeout_ms = t,
+                            .None => {}
+                        }
+                    }
+                },
+            },
+            .Some(_) => issues.push(ExeIssue { field: .Some("timeoutMs".clone()), message: "Invalid input: expected number, received ${exe_kind_word(v)}".clone(), missing: false }),
+            .None => issues.push(ExeIssue { field: .Some("timeoutMs".clone()), message: "Invalid input: expected number, received ${exe_kind_word(v)}".clone(), missing: false }),
+        },
+    }
+    // background / summary (optional booleans)
+    match pt_jc_field(ac, "background") {
+        .None => {}
+        .Some(v) => match pt_jc_as_bool(v) {
+            .Some(b) => input.background = b,
+            .None => issues.push(ExeIssue { field: .Some("background".clone()), message: "Invalid input: expected boolean, received ${exe_kind_word(v)}".clone(), missing: false }),
+        },
+    }
+    match pt_jc_field(ac, "summary") {
+        .None => {}
+        .Some(v) => match pt_jc_as_bool(v) {
+            .Some(b) => input.summary = b,
+            .None => issues.push(ExeIssue { field: .Some("summary".clone()), message: "Invalid input: expected boolean, received ${exe_kind_word(v)}".clone(), missing: false }),
+        },
+    }
+    // unknown keys
+    let keys = pt_jc_keys(ac)
+    let mut_first_unknown = ""
+    let mut_i: u64 = 0u64
+    while mut_i < keys.len() {
+        let k = keys[mut_i].clone()
+        if !exe_known_key(k.clone()) && mut_first_unknown == "" {
+            mut_first_unknown = k
+        }
+        mut_i = mut_i + 1u64
+    }
+    if mut_first_unknown != "" {
+        issues.push(ExeIssue { field: .None, message: "Unknown field \"${mut_first_unknown}\". Fix: use \"queries\".".clone(), missing: false })
+    }
+    if issues.len() == 0u64 {
+        return ExeValid { ok: true, line: "".clone(), input }
+    }
+    let line = exe_invalid_call_line(ac, issues)
+    ExeValid { ok: false, line, input }
+}
+
+fn exe_unique_keys(ac: std.json.Cursor) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    let keys = pt_jc_keys(ac)
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k = keys[i].clone()
+        if !seen.contains(k.clone()) {
+            let _ = seen.insert(k.clone())
+            out.push(k)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+fn exe_value_valid_for_key(key: str, v: std.json.Cursor) -> Option<str> {
+    if key == "language" {
+        match pt_jc_as_str(v) { .Some(s) => return .Some(quote_json(s)), .None => return .None }
+    }
+    if key == "code" {
+        match pt_jc_as_str(v) {
+            .Some(s) => if s.len() > 0u64 { return .Some(quote_json(s)) } else { return .None },
+            .None => return .None,
+        }
+    }
+    if key == "file" || key == "intent" {
+        match pt_jc_as_str(v) { .Some(s) => return .Some(quote_json(s)), .None => return .None }
+    }
+    if key == "timeoutMs" {
+        match pt_jc_kind(v) {
+            .Some(.Number) => match pt_jc_as_f64(v) {
+                .Some(n) => match exe_timeout_valid(n) { .Some(t) => return .Some("${t}"), .None => return .None },
+                .None => return .None,
+            },
+            _ => return .None,
+        }
+    }
+    if key == "background" || key == "summary" {
+        match pt_jc_as_bool(v) {
+            .Some(b) => return .Some(if b { "true".clone() } else { "false".clone() }),
+            .None => return .None,
+        }
+    }
+    .None
+}
+
+fn exe_corrected_call(ac: std.json.Cursor) -> str {
+    let example = "ctx_execute({language:\"shell\",code:\"git log --oneline -5\"})"
+    let keys = exe_unique_keys(ac)
+    let b = std.bytes.Bytes.new()
+    b.push_str("ctx_execute({")
+    let first = true
+    let added = 0u64
+    // language, code are the example defaults; each caller field replaces or appends in input order
+    let out_keys: Vec<str> = []
+    let out_vals: Vec<str> = []
+    out_keys.push("language".clone())
+    out_keys.push("code".clone())
+    out_vals.push(quote_json("shell".clone()))
+    out_vals.push(quote_json("git log --oneline -5".clone()))
+    let mut_i: u64 = 0u64
+    while mut_i < keys.len() {
+        let k = keys[mut_i].clone()
+        let v = match pt_jc_field(ac, k.clone()) { .Some(x) => x, .None => { mut_i = mut_i + 1u64; continue } }
+        match exe_value_valid_for_key(k.clone(), v) {
+            .Some(vs) => {
+                let mut_j: u64 = 0u64
+                let found = false
+                while mut_j < out_keys.len() {
+                    if out_keys[mut_j] == k {
+                        let _ = std.mem.replace(mut out_vals[mut_j], vs.clone())
+                        found = true
+                        break
+                    }
+                    mut_j = mut_j + 1u64
+                }
+                if !found {
+                    out_keys.push(k)
+                    out_vals.push(vs)
+                }
+            },
+            .None => {}
+        }
+        mut_i = mut_i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < out_keys.len() {
+        if j > 0u64 { b.push_byte(44u8) }
+        b.push_str(out_keys[j].clone())
+        b.push_byte(58u8)
+        b.push_str(out_vals[j].clone())
+        j = j + 1u64
+    }
+    b.push_str("})")
+    let call = b.into_str_lossy()
+    if exe_utf16_len(call.clone()) <= EXE_CORRECTED_CAP { call } else { example.clone() }
+}
+
+fn exe_invalid_call_line(ac: std.json.Cursor, issues: Vec<ExeIssue>) -> str {
+    let only_missing = issues.len() > 0u64 && pt_jc_is_obj(ac)
+    let mut_only = only_missing
+    let i: u64 = 0u64
+    while i < issues.len() {
+        if !issues[i].missing { mut_only = false }
+        i = i + 1u64
+    }
+    let b = std.bytes.Bytes.new()
+    let count = if issues.len() < 3u64 { issues.len() } else { 3u64 }
+    let k: u64 = 0u64
+    while k < count {
+        if k > 0u64 { b.push_str("; ") }
+        let where = match issues[k].field.clone() { .Some(f) => "${f}: ", .None => "" }
+        let msg = if mut_only { "missing".clone() } else { issues[k].message.clone() }
+        let spaced = std.text.replace("${where}${msg}", "\n", " ")
+        b.push_str(exe_strip_dots(exe_js_trim(spaced)))
+        k = k + 1u64
+    }
+    let detail = if count == 0u64 { "Invalid arguments".clone() } else { b.into_str_lossy() }
+    let example = "ctx_execute({language:\"shell\",code:\"git log --oneline -5\"})"
+    let corrected = if mut_only { exe_corrected_call(ac) } else { example.clone() }
+    "ctx_execute: ${detail}. Correct call: ${corrected}"
+}
+
+/// Non-object tools/call arguments are rejected by the MCP SDK before any tool handler runs.
+/// Returns the exact JSON-RPC error message for that shape, or None when arguments is an object
+/// or omitted (omitted defaults to {}).
+pub fn execute_arguments_type_error(params_raw: str) -> Option<str> {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    match pt_jc_field(pc, "arguments") {
+        .None => .None,
+        .Some(v) => if pt_jc_is_obj(v) {
+            .None
+        } else {
+            let kind = exe_kind_word(v)
+            .Some("Invalid tools/call request: [\n  {\n    \"expected\": \"record\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"params\",\n      \"arguments\"\n    ],\n    \"message\": \"Invalid input: expected record, received ${kind}\"\n  }\n]")
+        },
+    }
+}
+
+// ---------- canonical key, source label, output helpers ----------
+
+pub fn execute_canonical_key(code: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let quote: u32 = 0u32
+    let mut_escaped = false
+    let mut_gap = false
+    let i: u64 = 0u64
+    while i < code.len() {
+        let d = std.text.decode_char(code.clone(), i)
+        let cp: u32 = d.c
+        if quote == 0u32 && !mut_escaped && exe_js_space(cp) {
+            mut_gap = out.len() > 0u64
+            i = i + d.len
+            continue
+        }
+        if mut_gap {
+            out.push_byte(32u8)
+            mut_gap = false
+        }
+        out.push_scalar(cp)
+        if mut_escaped {
+            mut_escaped = false
+        } else if cp == 92u32 && quote != 39u32 {
+            mut_escaped = true
+        } else if quote == 0u32 && (cp == 39u32 || cp == 34u32) {
+            quote = cp
+        } else if cp == quote {
+            quote = 0u32
+        }
+        i = i + d.len
+    }
+    "ctx_execute:${out.into_str_lossy()}"
+}
+
+fn exe_source_label(code: str) -> str {
+    let first = match exe_find_opt(code.clone(), "\n") {
+        .Some(p) => code[0u64..p].clone(),
+        .None => code.clone(),
+    }
+    exe_code_point_take("ctx_execute:${first}", EXE_SOURCE_LABEL_MAX)
+}
+
+fn exe_echo_block(language: str, code: str) -> str {
+    "```${language}\n${code}\n```"
+}
+
+fn exe_summary_line(exit_code: i64, full_bytes: i64) -> str {
+    "exit ${exit_code} · ${full_bytes} B"
+}
+
+fn exe_spawn_failed(argv0: str, cwd: str) -> str {
+    "Failed to start the process: ${argv0} gave no exit code in ${cwd}. Fix: check the command and PATH."
+}
+
+fn exe_timeout_line(ms: u64) -> str {
+    "Timed out after ${ms} ms. Fix: pass background: true."
+}
+
+fn exe_no_runtime_line(lang: str) -> str {
+    no_runtime_error(lang.clone())
+}
+
+fn exe_outside_line(given: str, root: str) -> str {
+    "Path ${given} is outside the project and the folders added to this session. Fix: use a path inside ${root}, or add its folder to the session (Claude Code /add-dir, Codex --add-dir)."
+}
+
+fn exe_type_suffix(language: str) -> Option<str> {
+    if language == "javascript" { .Some(".js".clone()) }
+    else if language == "typescript" { .Some(".ts".clone()) }
+    else if language == "python" { .Some(".py".clone()) }
+    else if language == "powershell" { .Some(".ps1".clone()) }
+    else { .None }
+}
+
+fn exe_script_text(language: str, code: str) -> str {
+    if language == "powershell" { "${EXE_PS_BOM}${EXE_PS_PRELUDE}\n${code}" } else { code.clone() }
+}
+
+fn exe_script_argv(language: str, runtime: str, file: str) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(runtime.clone())
+    if language == "powershell" {
+        out.push("-NoProfile".clone())
+        out.push("-NonInteractive".clone())
+        out.push("-ExecutionPolicy".clone())
+        out.push("Bypass".clone())
+        out.push("-File".clone())
+    }
+    out.push(file.clone())
+    out
+}
+
+fn exe_basename_name(path: str) -> str {
+    let b = pt_basename(path.clone()).clone()
+    // Node path.posix.parse(...).name strips the last extension when a dot is present and not leading
+    let mut_i = b.len()
+    let mut_last_dot: i64 = -1i64
+    while mut_i > 0u64 {
+        mut_i = mut_i - 1u64
+        if b.byte(mut_i) == 46u8 {
+            mut_last_dot = mut_i.to_i64()
+            break
+        }
+    }
+    if mut_last_dot > 0i64 {
+        b[0u64..mut_last_dot.to_u64()].clone()
+    } else {
+        b
+    }
+}
+
+fn exe_takes_dash_c(language: str, runtime: str) -> bool {
+    if language == "shell" { return true }
+    if exe_type_suffix(language.clone()).is_some() { return false }
+    let name = exe_basename_name(runtime)
+    name == "sh" || name == "bash" || name == "zsh" || name == "dash" || name == "ksh" || name == "fish"
+}
+
+// ---------- host-granted roots (temporary copy until the shared helper lands on main) ----------
+
+fn exe_parse_args(params_raw: str) -> str {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    match raw_field(pc, "arguments") {
+        .Some(v) => if v == "null" { "{}".clone() } else { v },
+        .None => "{}".clone(),
+    }
+}
+
+fn exe_meta_raw(params_raw: str) -> str {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    match raw_field(pc, "_meta") {
+        .Some(v) => if v == "null" { "{}".clone() } else { v },
+        .None => "{}".clone(),
+    }
+}
+
+fn exe_input_responses_roots(params_raw: str, mut out: Vec<str>) {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    match pt_jc_field(pc, "inputResponses") {
+        .Some(responses) => match pt_jc_field(responses, "roots") {
+            .Some(entry) => {
+                if pt_jc_is_obj(entry) {
+                    let action = pt_jc_str(entry, "action")
+                    match action {
+                        .Some(_) => {}
+                        .None => match pt_jc_field(entry, "roots") {
+                            .Some(arr) => if pt_jc_is_arr(arr) {
+                                let i: u64 = 0u64
+                                while pt_jc_at(arr, i) is .Some(item) {
+                                    match pt_jc_str(item, "uri") {
+                                        .Some(uri) => match exe_file_url_to_path(uri) {
+                                            .Some(p) => out.push(p.clone()),
+                                            .None => {}
+                                        },
+                                        .None => {}
+                                    }
+                                    i = i + 1u64
+                                }
+                            },
+                            .None => {}
+                        },
+                    }
+                }
+            },
+            .None => {}
+        },
+        .None => {}
+    }
+}
+
+fn exe_percent_decode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 37u8 && i + 2u64 < s.len() {
+            let h1 = exe_hex(s.byte(i + 1u64))
+            let h2 = exe_hex(s.byte(i + 2u64))
+            match (h1, h2) {
+                (.Some(a), .Some(b)) => {
+                    out.push_byte(a * 16u8 + b)
+                    i = i + 3u64
+                    continue
+                },
+                _ => {}
+            }
+        }
+        out.push_byte(s.byte(i))
+        i = i + 1u64
+    }
+    out.into_str_lossy()
+}
+
+fn exe_hex(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { .Some(b - 48u8) }
+    else if b >= 97u8 && b <= 102u8 { .Some(b - 97u8 + 10u8) }
+    else if b >= 65u8 && b <= 70u8 { .Some(b - 65u8 + 10u8) }
+    else { .None }
+}
+
+fn exe_file_url_to_path(uri: str) -> Option<str> {
+    if !uri.starts_with("file:") { return .None }
+    let rest = uri[5u64..uri.len()].clone()
+    if rest.starts_with("//") {
+        let after = rest[2u64..rest.len()].clone()
+        if after.starts_with("/") { return .Some(exe_percent_decode(after)) }
+        return .None
+    }
+    .Some(exe_percent_decode(rest))
+}
+
+fn exe_host_roots(meta_raw: str, params_raw: str, agent: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let mb = std.bytes.of_str(meta_raw)
+    let mc = std.json.Cursor.new(mb.view_of())
+    match pt_jc_field(mc, "codex/sandbox-state-meta") {
+        .Some(state) => match pt_jc_field(state, "permissionProfile") {
+            .Some(profile) => match pt_jc_field(profile, "file_system") {
+                .Some(fs) => match pt_jc_field(fs, "entries") {
+                    .Some(entries) => if pt_jc_is_arr(entries) {
+                        let i: u64 = 0u64
+                        while pt_jc_at(entries, i) is .Some(e) {
+                            if pt_jc_str(e, "access") is .Some(av) && av == "write" {
+                                match pt_jc_field(e, "path") {
+                                    .Some(pobj) => {
+                                        if pt_jc_str(pobj, "type") is .Some(tv) && tv == "path" {
+                                            match pt_jc_str(pobj, "path") {
+                                                .Some(pv) => if pv != "" { out.push(pv) },
+                                                .None => {}
+                                            }
+                                        }
+                                    },
+                                    .None => {}
+                                }
+                            }
+                            i = i + 1u64
+                        }
+                    },
+                    .None => {}
+                },
+                .None => {}
+            },
+            .None => {}
+        },
+        .None => {}
+    }
+    exe_input_responses_roots(params_raw, mut out)
+    let _agent_used = agent
+    out
+}
+
+fn exe_allowed_root(containment_root: str, host_roots: Vec<str>, p: str) -> Option<str> needs { std.sys.Fs } {
+    if idx_is_inside(containment_root.clone(), p.clone()) {
+        return .Some(containment_root.clone())
+    }
+    let i: u64 = 0u64
+    while i < host_roots.len() {
+        if idx_is_inside(host_roots[i].clone(), p.clone()) {
+            return .Some(host_roots[i].clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn exe_file_error(given: str, abs: str, root: str, host_roots: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    let mut_dir = abs.clone()
+    loop {
+        if pt_exists(mut_dir.clone()) { break }
+        let parent = pt_dirname(mut_dir.clone()).clone()
+        if parent == mut_dir { break }
+        mut_dir = parent
+    }
+    match exe_allowed_root(root.clone(), host_roots, mut_dir) {
+        .Some(_) => .None,
+        .None => .Some(exe_outside_line(given, root)),
+    }
+}
+
+// ---------- job and reply ----------
+
+pub struct ExecuteJob {
+    run: Option<Run>
+    tmp_dir: Option<str>
+    handed_off: bool
+    cancel_requested: bool
+    cancel_sent: bool
+    is_background: bool
+    input: ExecInput
+    runtime_argv0: str
+    cwd: str
+    session_id: str
+    worktree: str
+    agent: str
+    db_path: str
+    turn: i64
+    call_id: Option<str>
+    store: u64
+    can_journal: bool
+    pending: Option<ExecPending>
+    journal_deadline_ns: Option<u64>
+}
+
+struct ExecPending {
+    reply: IndexReply
+    key: Option<str>
+    path: Option<str>
+    exit_code: Option<i64>
+}
+
+pub enum ExecutePoll {
+    Running(ExecuteJob),
+    Done(IndexReply),
+}
+
+fn exe_reply(text: str, is_error: bool, sandbox_bytes: i64) -> IndexReply {
+    IndexReply { text: text.clone(), is_error, sandbox_bytes, outside_root: false }
+}
+
+fn exe_pending(reply: IndexReply, key: Option<str>, path: Option<str>, exit_code: Option<i64>) -> ExecPending {
+    ExecPending { reply: reply.clone(), key: key.clone(), path: path.clone(), exit_code }
+}
+
+fn exe_error_db_gone() -> str {
+    idx_store_error_line(StoreError { kind: .DbGone, code: 0i64, message: "".clone(), found: 0i64 })
+}
+
+fn exe_error_internal() -> str {
+    idx_store_error_line(StoreError { kind: .Io, code: 0i64, message: "".clone(), found: 0i64 })
+}
+
+fn exe_error_store(e: StoreError) -> str {
+    idx_store_error_line(e)
+}
+
+fn exe_pending_error_job(
+    text: str,
+    key: Option<str>,
+    path: Option<str>,
+    project_res: IdxProjectResult,
+    session_id: str,
+    turn: i64,
+    call_id: Option<str>,
+    store: u64,
+    input: ExecInput
+) -> ExecuteJob {
+    let can_journal = project_res.ok
+    let db_path = if project_res.ok { project_res.project.db_path.clone() } else { "".clone() }
+    let worktree = if project_res.ok { project_res.project.worktree.clone() } else { "".clone() }
+    let agent = if project_res.ok { project_res.project.agent.clone() } else { "".clone() }
+    let reply = exe_reply(text.clone(), true, 0i64)
+    ExecuteJob {
+        run: .None
+        tmp_dir: .None
+        handed_off: false
+        cancel_requested: false
+        cancel_sent: false
+        is_background: false
+        input: input.clone()
+        runtime_argv0: "".clone()
+        cwd: "".clone()
+        session_id: session_id.clone()
+        worktree: worktree.clone()
+        agent: agent.clone()
+        db_path: db_path.clone()
+        turn
+        call_id: call_id.clone()
+        store
+        can_journal
+        pending: .Some(exe_pending(reply, key, path, .None))
+        journal_deadline_ns: .None
+    }
+}
+
+fn exe_mkdtemp() -> Option<str> needs { std.sys.Env, std.sys.Fs, ShimSafe } {
+    let base: str = match env_nonempty("TMPDIR") {
+        .Some(v) => pt_path_resolve("", v),
+        .None => "/tmp".clone(),
+    }
+    let mut_base = base.clone()
+    while mut_base.len() > 1u64 && mut_base.byte(mut_base.len() - 1u64) == 47u8 {
+        mut_base = mut_base[0u64..mut_base.len() - 1u64].clone()
+    }
+    let id = new_uuid()
+    let tail = exe_take_hex(id, 12u64)
+    let path = std.path.join(mut_base.clone(), "${EXE_TMP_PREFIX}${tail}")
+    let made: Result<(), std.sys.IoError> = try { std.sys.Fs.create_dir_mode(path.clone(), 448u32)? }
+    match made {
+        .Ok(_) => .Some(path),
+        .Err(_) => .None,
+    }
+}
+
+fn exe_take_hex(s: str, n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < s.len() && out.len() < n {
+        let b = s.byte(i)
+        if (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    // pad if the uuid text was shorter than expected
+    while out.len() < n {
+        out.push_byte(48u8)
+    }
+    out.into_str_lossy()
+}
+
+fn exe_rm_tmp(tmp_dir: Option<str>) needs { std.sys.Fs } {
+    match tmp_dir {
+        .Some(dir) => {
+            if dir != "" {
+                let r: Result<(), std.sys.IoError> = try { std.sys.Fs.remove_tree(dir)? }
+                match r { .Ok(_) => {}, .Err(_) => {} }
+            }
+        },
+        .None => {}
+    }
+}
+
+pub fn execute_start(
+    params_raw: str,
+    agent: str,
+    server_id: str,
+    project_res: IdxProjectResult,
+    session_id: str,
+    store: u64
+) -> ExecuteJob needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, ShimSafe } {
+    let args_raw = exe_parse_args(params_raw.clone())
+    let ab = std.bytes.of_str(args_raw.clone())
+    let ac = std.json.Cursor.new(ab.view_of())
+    let meta_raw = exe_meta_raw(params_raw.clone())
+    let turn = meta_turn(meta_raw.clone())
+    let call_id = meta_call_id(meta_raw.clone(), agent.clone())
+    let valid = exe_validate_args(ac)
+    if !valid.ok {
+        return exe_pending_error_job(valid.line, .None, .None, project_res, session_id, turn, call_id, store, valid.input)
+    }
+    let input = valid.input
+    if !project_res.ok {
+        return exe_pending_error_job(project_res.error_line.clone(), .None, .None, project_res, session_id, turn, call_id, store, input)
+    }
+    let project = project_res.project.clone()
+    let cwd = project.worktree.clone()
+    let host_roots = exe_host_roots(meta_raw.clone(), params_raw.clone(), agent.clone())
+    let extra: Vec<str> = ["NO_COLOR=1".clone(), "FORCE_COLOR=0".clone()]
+    let env = child_env(extra)
+    let mut_file_abs: Option<str> = .None
+    match input.file.clone() {
+        .Some(file) => {
+            let abs = pt_path_resolve(cwd.clone(), file.clone())
+            match exe_file_error(file.clone(), abs.clone(), project.containment_root.clone(), host_roots.clone()) {
+                .Some(line) => {
+                    return exe_pending_error_job(line, .None, .None, project_res, session_id, turn, call_id, store, input)
+                },
+                .None => {}
+            }
+            // CTX_FILE is applied through the same extra env when spawning; rebuild with it last.
+            env.push("CTX_FILE=${abs}".clone())
+            mut_file_abs = .Some(abs)
+        },
+        .None => {}
+    }
+    let runtime_opt: Option<str> = if exe_contains_nul(input.language.clone()) {
+        .None
+    } else {
+        let looked = lookup_runtime(input.language.clone(), env.clone())
+        looked.found
+    }
+    let runtime = match runtime_opt {
+        .Some(r) => r,
+        .None => {
+            return exe_pending_error_job(exe_no_runtime_line(input.language.clone()), .None, .None, project_res, session_id, turn, call_id, store, input)
+        },
+    }
+    let key = execute_canonical_key(input.code.clone())
+    let key_opt: Option<str> = .Some(key)
+    let path_opt: Option<str> = input.file.clone()
+    let mut_tmp_dir: Option<str> = .None
+    let mut_argv: Vec<str> = []
+    if exe_takes_dash_c(input.language.clone(), runtime.clone()) {
+        mut_argv.push(runtime.clone())
+        mut_argv.push("-c".clone())
+        mut_argv.push(input.code.clone())
+    } else {
+        let tmp = match exe_mkdtemp() {
+            .Some(d) => d,
+            .None => {
+                return exe_pending_error_job(exe_spawn_failed(runtime.clone(), cwd), key_opt, path_opt, project_res, session_id, turn, call_id, store, input)
+            },
+        }
+        mut_tmp_dir = .Some(tmp.clone())
+        let ext = match exe_type_suffix(input.language.clone()) { .Some(e) => e, .None => "".clone() }
+        let file = std.path.join(tmp.clone(), "code${ext}")
+        let text = exe_script_text(input.language.clone(), input.code.clone())
+        let written: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.write(file.clone(), std.bytes.of_str(text.clone()))?
+        }
+        match written {
+            .Ok(_) => {}
+            .Err(_) => {
+                exe_rm_tmp(.Some(tmp.clone()))
+                return exe_pending_error_job(exe_spawn_failed(runtime.clone(), cwd), key_opt, path_opt, project_res, session_id, turn, call_id, store, input)
+            },
+        }
+        mut_argv = exe_script_argv(input.language.clone(), runtime.clone(), file)
+    }
+    let argv_launch = mut_argv.clone()
+    if input.background {
+        let self_path: str = match (try {
+            std.Option.Some(std.sys.Process.self_path()?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }) {
+            .Some(sp) => sp,
+            .None => {
+                exe_rm_tmp(mut_tmp_dir.clone())
+                return exe_pending_error_job(exe_spawn_failed(runtime.clone(), cwd), key_opt, path_opt, project_res, session_id, turn, call_id, store, input)
+            }
+        }
+        let tmp_arg = match mut_tmp_dir.clone() { .Some(d) => d, .None => "".clone() }
+        let launch: Vec<str> = [self_path, EXE_HIDDEN_ARG.clone(), "start".clone(), tmp_arg, cwd.clone()]
+        let i: u64 = 0u64
+        while i < mut_argv.len() {
+            launch.push(mut_argv[i].clone())
+            i = i + 1u64
+        }
+        argv_launch = launch
+    }
+    let run = start(argv_launch, RunOptions { cwd: cwd.clone(), env: env, timeout_ms: input.timeout_ms })
+    ExecuteJob {
+        run: .Some(run)
+        tmp_dir: mut_tmp_dir
+        handed_off: false
+        cancel_requested: false
+        cancel_sent: false
+        is_background: input.background
+        input
+        runtime_argv0: runtime.clone()
+        cwd: cwd.clone()
+        session_id: session_id.clone()
+        worktree: project.worktree.clone()
+        agent: project.agent.clone()
+        db_path: project.db_path.clone()
+        turn
+        call_id: call_id.clone()
+        store
+        can_journal: true
+        pending: .None
+        journal_deadline_ns: .None
+    }
+}
+
+pub fn execute_cancel(mut job: ExecuteJob) -> () {
+    job.cancel_requested = true
+}
+
+fn exe_store_exists(job: ExecuteJob) -> bool needs { std.sys.Fs } {
+    job.can_journal && job.db_path != "" && pt_exists(job.db_path.clone())
+}
+
+fn exe_more_reserve(intent: str, label: str) -> i64 {
+    // moreLine quotes the label; quoted label bytes are measured in the same UTF-8 encoding.
+    idx_utf8_len(more_line(intent, .Some(label.clone())))
+}
+
+fn exe_finish_foreground(job: ExecuteJob, move res: ProcResult, exit_code: i64) -> ExecPending needs { Sqlite, std.sys.Clock } {
+    let stdout = res.stdout.into_str_lossy()
+    let stderr = res.stderr.into_str_lossy()
+    let stderr_empty = stderr.len() == 0u64
+    let held = res.held
+    let combined_b = std.bytes.Bytes.new()
+    combined_b.push_str(stdout)
+    if exit_code != 0i64 {
+        combined_b.push_str(stderr)
+    }
+    if held {
+        combined_b.push_str("\n${EXE_HOLD_NOTE}\n")
+    }
+    let combined = combined_b.into_str_lossy()
+    let full_bytes = idx_utf8_len(combined.clone())
+    let language = job.input.language.clone()
+    let code = job.input.code.clone()
+    let is_error = exit_code != 0i64 && !(language == "shell" && exit_code == 1i64 && stderr_empty)
+    let head = exe_summary_line(exit_code, full_bytes)
+    let echo = if job.input.summary { exe_echo_block(language.clone(), code.clone()) } else { "".clone() }
+    let bare = exit_code == 0i64 && !job.input.summary && combined != ""
+    let direct_b = std.bytes.Bytes.new()
+    if !bare {
+        direct_b.push_str(head.clone())
+        direct_b.push_str("\n")
+    }
+    if job.input.summary {
+        direct_b.push_str(echo.clone())
+        direct_b.push_str("\n")
+    }
+    direct_b.push_str(combined.clone())
+    let direct = direct_b.into_str_lossy()
+    let fits_b = std.bytes.Bytes.new()
+    fits_b.push_str(head.clone())
+    fits_b.push_str("\n")
+    if job.input.summary {
+        fits_b.push_str(echo.clone())
+        fits_b.push_str("\n")
+    }
+    fits_b.push_str(combined.clone())
+    let fits_len = idx_utf8_len(fits_b.into_str_lossy())
+    let intent = job.input.intent.clone()
+    let key_opt: Option<str> = .Some(execute_canonical_key(code.clone()))
+    let path_opt: Option<str> = job.input.file.clone()
+    if intent == "" && fits_len <= EXE_OUTPUT_CAP {
+        let reply = exe_reply(direct, is_error, full_bytes)
+        return exe_pending(reply, key_opt, path_opt, .Some(exit_code))
+    }
+    // store the full output before selecting from it
+    let label = exe_source_label(code.clone())
+    let budget = (if fits_len <= EXE_OUTPUT_CAP { EXE_OUTPUT_CAP } else { EXE_PREVIEW_BYTES })
+        - idx_utf8_len(head.clone())
+        - 2i64
+        - exe_more_reserve(intent.clone(), label.clone())
+    let created_ms = idx_now_ms()
+    let stored = store_text(
+        job.store,
+        job.session_id.clone(),
+        job.worktree.clone(),
+        job.agent.clone(),
+        "content".clone(),
+        label.clone(),
+        created_ms,
+        combined.clone(),
+        "text".clone()
+    )
+    let stored_ok = match stored {
+        .Ok(v) => v,
+        .Err(e) => {
+            let reply = exe_reply(exe_error_store(e), true, 0i64)
+            return exe_pending(reply, key_opt, path_opt, .Some(exit_code))
+        },
+    }
+    let picked = match select_chunks(job.store, stored_ok.source_id, intent.clone(), budget) {
+        .Ok(v) => v,
+        .Err(e) => {
+            let reply = exe_reply(exe_error_store(e), true, 0i64)
+            return exe_pending(reply, key_opt, path_opt, .Some(exit_code))
+        },
+    }
+    let tb = std.bytes.Bytes.new()
+    tb.push_str(head.clone())
+    tb.push_str("\n")
+    tb.push_str(picked.text.clone())
+    match picked.more.clone() {
+        .Some(m) => {
+            tb.push_str("\n")
+            tb.push_str(m)
+        },
+        .None => {}
+    }
+    let text = cap_bytes(tb.into_str_lossy(), EXE_OUTPUT_CAP.to_u64()).text
+    let reply = exe_reply(text, is_error, full_bytes)
+    exe_pending(reply, key_opt, path_opt, .Some(exit_code))
+}
+
+fn exe_process_done(mut job: ExecuteJob, move res: ProcResult) -> ExecPending needs { Sqlite, std.sys.Fs, std.sys.Clock } {
+    let key_opt: Option<str> = .Some(execute_canonical_key(job.input.code.clone()))
+    let path_opt: Option<str> = job.input.file.clone()
+    if job.is_background {
+        let pid_text = res.stdout.into_str_lossy()
+        let pid_ok = res.exit_code == .Some(0i64) && exe_parse_positive_decimal(pid_text.clone()).is_some()
+        if !pid_ok {
+            let reply = exe_reply(exe_spawn_failed(job.runtime_argv0.clone(), job.cwd.clone()), true, 0i64)
+            return exe_pending(reply, key_opt, path_opt, .None)
+        }
+        job.handed_off = true
+        let reply = exe_reply("${EXE_BG_PREFIX}${pid_text}", false, 0i64)
+        return exe_pending(reply, key_opt, path_opt, .None)
+    }
+    match res.killed {
+        .Some(.Timeout) => {
+            let reply = exe_reply(exe_timeout_line(job.input.timeout_ms), true, 0i64)
+            return exe_pending(reply, key_opt, path_opt, .None)
+        },
+        .Some(.Cancel) => {
+            let reply = exe_reply(EXE_CANCEL_LINE.clone(), true, 0i64)
+            return exe_pending(reply, key_opt, path_opt, .None)
+        },
+        .None => {}
+    }
+    match res.exit_code {
+        .None => {
+            let reply = exe_reply(exe_spawn_failed(job.runtime_argv0.clone(), job.cwd.clone()), true, 0i64)
+            exe_pending(reply, key_opt, path_opt, .None)
+        },
+        .Some(code) => exe_finish_foreground(job, move res, code),
+    }
+}
+
+fn exe_done_with(move job: ExecuteJob, reply: IndexReply) -> ExecutePoll needs { std.sys.Process, std.sys.Clock, ProcHost } {
+    let ExecuteJob { run, .. } = move job
+    match run {
+        .Some(r) => drop_run(move r),
+        .None => {}
+    }
+    ExecutePoll.Done(reply.clone())
+}
+
+/// Append the call's journal row without blocking the server loop. Returns Done when the reply
+/// is final (journal written, or skipped because the project/store is unavailable).
+fn exe_try_journal(move job: ExecuteJob) -> ExecutePoll needs { Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Process, ProcHost } {
+    let pending = match std.mem.replace(mut job.pending, .None) {
+        .Some(p) => p,
+        .None => return exe_done_with(move job, exe_reply(exe_error_internal(), true, 0i64)),
+    }
+    if !job.can_journal {
+        return exe_done_with(move job, pending.reply)
+    }
+    if !exe_store_exists(job) {
+        let dead = exe_reply(exe_error_db_gone(), true, 0i64)
+        return exe_done_with(move job, dead)
+    }
+    let row = JournalRow {
+        session_id: job.session_id.clone(),
+        worktree: job.worktree.clone(),
+        agent: job.agent.clone(),
+        kind: if pending.reply.is_error { "toolerr".clone() } else { "cmd".clone() },
+        tool: "ctx_execute".clone(),
+        key: pending.key.clone(),
+        path: pending.path.clone(),
+        ok: if pending.reply.is_error { 0i64 } else { 1i64 },
+        bytes: pending.reply.sandbox_bytes,
+        body: pending.reply.text.clone(),
+        turn: job.turn,
+        sandbox_bytes: pending.reply.sandbox_bytes,
+        returned_bytes: idx_utf8_len(pending.reply.text.clone()),
+        created_ms: idx_now_ms(),
+        call_id: job.call_id.clone(),
+    }
+    let _ = Sqlite.busy_timeout(job.store, 0i32)
+    let appended = store_append_call(job.store, row)
+    let _ = Sqlite.busy_timeout(job.store, EXE_DB_BUSY_TIMEOUT)
+    match appended {
+        .Ok(_) => exe_done_with(move job, pending.reply),
+        .Err(e) => {
+            if e.kind is .Sqlite && (e.code == EXE_DB_BUSY_MS || e.code == EXE_DB_LOCKED_MS) {
+                let now = std.perf.now_ns()
+                let deadline_ns = match job.journal_deadline_ns {
+                    .Some(d) => d,
+                    .None => now + EXE_JOURNAL_WAIT_MS * 1_000_000u64,
+                }
+                if now >= deadline_ns {
+                    let dead = exe_reply(exe_error_internal(), true, 0i64)
+                    return exe_done_with(move job, dead)
+                }
+                job.pending = .Some(pending)
+                job.journal_deadline_ns = .Some(deadline_ns)
+                return ExecutePoll.Running(job)
+            }
+            let dead = exe_reply(exe_error_store(e), true, 0i64)
+            exe_done_with(move job, dead)
+        },
+    }
+}
+
+pub fn execute_poll(move job: ExecuteJob) -> ExecutePoll needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, ProcHost } {
+    if job.pending is .Some(_) {
+        return exe_try_journal(move job)
+    }
+    let run_slot: Option<Run> = std.mem.replace(mut job.run, .None)
+    let run = match run_slot {
+        .Some(r) => r,
+        .None => {
+            job.pending = .Some(exe_pending(exe_reply(exe_error_internal(), true, 0i64), .None, .None, .None))
+            return exe_try_journal(move job)
+        },
+    }
+    if job.cancel_requested && !job.cancel_sent {
+        job.cancel_sent = true
+        run.stop(KillReason.Cancel)
+    }
+    match run.poll() {
+        .Running(rr) => {
+            let old: Option<Run> = std.mem.replace(mut job.run, .Some(rr))
+            match old {
+                .Some(oldr) => drop_run(move oldr),
+                .None => {}
+            }
+            ExecutePoll.Running(job)
+        },
+        .Done(res) => exe_after_process(move job, move res),
+    }
+}
+
+fn exe_after_process(move job: ExecuteJob, move res: ProcResult) -> ExecutePoll needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, ProcHost } {
+    let j: ExecuteJob = move job
+    let pending = exe_process_done(mut j, move res)
+    if !j.handed_off {
+        let tmp = std.mem.replace(mut j.tmp_dir, .None)
+        exe_rm_tmp(tmp)
+    }
+    j.pending = .Some(pending)
+    exe_try_journal(move j)
+}
+
+/// Cancel and release a job that is being abandoned (server shutdown / connection close).
+pub fn execute_abort(move job: ExecuteJob) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Clock, ProcHost } {
+    let ExecuteJob { run, tmp_dir, handed_off, .. } = move job
+    match run {
+        .Some(c) => {
+            let c2 = c
+            c2.stop(KillReason.Cancel)
+            match c2.poll() {
+                .Running(r) => {
+                    drop_run(move r)
+                },
+                .Done(_) => {}
+            }
+        },
+        .None => {}
+    }
+    if !handed_off {
+        exe_rm_tmp(tmp_dir)
+    }
+}
+
+fn drop_run(move run: Run) needs { std.sys.Process, ProcHost, std.sys.Clock } {
+    // poll until it settles so the child handles are released
+    let mut_r = run
+    let first = true
+    loop {
+        match mut_r.poll() {
+            .Running(r) => {
+                let mut_rr = r
+                if first {
+                    mut_rr.stop(KillReason.Cancel)
+                }
+                mut_r = mut_rr
+                std.time.sleep(std.time.millis(10i64))
+            },
+            .Done(_) => { return }
+        }
+        first = false
+    }
+}
+
+// ---------- hidden background mode ----------
+
+fn exe_self_path() -> Option<str> needs { std.sys.Process } {
+    try {
+        std.Option.Some(std.sys.Process.self_path()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+fn exe_read_stdout_to(move child: std.sys.IoChild, mut buf: std.bytes.Bytes) -> std.sys.IoChild needs { std.sys.Process } {
+    let c: std.sys.IoChild = move child
+    let r: Result<u64, std.sys.IoError> = try { c.read_stdout_within(mut buf, 0u64)? }
+    let _ = r
+    c
+}
+
+fn exe_child_pid_of(pid: u32) -> Option<u64> needs { std.sys.Fs } {
+    let path = "/proc/self/task/${pid}/children"
+    let b: std.bytes.Bytes = match (try { std.sys.Fs.read_regular_bounded(path.clone(), 256u64)? }) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let text = b.into_str_lossy()
+    let t = exe_js_trim(text)
+    if t == "" { return .None }
+    let first = match exe_find_opt(t.clone(), " ") {
+        .Some(p) => t[0u64..p].clone(),
+        .None => t,
+    }
+    match exe_parse_positive_decimal(first) {
+        .Some(v) => .Some(v),
+        .None => .None,
+    }
+}
+
+fn exe_bg_start(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    // args: [tmpDir, cwd, argv...]
+    if args.len() < 2u64 { return 1u8 }
+    let tmp_dir = args[0].clone()
+    let cwd = args[1].clone()
+    let mut_prog: Vec<str> = []
+    let i: u64 = 2u64
+    while i < args.len() {
+        mut_prog.push(args[i].clone())
+        i = i + 1u64
+    }
+    let self_path = match exe_self_path() {
+        .Some(sp) => sp,
+        .None => return 1u8,
+    }
+    let mut_ra: Vec<str> = [EXE_HIDDEN_ARG.clone(), "run".clone(), tmp_dir.clone(), cwd.clone()]
+    let j: u64 = 0u64
+    while j < mut_prog.len() {
+        mut_ra.push(mut_prog[j].clone())
+        j = j + 1u64
+    }
+    let cmd = std.sys.Command {
+        program: self_path
+        args: mut_ra
+        cwd: cwd.clone()
+        env: .None
+        stdout: .Capture
+        stderr: .Null
+        timeout_ns: 0u64
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Capture
+        stderr: .Null
+        own_group: true
+        reset_sigpipe: true
+        detached: true
+    }
+    let spawned: Result<std.sys.IoChild, std.sys.IoKind> = try { .Ok(std.sys.spawn_io(cmd, opts)?) } catch {
+        std.sys.IoError { kind, .. } => .Err(kind),
+    }
+    let child = match spawned {
+        .Ok(c) => c,
+        .Err(_) => return 1u8,
+    }
+    let out = std.bytes.Bytes.new()
+    let child2 = exe_read_stdout_to(move child, mut out)
+    let pid_text = out.into_str_lossy()
+    let pid = exe_js_trim(pid_text)
+    if exe_parse_positive_decimal(pid.clone()).is_none() {
+        detach_ignore(move child2)
+        return 1u8
+    }
+    let wr: Result<(), std.sys.IoError> = try { std.sys.Stdio.write_out(std.bytes.of_str(pid.clone()).view_of())? }
+    match wr {
+        .Ok(_) => {}
+        .Err(_) => {
+            detach_ignore(move child2)
+            return 1u8
+        },
+    }
+    detach_ignore(move child2)
+    0u8
+}
+
+fn detach_ignore(move child: std.sys.IoChild) needs { std.sys.Process } {
+    match child.detach() {
+        .Ok(_) => {}
+        .Err(e) => {
+            let std.sys.IoDetachError { child: c2, .. } = e
+            c2.abort()
+        },
+    }
+}
+
+fn exe_bg_run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, ProcHost, std.os.Libc } {
+    // args: [tmpDir, cwd, argv...]
+    if args.len() < 3u64 { return 1u8 }
+    let tmp_dir = args[0].clone()
+    let cwd = args[1].clone()
+    let mut_prog: Vec<str> = []
+    let i: u64 = 2u64
+    while i < args.len() {
+        mut_prog.push(args[i].clone())
+        i = i + 1u64
+    }
+    let env = child_env(Vec.new<str>())
+    let run = start(mut_prog, RunOptions { cwd: cwd.clone(), env: env, timeout_ms: u64.MAX })
+    let code_pid = match exe_child_pid_of(std.sys.Process.pid()) {
+        .Some(v) => v,
+        .None => std.sys.Process.pid().to_u64(),
+    }
+    let reply = "${code_pid}"
+    let wr: Result<(), std.sys.IoError> = try { std.sys.Stdio.write_out(std.bytes.of_str(reply).view_of())? }
+    match wr { .Ok(_) => {}, .Err(_) => {} }
+    let mut_r = run
+    let mut_done = false
+    while !mut_done {
+        match mut_r.poll() {
+            .Running(r) => {
+                mut_r = r
+                std.time.sleep(std.time.millis(5i64))
+            },
+            .Done(_) => {
+                mut_done = true
+            },
+        }
+    }
+    if tmp_dir != "" {
+        let r: Result<(), std.sys.IoError> = try { std.sys.Fs.remove_tree(tmp_dir.clone())? }
+        match r { .Ok(_) => {}, .Err(_) => {} }
+    }
+    0u8
+}
+
+/// Hidden background mode entry point. Called from main.blood before ordinary argument parsing:
+/// argv[0] == EXE_HIDDEN_ARG, argv[1] is "start" (launcher) or "run" (detached supervisor).
+pub fn execute_background_main(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, ProcHost, std.os.Libc, ShimSafe } {
+    if argv.len() == 0u64 { return 2u8 }
+    let mode = argv[0].clone()
+    let rest: Vec<str> = []
+    let mut_rest = rest
+    let i: u64 = 1u64
+    while i < argv.len() {
+        mut_rest.push(argv[i].clone())
+        i = i + 1u64
+    }
+    if mode == "start" { return exe_bg_start(mut_rest) }
+    if mode == "run" { return exe_bg_run(mut_rest) }
+    2u8
+}

@@ -1,0 +1,109 @@
+namespace context_mode_hook
+
+fn exe_test_project(dir: str, dbp: str) -> IdxProject {
+    IdxProject {
+        worktree: dir.clone()
+        common_dir: .None
+        project_key: "testproj".clone()
+        config_dir: "".clone()
+        project_dir: pt_dirname(dir.clone()).clone()
+        db_path: dbp.clone()
+        containment_root: dir.clone()
+        agent: "claude-code".clone()
+    }
+}
+
+fn exe_test_drive(move job: ExecuteJob) -> IndexReply needs {
+    Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, ProcHost, std.os.Libc, std.sys.Env, std.sys.Stdio, ShimSafe
+} {
+    let started = std.perf.now_ns()
+    let limit_ns = 15_000_000_000u64
+    let out = loop (current: ExecuteJob = move job) {
+        match execute_poll(move current) {
+            .Done(reply) => break reply,
+            .Running(next) => {
+                if std.perf.now_ns() - started > limit_ns {
+                    // let the harness time out on a stuck regression
+                    execute_abort(move next)
+                    break exe_reply("test timeout", true, 0i64)
+                }
+                std.time.sleep(std.time.millis(2i64))
+                continue(next)
+            },
+        }
+    }
+    out
+}
+
+test "ctx_execute validation lines match zod" {
+    provide { Sqlite, std.sys.Host, ShimSafe, std.os.Libc, ProcHost } {
+        let empty_project = exe_test_project("/tmp", "/tmp/x.db")
+        let project_res = IdxProjectResult { ok: false, project: empty_project, error_line: "no project".clone() }
+        let r1 = exe_test_drive(execute_start("{\"name\":\"ctx_execute\",\"arguments\":{}}", "claude-code".clone(), "s".clone(), project_res.clone(), "sess".clone(), 0u64))
+        assert r1.text == "ctx_execute: language: missing; code: missing. Correct call: ctx_execute({language:\"shell\",code:\"git log --oneline -5\"})"
+        assert r1.is_error
+        let r2 = exe_test_drive(execute_start(
+            "{\"arguments\":{\"language\":\"shell\",\"code\":\"\"}}",
+            "claude-code".clone(), "s".clone(), project_res.clone(), "sess".clone(), 0u64
+        ))
+        assert r2.text == "ctx_execute: code: Too small: expected string to have >=1 characters. Correct call: ctx_execute({language:\"shell\",code:\"git log --oneline -5\"})"
+        let r3 = exe_test_drive(execute_start(
+            "{\"arguments\":{\"language\":\"shell\",\"code\":\"echo hi\",\"timeoutMs\":1e20}}",
+            "claude-code".clone(), "s".clone(), project_res.clone(), "sess".clone(), 0u64
+        ))
+        assert r3.text == "ctx_execute: timeoutMs: Too big: expected int to be <9007199254740991; timeoutMs: Too big: expected number to be <=600000. Correct call: ctx_execute({language:\"shell\",code:\"git log --oneline -5\"})"
+        let r4 = exe_test_drive(execute_start(
+            "{\"arguments\":{\"language\":\"shell\",\"code\":\"echo hi\",\"bogus\":1}}",
+            "claude-code".clone(), "s".clone(), project_res.clone(), "sess".clone(), 0u64
+        ))
+        assert r4.text == "ctx_execute: Unknown field \"bogus\". Fix: use \"queries\". Correct call: ctx_execute({language:\"shell\",code:\"git log --oneline -5\"})"
+        let r5 = exe_test_drive(execute_start(
+            "{\"arguments\":{\"code\":\"echo hi\"}}",
+            "claude-code".clone(), "s".clone(), project_res.clone(), "sess".clone(), 0u64
+        ))
+        assert r5.text == "ctx_execute: language: missing. Correct call: ctx_execute({language:\"shell\",code:\"echo hi\"})"
+    }
+}
+
+test "ctx_execute canonical key" {
+    assert execute_canonical_key("  echo   hi  ".clone()) == "ctx_execute:echo hi"
+    assert execute_canonical_key("echo 'a  b'   c".clone()) == "ctx_execute:echo 'a  b' c"
+    assert execute_canonical_key("echo \"a  b\"   c".clone()) == "ctx_execute:echo \"a  b\" c"
+    assert execute_canonical_key("".clone()) == "ctx_execute:"
+    assert execute_canonical_key("\u{feff} echo".clone()) == "ctx_execute:echo"
+}
+
+test "ctx_execute foreground reply, journal and temp dir cleanup" {
+    provide { Sqlite, std.sys.Host, ShimSafe, std.os.Libc, ProcHost } {
+        let dir = std.r#test.TempDir.with_prefix("ctx-exec-test")?.keep()
+        let dbp = std.path.join(dir.clone(), "context.db")
+        let store = open_store(dbp.clone())?
+        let project = exe_test_project(dir.clone(), dbp.clone())
+        let project_res = IdxProjectResult { ok: true, project, error_line: "".clone() }
+        let r = exe_test_drive(execute_start(
+            "{\"arguments\":{\"language\":\"shell\",\"code\":\"echo hello\"}}",
+            "claude-code".clone(), "s".clone(), project_res.clone(), "sess".clone(), store
+        ))
+        assert !r.is_error
+        assert r.text == "hello\n"
+        assert r.sandbox_bytes == 6i64
+        let r2 = exe_test_drive(execute_start(
+            "{\"arguments\":{\"language\":\"javascript\",\"code\":\"console.log(process.argv[1])\"}}",
+            "claude-code".clone(), "s".clone(), project_res.clone(), "sess".clone(), store
+        ))
+        assert !r2.is_error
+        let script = exe_js_trim(r2.text.clone())
+        assert script.contains("ctx-exec-")
+        let script_dir = pt_dirname(script.clone())
+        assert !pt_exists(script_dir)
+        // journal rows exist for both calls
+        let q = Sqlite.prepare(store, std.bytes.of_str("SELECT COUNT(*) FROM events WHERE tool='ctx_execute'").view_of())
+        let rc = Sqlite.step(q)
+        assert rc == 100i32
+        assert Sqlite.column_int64(q, 0i32) == 2i64
+        let _ = Sqlite.finalize(q)
+        close_store(store)
+        let rm: Result<(), std.sys.IoError> = try { std.sys.Fs.remove_tree(dir.clone())? }
+        match rm { .Ok(_) => {}, .Err(_) => {} }
+    }
+}
