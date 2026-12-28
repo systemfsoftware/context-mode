@@ -14,7 +14,7 @@ import { openDb, closeDb } from "../src/core/store/db.ts";
 import { OUTPUT_CAP, ISSUE_REPO_SLUG, STATS_COLUMNS, STATS_NO_DATA, STATS_SUMMARY, STATS_UNKNOWN_FIELD_LINE, PURGE_NO_SCOPE_LINE, PURGE_MANY_SCOPES_LINE, PURGE_BUSY_LINE, PURGE_SUMMARY } from "../src/core/contracts/constants.ts";
 import { DatabaseSync } from "node:sqlite";
 import { ctxPurge } from "../src/core/tools/purge.ts";
-import { ctxIndex } from "../src/core/tools/index.ts";
+import { ctxIndex } from "./_lib/binary-tools.mjs";
 import { ctxSearch } from "../src/core/tools/search.ts";
 
 // Concurrent.
@@ -531,9 +531,9 @@ describe("PRD-v2 sections 8 and 12: stats and purge (concurrent)", { concurrency
       await ctxIndex.handler({ content: "alpha beta", source: "note" }, ctx);
       const before = await counts(ctx);
       const out = await ctxPurge.handler({ session: "s1" }, ctx);
-      assert.deepEqual([out.isError, out.text], [false, PURGE_SUMMARY(3, "session")]);
+      assert.deepEqual([out.isError, out.text], [false, PURGE_SUMMARY(4, "session")]);
       const after = await counts(ctx);
-      assert.equal(after.events, before.events - 3);
+      assert.equal(after.events, before.events - 4);
       assert.deepEqual([after.sources, after.chunks], [before.sources, before.chunks]);
     }));
 

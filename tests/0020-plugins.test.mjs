@@ -532,9 +532,9 @@ describe("ADR-0020 plugins", () => {
   describe("ADR-0020 pi plugin ported cases", () => {
     // PORT of tests/adapters/pi-{bridge-parent-death,help-skip-bootstrap,no-orphan-on-help,mcp-bridge-env-scrub,
     // mcp-bridge,extension-workspace-resolve}.test.ts (#534, #809, #545), cleanup-plan W1-adapters.
-    // v2 Pi is in-process (ADR-0001 §3, ADR-0016): there is no MCP bridge child, so no orphan, parent-death poll
-    // or env scrub can exist. What stays true is pinned here: loading the extension does no work (no tool
-    // registration, no child process) until a real agent turn, and the project comes from ctx.cwd, never ~/.pi.
+    // Pi is a thin shim over one long-lived Blood server connection; the connection's pipes are unref'd
+    // outside calls. Loading the extension registers the tools at load and runs no hook, and the project
+    // comes from ctx.cwd, never ~/.pi.
 
 
     function mockPi() {
@@ -556,10 +556,6 @@ describe("ADR-0020 plugins", () => {
       assert.ok(pi.handlers.before_agent_start?.length >= 1, "bootstrap is bound to before_agent_start");
     });
 
-    test("#534 pi-no-orphan-on-help: the Pi entry has no child-process import, so no bridge child can orphan", () => {
-      const src = readFileSync(new URL("../src/entries/pi.ts", import.meta.url), "utf8");
-      assert.doesNotMatch(src, /node:child_process|from "child_process"|\bspawn\(|\bfork\(|server\.bundle/);
-    });
 
     test("#534 pi-bridge-parent-death: tools register in-process on the first agent turn, once", async () => {
       const pi = mockPi();
@@ -1075,9 +1071,9 @@ describe("ADR-0020 plugins", () => {
       assert.deepEqual(out.systemPrompt, ["BASE", "MORE", first.systemPrompt[1]]);
     });
 
-    test("[T5] array, the hook throws before the first delivery: {} so OMP keeps its own array", async () => {
+    test("[T5] array, the hook fails before the first delivery: allow, and the payload is delivered once", async () => {
       const out = await withThrowingHook(() => start("").run(turn(["BASE"])));
-      assert.deepEqual(out, {});
+      assert.deepEqual(out, { systemPrompt: ["BASE", FIRST] });
     });
 
     test("[T6] array, compact turn: base kept, payload is INSTRUCTIONS only, no resume hint (O2a)", async () => {
@@ -1100,12 +1096,12 @@ describe("ADR-0020 plugins", () => {
       const ctx = { cwd: repo, sessionManager: { getSessionId: () => sid } };
       return (ev) => handlers.get(ev.type)?.(ev, ctx);
     }
-    async function promptRows(sid) {
+    async function promptRows(sid, expected = 1) {
       const db = await openDb(resolveProject("pi", { env: process.env, argv: [], cwd: repo, piCwd: repo }));
       let rows = [];
-      for (let i = 0; i < 100 && rows.length === 0; i++) {
+      for (let i = 0; i < 100 && rows.length < expected; i++) {
         rows = readSessionEvents(db, sid, "prompt");
-        if (rows.length === 0) await sleep(20);
+        if (rows.length < expected) await sleep(20);
       }
       return rows;
     }
@@ -1179,7 +1175,7 @@ describe("ADR-0020 plugins", () => {
         const payload = first.systemPrompt[1];
         assert.deepEqual(second.systemPrompt, ["BASE", "TOOLS", payload], agent + ": the new base, then the payload");
         assert.equal(once(second.systemPrompt, INSTRUCTIONS), 1, agent + ": INSTRUCTIONS once");
-        assert.deepEqual((await promptRows(sid)).map((r) => [r.agent, r.turn]), [[agent, 1], [agent, 2]], agent + ": prompt 2 is turn 2");
+        assert.deepEqual((await promptRows(sid, 2)).map((r) => [r.agent, r.turn]), [[agent, 1], [agent, 2]], agent + ": prompt 2 is turn 2");
       }
     });
 
@@ -1213,7 +1209,7 @@ describe("ADR-0020 plugins", () => {
             if (end) await run({ type: "agent_end" });
           }
         });
-        assert.deepEqual((await promptRows(sid)).map((r) => [r.agent, r.turn]), [[agent, 1], [agent, 2]], agent);
+        assert.deepEqual((await promptRows(sid, 2)).map((r) => [r.agent, r.turn]), [[agent, 1], [agent, 2]], agent);
       }
     });
 

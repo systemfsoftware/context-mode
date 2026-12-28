@@ -1,0 +1,201 @@
+{
+  "ctx_execute": {
+    "type": "object",
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+      "language": {
+        "anyOf": [
+          {
+            "type": "string",
+            "enum": [
+              "shell",
+              "powershell",
+              "javascript",
+              "typescript",
+              "python"
+            ]
+          },
+          {
+            "type": "string"
+          }
+        ]
+      },
+      "code": {
+        "type": "string",
+        "minLength": 1
+      },
+      "file": {
+        "type": "string"
+      },
+      "intent": {
+        "type": "string"
+      },
+      "timeoutMs": {
+        "type": "integer",
+        "exclusiveMinimum": 0,
+        "maximum": 600000
+      },
+      "background": {
+        "type": "boolean"
+      },
+      "summary": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "language",
+      "code"
+    ],
+    "additionalProperties": false
+  },
+  "ctx_batch": {
+    "type": "object",
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+      "commands": {
+        "minItems": 1,
+        "type": "array",
+        "items": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "queries": {
+        "minItems": 1,
+        "type": "array",
+        "items": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "required": [
+      "commands",
+      "queries"
+    ],
+    "additionalProperties": false
+  },
+  "ctx_index": {
+    "type": "object",
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+      "path": {
+        "type": "string"
+      },
+      "content": {
+        "type": "string"
+      },
+      "url": {
+        "type": "string"
+      },
+      "source": {
+        "type": "string"
+      }
+    },
+    "additionalProperties": false
+  },
+  "ctx_search": {
+    "type": "object",
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+      "queries": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "scope": {
+        "type": "string",
+        "enum": [
+          "session",
+          "worktree",
+          "project"
+        ]
+      },
+      "source": {
+        "type": "string"
+      },
+      "offset": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 9007199254740991
+      },
+      "sort": {
+        "type": "string",
+        "enum": [
+          "relevance",
+          "timeline"
+        ]
+      },
+      "after": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 9007199254740991
+      }
+    },
+    "required": [
+      "queries"
+    ],
+    "additionalProperties": false
+  },
+  "ctx_resume": {
+    "type": "object",
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+      "session": {
+        "type": "string"
+      },
+      "seq": {
+        "type": "integer",
+        "exclusiveMinimum": 0,
+        "maximum": 9007199254740991
+      }
+    },
+    "additionalProperties": false
+  },
+  "ctx_stats": {
+    "type": "object",
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {},
+    "additionalProperties": false
+  },
+  "ctx_doctor": {
+    "type": "object",
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {},
+    "additionalProperties": false
+  },
+  "ctx_upgrade": {
+    "type": "object",
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+      "mode": {
+        "type": "string",
+        "enum": [
+          "upgrade",
+          "uninstall"
+        ]
+      },
+      "confirmDelete": {
+        "type": "boolean"
+      }
+    },
+    "additionalProperties": false
+  },
+  "ctx_purge": {
+    "type": "object",
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "properties": {
+      "session": {
+        "type": "string"
+      },
+      "source": {
+        "type": "string"
+      },
+      "project": {
+        "type": "boolean"
+      }
+    },
+    "additionalProperties": false
+  }
+}

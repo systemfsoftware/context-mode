@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { parseExecJson, requestsFromRollout, findBreaks, hitRatio, crossSessionRead, promptsFor } from "../e2e/live/cache/codex.mjs";
 import { AGENT_IDS } from "../src/core/contracts/agents.ts";
 import { TOOL_ORDER } from "../src/core/contracts/constants.ts";
-import { TOOLS } from "../src/core/tools/registry.ts";
+import { TOOL_SURFACE } from "../src/prompt/_generated.ts";
 import { INSTRUCTIONS } from "../src/entries/server.ts";
 import { parseSession, analyzeSession, percentile, armOf, workloadOf, summarize } from "../bench/cache/mine.mjs";
 import * as opencodePlugin from "../src/entries/opencode.ts";
@@ -111,7 +111,7 @@ describe("ADR-0021 prefix determinism across starts", () => {
 
 
   const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-  const SERVER = path.join(REPO, "src", "entries", "server.ts");
+  const SERVER = path.join(REPO, "release-out", "hook");
   const LINT = path.join(REPO, "build", "check-prompt-static.mjs");
   const STARTS = 5;
   const QUIET_MS = 400; // after tools/list, any list_changed the server would send arrives in this window
@@ -147,7 +147,7 @@ describe("ADR-0021 prefix determinism across starts", () => {
   function probe(agent, i) {
     const { cwd, env } = startEnv(agent, i);
     return new Promise((resolve, reject) => {
-      const p = spawn(process.execPath, [SERVER, "--agent", agent], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+      const p = spawn(SERVER, ["server", "--agent", agent], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
       let buf = "";
       let stderr = "";
       const replies = new Map();
@@ -199,8 +199,8 @@ describe("ADR-0021 prefix determinism across starts", () => {
 
   test("prefix: instructions and every tool description are the src/prompt/*.md bytes, nothing added at run time", () => {
     assert.equal(INSTRUCTIONS, readFileSync(path.join(REPO, "src", "prompt", "instructions.md"), "utf8"));
-    assert.deepEqual(TOOLS.map((t) => t.name), [...TOOL_ORDER]);
-    for (const t of TOOLS) {
+    assert.deepEqual(TOOL_SURFACE.map((t) => t.name), [...TOOL_ORDER]);
+    for (const t of TOOL_SURFACE) {
       assert.equal(t.description, readFileSync(path.join(REPO, "src", "prompt", "tools", t.name + ".md"), "utf8"), t.name);
     }
   });
