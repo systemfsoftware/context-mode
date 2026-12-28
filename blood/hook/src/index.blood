@@ -85,6 +85,7 @@ pub struct IdxProjectResult {
     pub ok: bool
     pub project: IdxProject
     pub error_line: str
+    pub host_roots: Vec<str>
 }
 
 fn idx_empty_project() -> IdxProject {
@@ -108,6 +109,10 @@ fn idx_proj_field_str(c: std.json.Cursor, key: str) -> str {
 }
 
 pub fn idx_parse_project_result(raw: str) -> IdxProjectResult {
+    idx_parse_project_result_with_roots(raw, Vec.new<str>())
+}
+
+pub fn idx_parse_project_result_with_roots(raw: str, host_roots: Vec<str>) -> IdxProjectResult {
     let b = std.bytes.of_str(raw)
     let c = std.json.Cursor.new(b.view_of())
     let ok = match pt_jc_field(c, "ok") {
@@ -119,7 +124,7 @@ pub fn idx_parse_project_result(raw: str) -> IdxProjectResult {
             .Some(v) => match pt_jc_as_str(v) { .Some(s) => s, .None => idx_err_internal() },
             .None => idx_err_internal(),
         }
-        return IdxProjectResult { ok: false, project: idx_empty_project(), error_line: msg }
+        return IdxProjectResult { ok: false, project: idx_empty_project(), error_line: msg, host_roots: host_roots.clone() }
     }
     let common: Option<str> = match pt_jc_field(c, "common_dir") {
         .Some(v) => match pt_jc_as_str(v) { .Some(s) => if s == "" { .None } else { .Some(s) }, .None => .None },
@@ -138,6 +143,7 @@ pub fn idx_parse_project_result(raw: str) -> IdxProjectResult {
             agent: idx_proj_field_str(c, "agent"),
         },
         error_line: "".clone(),
+        host_roots: host_roots.clone(),
     }
 }
 
@@ -148,34 +154,7 @@ pub enum IdxProjectErr {
     Io,
 }
 
-fn idx_percent_decode(s: str) -> str {
-    let bs = std.bytes.of_str(s)
-    let out = std.bytes.Bytes.new()
-    let i: u64 = 0u64
-    while i < bs.len() {
-        let b = bs[i]
-        if b == '%' && i + 2u64 < bs.len() {
-            let hi = idx_hex_nibble(bs[i + 1u64])
-            let lo = idx_hex_nibble(bs[i + 2u64])
-            match hi {
-                .Some(h) => match lo {
-                    .Some(l) => {
-                        out.push_byte((h << 4u8) | l)
-                        i = i + 3u64
-                        continue
-                    }
-                    .None => {}
-                },
-                .None => {}
-            }
-        }
-        out.push_byte(b)
-        i = i + 1u64
-    }
-    out.to_str() ?? s.clone()
-}
-
-fn idx_hex_nibble(b: u8) -> Option<u8> {
+pub fn idx_hex_nibble(b: u8) -> Option<u8> {
     if b >= '0' && b <= '9' { .Some(b - '0') }
     else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10u8) }
     else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10u8) }
@@ -183,19 +162,7 @@ fn idx_hex_nibble(b: u8) -> Option<u8> {
 }
 
 fn idx_file_url_to_path(uri: str) -> Option<str> {
-    if !uri.starts_with("file:") {
-        return .None
-    }
-    let rest: str = pt_str_slice(uri.clone(), 5u64, uri.len())
-    if rest.starts_with("//") {
-        let after: str = pt_str_slice(rest.clone(), 2u64, rest.len())
-        if after.starts_with("/") {
-            return .Some(idx_percent_decode(after))
-        }
-        // file://host/path: non-local host names grant nothing here
-        return .None
-    }
-    .Some(idx_percent_decode(rest))
+    host_file_url_to_path(uri)
 }
 
 fn idx_meta_str(meta_raw: str, key: str) -> Option<str> {
@@ -828,8 +795,13 @@ pub fn idx_ctx_index_content(
             .None => return idx_error_reply("ctx_index: Invalid input: expected string for path. Correct call: ctx_index({path:\"file.md\"})"),
         }
         let source_opt = pt_jc_str(ac, "source")
-        let reply = idx_ctx_index_path(params_raw, agent.clone(), server_id.clone(), project_res.clone(), session_id.clone(), node, store, path, source_opt)
+        let host_roots = project_res.host_roots.clone()
+        let reply = idx_ctx_index_path(params_raw.clone(), agent.clone(), server_id.clone(), project_res.clone(), session_id.clone(), node, store, path, source_opt, host_roots)
         if reply.is_error {
+            // The old server answered the first modern outside-project call with input_required before journaling.
+            if reply.outside_root && host_wants_roots_input(params_raw) {
+                return reply
+            }
             return idx_journal_toolerr(reply, project_res.clone(), server_id.clone(), session_id.clone(), turn, call_id.clone(), store)
         }
         return reply
@@ -1560,7 +1532,7 @@ fn idx_read_utf8(path: str) -> Option<str> needs { std.sys.Fs } {
     res
 }
 
-fn idx_host_roots(meta_raw: str, params_raw: str) -> Vec<str> {
+fn idx_host_roots(meta_raw: str, params_raw: str, granted_roots: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
     let mb = std.bytes.of_str(meta_raw)
     let mc = std.json.Cursor.new(mb.view_of())
@@ -1615,7 +1587,7 @@ fn idx_host_roots(meta_raw: str, params_raw: str) -> Vec<str> {
         .None => {}
     }
     // Claude Code MRTR roots arrive in params.inputResponses.roots.roots.
-    let pb = std.bytes.of_str(params_raw)
+    let pb = std.bytes.of_str(params_raw.clone())
     let pc = std.json.Cursor.new(pb.view_of())
     match pt_jc_field(pc, "inputResponses") {
         .Some(responses) => match pt_jc_field(responses, "roots") {
@@ -1644,6 +1616,14 @@ fn idx_host_roots(meta_raw: str, params_raw: str) -> Vec<str> {
         },
         .None => {}
     }
+    // Roots the server resolved from host capability (Claude Code's own session scratchpad) travel
+    // in the internal job, never in the host's request parameters.
+    let i: u64 = 0u64
+    while i < granted_roots.len() {
+        let root = granted_roots[i].clone()
+        if root != "" { out.push(root) }
+        i = i + 1u64
+    }
     out
 }
 
@@ -1651,7 +1631,16 @@ fn idx_outside_line(path: str, root: str) -> str {
     "Path ${path} is outside the project and the folders added to this session. Fix: use a path inside ${root}, or add its folder to the session (Claude Code /add-dir, Codex --add-dir)."
 }
 
-fn idx_path_items(project: IdxProject, host_roots: Vec<str>, path_input: str, source_opt: Option<str>) -> Result<Vec<IdxPathItem>, IndexReply> needs { std.sys.Fs } {
+pub struct IdxPathRule {
+    pub abs: str
+    pub allowed: str
+}
+
+/// One folder rule for every native tool that reads a path: project containment first, then the
+/// host-granted folders on this call (Codex write entries, Claude Code roots answer, session scratchpad).
+pub fn idx_path_rule(project: IdxProject, params_raw: str, path_input: str, granted_roots: Vec<str>) -> Result<IdxPathRule, IndexReply> needs { std.sys.Fs } {
+    let meta_raw = idx_meta_raw_of(params_raw.clone())
+    let host_roots = idx_host_roots(meta_raw, params_raw, granted_roots)
     let abs = pt_path_resolve(project.worktree.clone(), path_input.clone())
     let allowed = match idx_allowed_root(project.containment_root.clone(), host_roots.clone(), abs.clone()) {
         .Some(a) => a,
@@ -1667,6 +1656,16 @@ fn idx_path_items(project: IdxProject, host_roots: Vec<str>, path_input: str, so
             return .Err(IndexReply { text: idx_outside_line(path_input.clone(), project.containment_root.clone()), is_error: true, sandbox_bytes: 0i64, outside_root: true })
         },
     }
+    .Ok(IdxPathRule { abs, allowed })
+}
+
+fn idx_path_items(project: IdxProject, params_raw: str, path_input: str, source_opt: Option<str>, host_roots: Vec<str>) -> Result<Vec<IdxPathItem>, IndexReply> needs { std.sys.Fs } {
+    let rule = match idx_path_rule(project.clone(), params_raw, path_input.clone(), host_roots) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let abs = rule.abs.clone()
+    let allowed = rule.allowed.clone()
     let base = idx_relative(project.worktree.clone(), abs.clone())
     let stat = match stat_follow(abs.clone()) {
         .Some(s) => s,
@@ -1707,7 +1706,8 @@ pub fn idx_ctx_index_path(
     node: str,
     store: u64,
     path_input: str,
-    source_opt: Option<str>
+    source_opt: Option<str>,
+    host_roots: Vec<str>
 ) -> IndexReply needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ShimSafe } {
     let meta_raw = idx_meta_raw_of(params_raw.clone())
     let turn = meta_turn(meta_raw.clone())
@@ -1716,7 +1716,6 @@ pub fn idx_ctx_index_path(
         return idx_error_reply(project_res.error_line.clone())
     }
     let project = project_res.project.clone()
-    let host_roots = idx_host_roots(meta_raw.clone(), params_raw.clone())
     let items = match idx_path_items(IdxProject {
         worktree: project.worktree.clone(),
         common_dir: project.common_dir.clone(),
@@ -1726,7 +1725,7 @@ pub fn idx_ctx_index_path(
         db_path: project.db_path.clone(),
         containment_root: project.containment_root.clone(),
         agent: project.agent.clone(),
-    }, host_roots, path_input.clone(), source_opt.clone()) {
+    }, params_raw.clone(), path_input.clone(), source_opt.clone(), host_roots) {
         .Ok(v) => v,
         .Err(reply) => return reply,
     }

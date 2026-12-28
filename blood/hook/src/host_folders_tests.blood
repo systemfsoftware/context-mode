@@ -1,0 +1,5 @@
+namespace context_mode_hook
+
+test "file URL path refuses a decoded NUL byte" {
+    assert host_file_url_to_path("file:///tmp/a%00b") == .None
+}
