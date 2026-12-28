@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentId } from "../contracts/agents.ts";
 import type { V1Finding } from "../contracts/types.ts";
-import { hostConfigValueAt, isNodeCommand, parseHostConfig, tomlTableSpans } from "./host-config.ts";
+import { hostConfigValueAt, isHookBinaryCommand, isNodeCommand, parseHostConfig, tomlTableSpans } from "./host-config.ts";
 import { hostText } from "./host-text.ts";
 import { reachedThroughLink } from "../project/contain.ts";
 import {
@@ -97,10 +97,13 @@ function readTomlValue(file: string): unknown {
   }
 }
 
-/** The v2 Codex MCP table: command is node, args[0] is the package server bundle (D-DOC-RT-1). */
+/** The v2 Codex MCP table: the native hook binary in server mode, or node on the package server bundle (D-DOC-RT-1). */
 function isV2McpTable(v: unknown): boolean {
-  if (!isObj(v) || !isNodeCommand(v[MCP_COMMAND_FIELD])) return false;
-  const first = Array.isArray(v[MCP_ARGS_FIELD]) ? (v[MCP_ARGS_FIELD] as unknown[])[0] : undefined;
+  if (!isObj(v)) return false;
+  const args = Array.isArray(v[MCP_ARGS_FIELD]) ? v[MCP_ARGS_FIELD] as unknown[] : [];
+  if (isHookBinaryCommand(v[MCP_COMMAND_FIELD])) return args[0] === "server";
+  if (!isNodeCommand(v[MCP_COMMAND_FIELD])) return false;
+  const first = args[0];
   if (typeof first !== "string") return false;
   let at = -1;
   for (const sep of V1_PATH_SEPS) at = Math.max(at, first.lastIndexOf(sep));
