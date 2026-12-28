@@ -671,6 +671,7 @@ function degradedDetail(node: string, env: SetupContext["env"]): string {
 }
 
 function mcpCheck(cmd: string[], env: SetupContext["env"]): Promise<Check> {
+  const node = cmd.includes(HOOK_NODE_ARG) ? hookNodeOf(cmd) : cmd[0];
   return new Promise((resolve) => {
     // Own process group on POSIX: a terminal Ctrl-C then reaches only the CLI, whose SIGINT handler rolls back and
     // exits 130. Otherwise the server dies first and this check reports a FAIL before the handler runs.
@@ -701,7 +702,7 @@ function mcpCheck(cmd: string[], env: SetupContext["env"]): Promise<Check> {
           const want = [...TOOL_ORDER].sort();
           const got = [...tools].sort();
           const ok = JSON.stringify(got) === JSON.stringify(want);
-          done(ok, ok ? undefined : got.length === 1 && got[0] === "ctx_doctor" ? degradedDetail(cmd[0], env) : `tools/list returned ${got.join(",")}, expected ${want.join(",")}`);
+          done(ok, ok ? undefined : got.length === 1 && got[0] === "ctx_doctor" ? degradedDetail(node, env) : `tools/list returned ${got.join(",")}, expected ${want.join(",")}`);
         }
       }
     });
