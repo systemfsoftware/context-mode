@@ -1810,7 +1810,7 @@ fn hook_store_job_answer(agent: str, config_dir: str, ev: HookEvent, mut stores:
         if !mut_db.is_some() {
             match hook_open_ref_store(rec.clone()) {
                 .Ok(h) => {
-                    stores.push(StoreEntry { path: rec.db_path.clone(), handle: h })
+                    stores.push(StoreEntry { path: rec.db_path.clone(), handle: h, settled: false })
                     mut_db = .Some(h)
                 },
                 .Err(e) => {
