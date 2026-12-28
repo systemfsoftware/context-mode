@@ -218,8 +218,6 @@ const RANK_STOPWORDS: [str; 83] = [
 const RANK_DDL: str = "CREATE VIRTUAL TABLE r USING fts5(body, tokenize = 'porter unicode61 remove_diacritics 2', content='')"
 const RANK_INSERT: str = "INSERT INTO r(rowid, body) VALUES (?1, ?2)"
 const RANK_QUERY: str = "SELECT rowid AS id, bm25(r) AS bm FROM r WHERE r MATCH ?1"
-const RANK_SQLITE_ROW: i32 = 100i32
-const RANK_SQLITE_DONE: i32 = 101i32
 
 @derive(Copy, Eq)
 pub enum RankMode {
@@ -418,18 +416,8 @@ pub fn rank_search_terms(q: str) -> Vec<str> {
     if kept.len() > 0u64 { kept } else { all }
 }
 
-fn rank_exec(db: u64, sql: str) -> Result<(), StoreError> needs { Sqlite } {
-    let bytes = std.bytes.of_str(sql)
-    let rc = Sqlite.exec(db, bytes.view_of())
-    if rc == 0i32 {
-        .Ok(())
-    } else {
-        .Err(sqlite_error(db, rc))
-    }
-}
-
 fn rank_fill(db: u64, texts: Vec<str>, query_match: str, mut scores: Vec<f64>) -> Result<(), StoreError> needs { Sqlite } {
-    match rank_exec(db, RANK_DDL) {
+    match db_exec(db, RANK_DDL) {
         .Ok(_) => {}
         .Err(e) => return .Err(e),
     }
@@ -437,7 +425,7 @@ fn rank_fill(db: u64, texts: Vec<str>, query_match: str, mut scores: Vec<f64>) -
         .Ok(s) => s,
         .Err(e) => return .Err(e),
     }
-    match rank_exec(db, "BEGIN") {
+    match db_exec(db, "BEGIN") {
         .Ok(_) => {}
         .Err(e) => {
             stmt_finalize(ins)
@@ -462,7 +450,7 @@ fn rank_fill(db: u64, texts: Vec<str>, query_match: str, mut scores: Vec<f64>) -
             },
         }
         let rc = Sqlite.step(ins)
-        if rc != RANK_SQLITE_DONE {
+        if rc != SQLITE_DONE {
             let e = sqlite_error(db, rc)
             stmt_finalize(ins)
             return .Err(e)
@@ -474,7 +462,7 @@ fn rank_fill(db: u64, texts: Vec<str>, query_match: str, mut scores: Vec<f64>) -
     if frc != 0i32 {
         return .Err(sqlite_error(db, frc))
     }
-    match rank_exec(db, "COMMIT") {
+    match db_exec(db, "COMMIT") {
         .Ok(_) => {}
         .Err(e) => return .Err(e),
     }
@@ -491,7 +479,7 @@ fn rank_fill(db: u64, texts: Vec<str>, query_match: str, mut scores: Vec<f64>) -
     }
     loop {
         let rc = Sqlite.step(qs)
-        if rc == RANK_SQLITE_ROW {
+        if rc == SQLITE_ROW {
             let id = Sqlite.column_int64(qs, 0i32)
             let bm = Sqlite.column_double(qs, 1i32)
             if id >= 1i64 && id <= n.to_i64() {
@@ -499,7 +487,7 @@ fn rank_fill(db: u64, texts: Vec<str>, query_match: str, mut scores: Vec<f64>) -
             }
             continue
         }
-        if rc == RANK_SQLITE_DONE {
+        if rc == SQLITE_DONE {
             break
         }
         let e = sqlite_error(db, rc)

@@ -5,8 +5,6 @@ namespace context_mode_hook
 // SQL keeps the old statements' text and ranking numbers; named placeholders become positional ?N.
 // The one in-memory connection is queryStems' private FTS5 scratch table, as in the old code.
 
-const FR_ECHO_MAX_BYTES: i64 = 256i64
-const FR_LABEL_PREVIEW_BYTES: i64 = 32i64
 const FR_RRF_K: f64 = 60.0
 const FR_RRF_K_INT: i64 = 60i64
 const FR_SNIPPET_MAX_BYTES: i64 = 800i64
@@ -18,8 +16,6 @@ const FR_DECISION_SOURCE: str = "decision"
 const FR_RAW_LABEL_SUFFIX: str = " (raw)"
 const FR_BASE36: str = "0123456789abcdefghijklmnopqrstuvwxyz"
 const FR_LABEL_SUFFIX_SEP: str = "#"
-const FR_SQLITE_ROW: i32 = 100i32
-const FR_SQLITE_DONE: i32 = 101i32
 const FR_SQLITE_NULL: i32 = 5i32
 const FR_TYPO_MIN_LEN: u64 = 5u64
 const FR_TYPO_MAX_DIST: i64 = 2i64
@@ -405,7 +401,7 @@ fn fr_run_porter(
     let out: Vec<FrRankRow> = []
     loop {
         let rc = Sqlite.step(stmt)
-        if rc == FR_SQLITE_ROW {
+        if rc == SQLITE_ROW {
             out.push(FrRankRow {
                 rid: Sqlite.column_int64(stmt, 0i32),
                 source_id: Sqlite.column_int64(stmt, 1i32),
@@ -416,7 +412,7 @@ fn fr_run_porter(
             })
             continue
         }
-        if rc == FR_SQLITE_DONE { break }
+        if rc == SQLITE_DONE { break }
         let e = sqlite_error(store, rc)
         stmt_finalize(stmt)
         return .Err(e)
@@ -436,7 +432,7 @@ fn fr_run_tri(
     let out: Vec<FrRankRow> = []
     loop {
         let rc = Sqlite.step(stmt)
-        if rc == FR_SQLITE_ROW {
+        if rc == SQLITE_ROW {
             out.push(FrRankRow {
                 rid: Sqlite.column_int64(stmt, 0i32),
                 source_id: Sqlite.column_int64(stmt, 1i32),
@@ -447,7 +443,7 @@ fn fr_run_tri(
             })
             continue
         }
-        if rc == FR_SQLITE_DONE { break }
+        if rc == SQLITE_DONE { break }
         let e = sqlite_error(store, rc)
         stmt_finalize(stmt)
         return .Err(e)
@@ -495,12 +491,6 @@ fn fr_edit_distance(a: str, b: str, max: i64) -> i64 {
     mut_prev[lb.to_u64()]
 }
 
-fn fr_exec_ok(db: u64, sql: str) -> Result<(), StoreError> needs { Sqlite } {
-    let b = std.bytes.of_str(sql)
-    let rc = Sqlite.exec(db, b.view_of())
-    if rc == 0i32 { .Ok(()) } else { .Err(sqlite_error(db, rc)) }
-}
-
 fn fr_query_stems(q: str) -> Result<Vec<str>, StoreError> needs { Sqlite } {
     let path = std.bytes.of_str(":memory:")
     let ebuf: Vec<u8> = Vec.filled<u8>(512u64, 0u8)
@@ -510,7 +500,7 @@ fn fr_query_stems(q: str) -> Result<Vec<str>, StoreError> needs { Sqlite } {
     }
     let ddl = "CREATE VIRTUAL TABLE q USING fts5(body, tokenize = 'porter unicode61 remove_diacritics 2'); CREATE VIRTUAL TABLE v USING fts5vocab(q, 'row');"
     let out: Vec<str> = []
-    match fr_exec_ok(mem, ddl) {
+    match db_exec(mem, ddl) {
         .Ok(_) => {}
         .Err(e) => {
             let _ = Sqlite.close(mem)
@@ -534,7 +524,7 @@ fn fr_query_stems(q: str) -> Result<Vec<str>, StoreError> needs { Sqlite } {
         },
     }
     let irc = Sqlite.step(ins)
-    if irc != FR_SQLITE_DONE {
+    if irc != SQLITE_DONE {
         let e = sqlite_error(mem, irc)
         stmt_finalize(ins)
         let _ = Sqlite.close(mem)
@@ -555,11 +545,11 @@ fn fr_query_stems(q: str) -> Result<Vec<str>, StoreError> needs { Sqlite } {
     }
     loop {
         let rc = Sqlite.step(sel)
-        if rc == FR_SQLITE_ROW {
+        if rc == SQLITE_ROW {
             out.push(fr_col_text(sel, 0i32))
             continue
         }
-        if rc == FR_SQLITE_DONE { break }
+        if rc == SQLITE_DONE { break }
         let e = sqlite_error(mem, rc)
         stmt_finalize(sel)
         let _ = Sqlite.close(mem)
@@ -590,12 +580,12 @@ fn fr_typo_terms(store: u64, words: Vec<str>) -> Result<Option<Vec<str>>, StoreE
                 },
             }
             let rc = Sqlite.step(has)
-            if rc != FR_SQLITE_ROW && rc != FR_SQLITE_DONE {
+            if rc != SQLITE_ROW && rc != SQLITE_DONE {
                 let e = sqlite_error(store, rc)
                 stmt_finalize(has)
                 return .Err(e)
             }
-            let found = rc == FR_SQLITE_ROW
+            let found = rc == SQLITE_ROW
             let _ = Sqlite.reset(has)
             found
         }
@@ -634,13 +624,13 @@ fn fr_typo_terms(store: u64, words: Vec<str>) -> Result<Option<Vec<str>>, StoreE
     let r_lens: Vec<i64> = []
     loop {
         let rc = Sqlite.step(near)
-        if rc == FR_SQLITE_ROW {
+        if rc == SQLITE_ROW {
             r_terms.push(fr_col_text(near, 0i32))
             r_docs.push(Sqlite.column_int64(near, 1i32))
             r_lens.push(Sqlite.column_int64(near, 2i32))
             continue
         }
-        if rc == FR_SQLITE_DONE { break }
+        if rc == SQLITE_DONE { break }
         let e = sqlite_error(store, rc)
         stmt_finalize(near)
         return .Err(e)
@@ -920,7 +910,7 @@ pub fn fts_query(
     let page_label: Vec<str> = []
     loop {
         let rc = Sqlite.step(ps)
-        if rc == FR_SQLITE_ROW {
+        if rc == SQLITE_ROW {
             page_rid.push(Sqlite.column_int64(ps, 0i32))
             page_source.push(Sqlite.column_int64(ps, 1i32))
             page_ord.push(Sqlite.column_int64(ps, 2i32))
@@ -928,7 +918,7 @@ pub fn fts_query(
             page_label.push(fr_col_text(ps, 4i32))
             continue
         }
-        if rc == FR_SQLITE_DONE { break }
+        if rc == SQLITE_DONE { break }
         let e = sqlite_error(store, rc)
         stmt_finalize(ps)
         return .Err(e)
@@ -978,7 +968,7 @@ pub fn fts_list_source(
     let out: Vec<Hit> = []
     loop {
         let rc = Sqlite.step(stmt)
-        if rc == FR_SQLITE_ROW {
+        if rc == SQLITE_ROW {
             out.push(Hit {
                 source_id: Sqlite.column_int64(stmt, 0i32),
                 label: fr_col_text(stmt, 1i32),
@@ -989,7 +979,7 @@ pub fn fts_list_source(
             })
             continue
         }
-        if rc == FR_SQLITE_DONE { break }
+        if rc == SQLITE_DONE { break }
         let e = sqlite_error(store, rc)
         stmt_finalize(stmt)
         return .Err(e)
@@ -1053,7 +1043,7 @@ pub fn fts_query_timeline(
     fr_bind_ok(ev, bind_int64_checked(store, ev, 6i32, off))?;
     loop {
         let rc = Sqlite.step(ev)
-        if rc == FR_SQLITE_ROW {
+        if rc == SQLITE_ROW {
             let seq = Sqlite.column_int64(ev, 0i32)
             let kind = fr_col_text(ev, 1i32)
             let key = fr_col_text_opt(ev, 2i32)
@@ -1081,7 +1071,7 @@ pub fn fts_query_timeline(
             })
             continue
         }
-        if rc == FR_SQLITE_DONE { break }
+        if rc == SQLITE_DONE { break }
         let e = sqlite_error(store, rc)
         stmt_finalize(ev)
         return .Err(e)
@@ -1102,13 +1092,13 @@ pub fn fts_query_timeline(
     let src_created: Vec<i64> = []
     loop {
         let rc = Sqlite.step(src)
-        if rc == FR_SQLITE_ROW {
+        if rc == SQLITE_ROW {
             src_ids.push(Sqlite.column_int64(src, 0i32))
             src_labels.push(fr_col_text(src, 1i32))
             src_created.push(Sqlite.column_int64(src, 2i32))
             continue
         }
-        if rc == FR_SQLITE_DONE { break }
+        if rc == SQLITE_DONE { break }
         let e = sqlite_error(store, rc)
         stmt_finalize(src)
         return .Err(e)
@@ -1122,12 +1112,12 @@ pub fn fts_query_timeline(
         let body_texts: Vec<str> = []
         loop {
             let rc = Sqlite.step(fc)
-            if rc == FR_SQLITE_ROW {
+            if rc == SQLITE_ROW {
                 body_ids.push(Sqlite.column_int64(fc, 0i32))
                 body_texts.push(fr_col_text(fc, 1i32))
                 continue
             }
-            if rc == FR_SQLITE_DONE { break }
+            if rc == SQLITE_DONE { break }
             let e = sqlite_error(store, rc)
             stmt_finalize(fc)
             return .Err(e)
@@ -1214,7 +1204,7 @@ pub fn fts_query_timeline(
     fr_bind_ok(more_stmt, bind_int64_checked(store, more_stmt, 5i32, rows[rows.len() - 1u64].ts))?;
     fr_bind_ok(more_stmt, bind_text_checked(store, more_stmt, 6i32, FR_DECISION_SOURCE))?;
     let rc = Sqlite.step(more_stmt)
-    if rc != FR_SQLITE_ROW {
+    if rc != SQLITE_ROW {
         let e = sqlite_error(store, rc)
         stmt_finalize(more_stmt)
         return .Err(e)
@@ -1284,12 +1274,12 @@ fn fr_label_stored(store: u64, label: str, w: PickScope) -> Result<bool, StoreEr
     fr_bind_ok(stmt, bind_text_checked(store, stmt, 3i32, w.session_id))?;
     fr_bind_ok(stmt, bind_text_checked(store, stmt, 4i32, w.worktree))?;
     let rc = Sqlite.step(stmt)
-    if rc != FR_SQLITE_ROW && rc != FR_SQLITE_DONE {
+    if rc != SQLITE_ROW && rc != SQLITE_DONE {
         let e = sqlite_error(store, rc)
         stmt_finalize(stmt)
         return .Err(e)
     }
-    let found = rc == FR_SQLITE_ROW
+    let found = rc == SQLITE_ROW
     let frc = Sqlite.finalize(stmt)
     if frc != 0i32 { return .Err(sqlite_error(store, frc)) }
     .Ok(found)
@@ -1312,12 +1302,12 @@ fn fr_newest_id(store: u64, label: str, w: PickScope) -> Result<Option<i64>, Sto
     fr_bind_ok(stmt, bind_text_checked(store, stmt, 3i32, w.session_id))?;
     fr_bind_ok(stmt, bind_text_checked(store, stmt, 4i32, w.worktree))?;
     let rc = Sqlite.step(stmt)
-    if rc != FR_SQLITE_ROW && rc != FR_SQLITE_DONE {
+    if rc != SQLITE_ROW && rc != SQLITE_DONE {
         let e = sqlite_error(store, rc)
         stmt_finalize(stmt)
         return .Err(e)
     }
-    let out: Option<i64> = if rc == FR_SQLITE_ROW { .Some(Sqlite.column_int64(stmt, 0i32)) } else { .None }
+    let out: Option<i64> = if rc == SQLITE_ROW { .Some(Sqlite.column_int64(stmt, 0i32)) } else { .None }
     let frc = Sqlite.finalize(stmt)
     if frc != 0i32 { return .Err(sqlite_error(store, frc)) }
     .Ok(out)
@@ -1331,12 +1321,12 @@ fn fr_label_of_id(store: u64, id: i64, w: PickScope) -> Result<Option<str>, Stor
     fr_bind_ok(stmt, bind_text_checked(store, stmt, 3i32, w.session_id))?;
     fr_bind_ok(stmt, bind_text_checked(store, stmt, 4i32, w.worktree))?;
     let rc = Sqlite.step(stmt)
-    if rc != FR_SQLITE_ROW && rc != FR_SQLITE_DONE {
+    if rc != SQLITE_ROW && rc != SQLITE_DONE {
         let e = sqlite_error(store, rc)
         stmt_finalize(stmt)
         return .Err(e)
     }
-    let out: Option<str> = if rc == FR_SQLITE_ROW { .Some(fr_col_text(stmt, 0i32)) } else { .None }
+    let out: Option<str> = if rc == SQLITE_ROW { .Some(fr_col_text(stmt, 0i32)) } else { .None }
     let frc = Sqlite.finalize(stmt)
     if frc != 0i32 { return .Err(sqlite_error(store, frc)) }
     .Ok(out)
@@ -1391,12 +1381,12 @@ fn fr_pick_in(store: u64, source: str, suffix: bool, w: PickScope) -> Result<Sou
         let row_labels: Vec<str> = []
         loop {
             let rc = Sqlite.step(stmt)
-            if rc == FR_SQLITE_ROW {
+            if rc == SQLITE_ROW {
                 row_ids.push(Sqlite.column_int64(stmt, 0i32))
                 row_labels.push(fr_col_text(stmt, 1i32))
                 continue
             }
-            if rc == FR_SQLITE_DONE { break }
+            if rc == SQLITE_DONE { break }
             let e = sqlite_error(store, rc)
             stmt_finalize(stmt)
             return .Err(e)
@@ -1459,13 +1449,13 @@ pub fn collision_line(value: str, pick: SourcePick) -> Option<str> {
                 b.push_str("Source ")
                 b.push_str(quote_json(value))
                 b.push_str(": used the label ")
-                b.push_str(fr_shown_label(pick.label.clone(), .None))
+                b.push_str(shown_label(pick.label.clone(), .None))
                 b.push_str(" (")
                 b.push_str(source_handle(pid))
                 b.push_str("); handle ")
                 b.push_str(source_handle(other.id))
                 b.push_str(" is ")
-                b.push_str(fr_shown_label(other.label.clone(), .None))
+                b.push_str(shown_label(other.label.clone(), .None))
                 if is_long_label(other.label.clone()) {
                     b.push_str(", search it by its full label.")
                 } else {
@@ -1538,16 +1528,16 @@ pub fn head_bytes(s: str, max: i64) -> str {
 }
 
 pub fn is_long_label(label: str) -> bool {
-    label.len().to_i64() > FR_ECHO_MAX_BYTES
+    label.len().to_i64() > ECHO_MAX_BYTES
 }
 
 fn fr_label_preview(label: str) -> str {
     let bytes = label.len().to_i64()
-    let head = head_bytes(label, FR_LABEL_PREVIEW_BYTES)
+    let head = head_bytes(label, LABEL_PREVIEW_BYTES)
     "label (${group_digits(bytes)} B): ${head}\u{2026}"
 }
 
-fn fr_shown_label(label: str, id: Option<i64>) -> str {
+pub fn shown_label(label: str, id: Option<i64>) -> str {
     if !is_long_label(label.clone()) {
         return label.clone()
     }
@@ -1563,7 +1553,7 @@ pub fn indexed_label_line(label: str, id: i64) -> str {
         return "Label: ${label}"
     }
     let bytes = label.len().to_i64()
-    let head = head_bytes(label, FR_LABEL_PREVIEW_BYTES)
+    let head = head_bytes(label, LABEL_PREVIEW_BYTES)
     "Its label (${group_digits(bytes)} B): ${head}\u{2026}; ctx_search({queries:[], source:${quote_json(source_handle(id))}}) reads it whole."
 }
 
@@ -1578,12 +1568,12 @@ pub fn source_card_row(store: u64, id: i64) -> Result<Option<SourceCardRow>, Sto
     let stmt = db_prepare(store, "SELECT label, bytes_total, chunk_count, kind FROM sources WHERE id = ?1")?
     fr_bind_ok(stmt, bind_int64_checked(store, stmt, 1i32, id))?;
     let rc = Sqlite.step(stmt)
-    if rc != FR_SQLITE_ROW && rc != FR_SQLITE_DONE {
+    if rc != SQLITE_ROW && rc != SQLITE_DONE {
         let e = sqlite_error(store, rc)
         stmt_finalize(stmt)
         return .Err(e)
     }
-    let out: Option<SourceCardRow> = if rc == FR_SQLITE_ROW {
+    let out: Option<SourceCardRow> = if rc == SQLITE_ROW {
         .Some(SourceCardRow {
             label: fr_col_text(stmt, 0i32),
             bytes: Sqlite.column_int64(stmt, 1i32),
@@ -1603,7 +1593,7 @@ pub fn list_session_sources(store: u64, session_id: str, limit: i64) -> Result<V
     let out: Vec<SessionSource> = []
     loop {
         let rc = Sqlite.step(stmt)
-        if rc == FR_SQLITE_ROW {
+        if rc == SQLITE_ROW {
             out.push(SessionSource {
                 id: Sqlite.column_int64(stmt, 0i32),
                 label: fr_col_text(stmt, 1i32),
@@ -1611,7 +1601,7 @@ pub fn list_session_sources(store: u64, session_id: str, limit: i64) -> Result<V
             })
             continue
         }
-        if rc == FR_SQLITE_DONE { break }
+        if rc == SQLITE_DONE { break }
         let e = sqlite_error(store, rc)
         stmt_finalize(stmt)
         return .Err(e)
@@ -1626,7 +1616,7 @@ pub fn next_label_serial(store: u64, session_id: str, prefix: str) -> Result<i64
     fr_bind_ok(stmt, bind_text_checked(store, stmt, 1i32, prefix))?;
     fr_bind_ok(stmt, bind_text_checked(store, stmt, 2i32, session_id))?;
     let rc = Sqlite.step(stmt)
-    if rc != FR_SQLITE_ROW {
+    if rc != SQLITE_ROW {
         let e = sqlite_error(store, rc)
         stmt_finalize(stmt)
         return .Err(e)
@@ -1640,7 +1630,7 @@ pub fn next_label_serial(store: u64, session_id: str, prefix: str) -> Result<i64
 pub fn read_max_source_id(store: u64) -> Result<i64, StoreError> needs { Sqlite } {
     let stmt = db_prepare(store, "SELECT COALESCE(MAX(id), 0) AS n FROM sources")?
     let rc = Sqlite.step(stmt)
-    if rc != FR_SQLITE_ROW {
+    if rc != SQLITE_ROW {
         let e = sqlite_error(store, rc)
         stmt_finalize(stmt)
         return .Err(e)
@@ -1727,7 +1717,7 @@ pub fn query_units(
     let his: Vec<i64> = []
     loop {
         let rc = Sqlite.step(spans)
-        if rc == FR_SQLITE_ROW {
+        if rc == SQLITE_ROW {
             let lo = Sqlite.column_int64(spans, 0i32)
             let hi = Sqlite.column_int64(spans, 1i32)
             let end = his.len()
@@ -1740,7 +1730,7 @@ pub fn query_units(
             }
             continue
         }
-        if rc == FR_SQLITE_DONE { break }
+        if rc == SQLITE_DONE { break }
         let e = sqlite_error(store, rc)
         stmt_finalize(spans)
         return .Err(e)
@@ -1764,12 +1754,12 @@ pub fn query_units(
         let ranked_scores: Vec<f64> = []
         loop {
             let rc = Sqlite.step(rank)
-            if rc == FR_SQLITE_ROW {
+            if rc == SQLITE_ROW {
                 ranked_ids.push(Sqlite.column_int64(rank, 0i32))
                 ranked_scores.push(Sqlite.column_double(rank, 1i32))
                 continue
             }
-            if rc == FR_SQLITE_DONE { break }
+            if rc == SQLITE_DONE { break }
             let e = sqlite_error(store, rc)
             stmt_finalize(rank)
             return .Err(e)
@@ -1795,12 +1785,12 @@ pub fn query_units(
                     let urow = db_prepare(store, unit_sql)?
                     fr_bind_ok(urow, bind_int64_checked(store, urow, 1i32, id))?;
                     let urc = Sqlite.step(urow)
-                    if urc != FR_SQLITE_ROW && urc != FR_SQLITE_DONE {
+                    if urc != SQLITE_ROW && urc != SQLITE_DONE {
                         let e = sqlite_error(store, urc)
                         stmt_finalize(urow)
                         return .Err(e)
                     }
-                    let loaded: Option<UnitCandidate> = if urc == FR_SQLITE_ROW {
+                    let loaded: Option<UnitCandidate> = if urc == SQLITE_ROW {
                         let sid = Sqlite.column_int64(urow, 0i32)
                         let row_session = fr_col_text(urow, 1i32)
                         let ord = Sqlite.column_int64(urow, 2i32)
@@ -1823,12 +1813,12 @@ pub fn query_units(
                                 let lstmt = db_prepare(store, label_sql)?
                                 fr_bind_ok(lstmt, bind_int64_checked(store, lstmt, 1i32, sid))?;
                                 let lrc = Sqlite.step(lstmt)
-                                if lrc != FR_SQLITE_ROW && lrc != FR_SQLITE_DONE {
+                                if lrc != SQLITE_ROW && lrc != SQLITE_DONE {
                                     let e = sqlite_error(store, lrc)
                                     stmt_finalize(lstmt)
                                     return .Err(e)
                                 }
-                                if lrc == FR_SQLITE_ROW {
+                                if lrc == SQLITE_ROW {
                                     mut_label = fr_col_text(lstmt, 0i32)
                                 }
                                 let lfrc = Sqlite.finalize(lstmt)
@@ -2066,10 +2056,6 @@ fn fr_line_blank(row: str, ls_i: u64, le_i: u64) -> bool {
         p += 1u64
     }
     true
-}
-
-fn fr_range_bytes(cb: Vec<i64>, lb: Vec<i64>, i: u64, j: u64) -> i64 {
-    cb[j] + lb[j] - cb[i]
 }
 
 fn fr_slice_lines(row: str, ls: Vec<i64>, le: Vec<i64>, i: u64, j: u64) -> str {

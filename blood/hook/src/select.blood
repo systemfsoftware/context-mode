@@ -4,7 +4,6 @@ namespace context_mode_hook
 
 const SEL_SEP: str = "\n"
 const SEL_SEP_BYTES: i64 = 1i64
-const SEL_ECHO_MAX_BYTES: i64 = 256i64
 const SEL_SHAPE_MIN_ROWS: u64 = 20u64
 const SEL_SHAPE_RARE_MAX: i64 = 2i64
 const SEL_SHAPE_RARE_MAX_U64: u64 = 2u64
@@ -25,14 +24,10 @@ pub struct Selection {
     pub more: Option<str>,
 }
 
-fn sel_str_bytes(s: str) -> i64 {
-    s.len().to_i64()
-}
-
 pub fn more_line(intent: str, label: Option<str>) -> str {
     let b = std.text.Builder.new()
     b.push_str("ctx_search({queries:[")
-    if sel_str_bytes(intent) > SEL_ECHO_MAX_BYTES {
+    if idx_utf8_len(intent) > ECHO_MAX_BYTES {
         b.push_str("...")
     } else {
         b.push_str(quote_json(intent))
@@ -55,13 +50,13 @@ pub fn select_chunks(store: u64, source_id: i64, intent: str, budget: i64) -> Re
     fr_bind_ok(stmt, bind_int64_checked(store, stmt, 1i32, source_id))?;
     loop {
         let rc = Sqlite.step(stmt)
-        if rc == FR_SQLITE_ROW {
+        if rc == SQLITE_ROW {
             let ord = Sqlite.column_int64(stmt, 0i32)
             let body = fr_col_text(stmt, 1i32)
-            chunks.push(SelectChunk { ord, bytes: sel_str_bytes(body.clone()), text: body })
+            chunks.push(SelectChunk { ord, bytes: idx_utf8_len(body.clone()), text: body })
             continue
         }
-        if rc == FR_SQLITE_DONE { break }
+        if rc == SQLITE_DONE { break }
         let e = sqlite_error(store, rc)
         stmt_finalize(stmt)
         return .Err(e)
@@ -73,9 +68,9 @@ pub fn select_chunks(store: u64, source_id: i64, intent: str, budget: i64) -> Re
     let lstmt = db_prepare(store, "SELECT label FROM sources WHERE id = ?1")?
     fr_bind_ok(lstmt, bind_int64_checked(store, lstmt, 1i32, source_id))?;
     let lrc = Sqlite.step(lstmt)
-    if lrc == FR_SQLITE_ROW {
+    if lrc == SQLITE_ROW {
         lbl = .Some(fr_col_text(lstmt, 0i32))
-    } else if lrc != FR_SQLITE_DONE {
+    } else if lrc != SQLITE_DONE {
         let e = sqlite_error(store, lrc)
         stmt_finalize(lstmt)
         return .Err(e)
@@ -566,7 +561,7 @@ fn sel_row_field_num(row: SelJson, fi: u64) -> Option<f64> {
 
 pub fn fit_row(row: SelJson, skewed: Vec<str>, named: Vec<str>, budget: i64) -> Option<str> {
     let whole = sel_stringify(row)
-    if sel_str_bytes(whole.clone()) <= budget { return .Some(whole) }
+    if idx_utf8_len(whole.clone()) <= budget { return .Some(whole) }
     let owned = sel_clone(row)
     let own_k: Vec<str> = match owned {
         .Obj { keys, .. } => keys,
@@ -621,7 +616,7 @@ pub fn fit_row(row: SelJson, skewed: Vec<str>, named: Vec<str>, budget: i64) -> 
         fb.push_str(":")
         fb.push_str(sel_stringify(own_v[idx]))
         let field = fb.finish()
-        let cost = sel_str_bytes(field) + (if chosen_count > 0i64 { 1i64 } else { 0i64 })
+        let cost = idx_utf8_len(field) + (if chosen_count > 0i64 { 1i64 } else { 0i64 })
         if used + cost <= budget {
             chosen[idx] = true
             used += cost
@@ -661,7 +656,7 @@ pub fn fit_row(row: SelJson, skewed: Vec<str>, named: Vec<str>, budget: i64) -> 
 
 fn render_row(objs: Vec<SelJson>, i: i64, skewed: Vec<str>, named: Vec<str>, budget: i64) -> Option<str> {
     let prefix = "[${std.text.show(i)}] "
-    let fb = fit_row(objs[i.to_u64()], skewed, named, budget - sel_str_bytes(prefix.clone()))
+    let fb = fit_row(objs[i.to_u64()], skewed, named, budget - idx_utf8_len(prefix.clone()))
     match fb {
         .None => .None,
         .Some(body) => {
@@ -1155,7 +1150,7 @@ fn shape_render(shape: Shape, unit: ShapeUnit, budget: i64) -> Option<str> {
         .Line { line } => {
             let text_line = shape.lines[line.to_u64()].clone()
             let line_out = "${std.text.show(line + 1i64)}: ${text_line}"
-            if sel_str_bytes(line_out.clone()) <= budget { .Some(line_out) } else { .None }
+            if idx_utf8_len(line_out.clone()) <= budget { .Some(line_out) } else { .None }
         },
     }
 }
@@ -1231,7 +1226,7 @@ pub fn shape_digest(text: str, query: str, budget: i64) -> Result<Option<str>, S
         match r {
             .None => {},
             .Some(txt) => {
-                let b_len = sel_str_bytes(txt.clone())
+                let b_len = idx_utf8_len(txt.clone())
                 if used + sep + b_len <= budget {
                     picked_pos.push(sh.units[idx].pos)
                     picked_text.push(txt)
@@ -1261,7 +1256,7 @@ pub fn shape_digest(text: str, query: str, budget: i64) -> Result<Option<str>, S
         mut_p += 1u64
     }
     let b = std.text.Builder.new()
-    let with_header = used + SEL_SEP_BYTES + sel_str_bytes(sh.header.clone()) <= budget
+    let with_header = used + SEL_SEP_BYTES + idx_utf8_len(sh.header.clone()) <= budget
     if with_header {
         b.push_str(sh.header.clone())
     }
