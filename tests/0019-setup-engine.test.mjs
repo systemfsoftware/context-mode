@@ -162,7 +162,7 @@ rl.on("line", (l) => {
     assert.ok(mcp && mcp.ok, JSON.stringify(res.agents[0].checks));
   });
 
-  test("registry: hook commands start the native binary with node pinned; server stays node + server.mjs", () => {
+  test("registry: hook and server commands start the native binary with node pinned", () => {
     const reg = buildRegistry({ home: "/h", pkgDir: "/abs/pkg", env: {} });
     for (const r of reg.filter((x) => x.hookCommand)) {
       assert.deepEqual(r.hookCommand, [path.join("/abs/pkg", "hook"), "--agent", r.id, "--node", NODE]);
