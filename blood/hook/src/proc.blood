@@ -2,7 +2,7 @@ namespace context_mode_hook
 
 /// Group signalling only: std.sys.spawn_io creates the child's process group and
 /// std.sys.Process.kill refuses group pids.
-extern service ProcHost {
+shareable extern service ProcHost {
     fn kill_group(pgid: i64, sig: i32) -> i32 = "cm_proc_kill_group";
 }
 

@@ -4,7 +4,18 @@ namespace context_mode_hook
 // and one line in tool_dispatch_owns.
 
 pub fn tool_dispatch_owns(name: str) -> bool {
-    name == "ctx_index"
+    name == "ctx_index" || name == "ctx_execute"
+}
+
+pub fn tool_dispatch_async(name: str) -> bool {
+    name == "ctx_execute"
+}
+
+pub fn tool_dispatch_params_error(tool_name: str, params_raw: str) -> Option<str> {
+    if tool_name == "ctx_execute" {
+        return execute_arguments_type_error(params_raw)
+    }
+    .None
 }
 
 pub fn tool_dispatch_url_request(tool_name: str, params_raw: str) -> Option<str> {
@@ -23,11 +34,37 @@ pub fn tool_dispatch_run(
     session_id: str,
     node: str,
     store: u64
-) -> IndexReply needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ShimSafe } {
+) -> IndexReply needs { Sqlite, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio, ShimSafe, ProcHost } {
     if tool_name == "ctx_index" {
         return idx_ctx_index_content(params_raw, agent, server_id, project_res, session_id, node, store)
     }
+    if tool_name == "ctx_execute" {
+        return execute_run_to_reply(params_raw, agent, server_id, project_res, session_id, store)
+    }
     IndexReply { text: "Unknown tool. Fix: run ctx_doctor.".clone(), is_error: true, sandbox_bytes: 0i64, outside_root: false }
+}
+
+pub fn tool_dispatch_start_job(
+    params_raw: str,
+    agent: str,
+    server_id: str,
+    project_res: IdxProjectResult,
+    session_id: str,
+    store: u64
+) -> ExecuteJob needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, ShimSafe } {
+    execute_start(params_raw, agent, server_id, project_res, session_id, store)
+}
+
+pub fn tool_dispatch_poll_job(move job: ExecuteJob) -> ExecutePoll needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, ProcHost } {
+    execute_poll(move job)
+}
+
+pub fn tool_dispatch_cancel_job(mut job: ExecuteJob) -> () {
+    execute_cancel(mut job)
+}
+
+pub fn tool_dispatch_abort_job(move job: ExecuteJob) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Clock, ProcHost } {
+    execute_abort(move job)
 }
 
 pub fn tool_dispatch_url_start_failed(

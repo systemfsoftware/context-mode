@@ -685,6 +685,7 @@ pub struct JournalRow {
     pub path: Option<str>
     pub ok: i64
     pub bytes: i64
+    pub exit_code: Option<i64> = Option.None
     pub body: str
     pub turn: i64
     pub sandbox_bytes: i64
@@ -693,7 +694,7 @@ pub struct JournalRow {
     pub call_id: Option<str>
 }
 
-const INSERT_JOURNAL: str = "INSERT INTO events(session_id, worktree, agent, kind, tool, key, path, ok, exit_code, bytes, body, turn, sandbox_bytes, returned_bytes, created_at, accessed_at, subagent, call_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11, ?12, ?13, ?14, ?14, NULL, ?15)"
+const INSERT_JOURNAL: str = "INSERT INTO events(session_id, worktree, agent, kind, tool, key, path, ok, exit_code, bytes, body, turn, sandbox_bytes, returned_bytes, created_at, accessed_at, subagent, call_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?16, ?9, ?10, ?11, ?12, ?13, ?14, ?14, NULL, ?15)"
 
 /// One ctx_* call's journal row, written in its own transaction like src/core/journal/append.ts.
 pub fn store_append_call(store: u64, row: JournalRow) -> Result<i64, StoreError> needs { Sqlite } {
@@ -735,6 +736,10 @@ fn append_call_tx(db: u64, row: JournalRow) -> Result<i64, StoreError> needs { S
     bind_int64_checked(db, stmt, 13i32, row.returned_bytes)?
     bind_int64_checked(db, stmt, 14i32, row.created_ms)?
     bind_text_opt(db, stmt, 15i32, row.call_id)?
+    match row.exit_code {
+        .Some(v) => { bind_int64_checked(db, stmt, 16i32, v)? }
+        .None => { bind_null_checked(db, stmt, 16i32)? }
+    }
     let rc = Sqlite.step(stmt)
     if rc != SQLITE_DONE {
         let err = sqlite_error(db, rc)
