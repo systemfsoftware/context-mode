@@ -414,9 +414,9 @@ describe("ADR-0018 build: manifests", () => {
   test("plugin and extension manifests carry name, dev version and the --agent MCP entry", (t) => {
     const dir = scratch(t);
     generateManifests(dir);
-    const entry = (id) => ({ "context-mode": { command: "node", args: ["server.mjs", "--agent", id] } });
+    const entry = (id) => ({ "context-mode": { command: "hook", args: ["server", "--agent", id] } });
     // D-M3-F-5: Claude Code runs the plugin server with cwd = the project, so the path names the plugin root.
-    const claudeEntry = { "context-mode": { command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/server.mjs", "--agent", "claude-code"] } };
+    const claudeEntry = { "context-mode": { command: "${CLAUDE_PLUGIN_ROOT}/hook", args: ["server", "--agent", "claude-code"] } };
     assert.deepEqual(readJson(dir, ".claude-plugin/plugin.json"), {
       author: AUTHOR, description: DEV.description, hooks: "./hooks/claude-code.json", mcpServers: claudeEntry, name: "context-mode", version: "0.0.0-dev", // D-R33-CC-SKILLS-1, D-R33-CC-META-1
     });
@@ -425,10 +425,10 @@ describe("ADR-0018 build: manifests", () => {
       description: DEV.description, name: "context-mode", owner: { name: "context-mode" }, plugins: [{ author: AUTHOR, description: DEV.description, name: "context-mode", source: "./", version: "0.0.0-dev" }],
     });
     // D-FU-RM-GEMINI-1: Gemini expands ${extensionPath} and ${/} in the manifest and reads hooks only from <ext>/hooks/hooks.json.
-    const geminiEntry = { "context-mode": { command: "node", args: ["${extensionPath}${/}server.mjs", "--agent", "gemini"] } };
+    const geminiEntry = { "context-mode": { command: "${extensionPath}${/}hook", args: ["server", "--agent", "gemini"] } };
     assert.deepEqual(readJson(dir, "gemini-extension.json"), { description: DEV.description, mcpServers: geminiEntry, name: "context-mode", version: "0.0.0-dev" });
     // D-FU-RM-QWEN-1: Qwen expands ${extensionPath} and ${/} in the manifest and reads config.hooks (a path relative to the extension).
-    const qwenEntry = { "context-mode": { command: "node", args: ["${extensionPath}${/}server.mjs", "--agent", "qwen"] } };
+    const qwenEntry = { "context-mode": { command: "${extensionPath}${/}hook", args: ["server", "--agent", "qwen"] } };
     assert.deepEqual(readJson(dir, "qwen-extension.json"), {
       description: DEV.description, hooks: "hooks/qwen.json", mcpServers: qwenEntry, name: "context-mode", version: "0.0.0-dev",
     });
@@ -514,7 +514,7 @@ describe("ADR-0018 build: manifests", () => {
   // name, version, bin, type, engines, files and pi (Pi reads "pi".extensions from the package dir); no dependencies,
   // no scripts, no private.
   const D1_FILES = [
-    ".claude-plugin", ".codex-plugin", ".zcode-plugin", "LICENSE", "README.md", "SHA256SUMS", "cli.mjs", "codex", "copilot", "fixtures", "gemini-extension.json", "hook", "hook.mjs", "hooks",
+    ".claude-plugin", ".codex-plugin", ".zcode-plugin", "LICENSE", "README.md", "SHA256SUMS", "cli.mjs", "codex", "copilot", "fixtures", "gemini-extension.json", "helper.mjs", "hook", "hook.mjs", "hooks",
     "omp", "opencode", "pi", "qwen-extension.json", "run.mjs", "search.mjs", "server.mjs", "skills",
   ];
   test("package.json is the D1 npm shape: name, version, bin, type, engines, files, pi (extensions, skills)", (t) => {
@@ -1188,10 +1188,10 @@ describe("ADR-0023 build: native host manifests", () => {
   function assertServers(root, servers, label) {
     const entry = servers["context-mode"];
     assert.ok(entry, label + ": mcpServers.context-mode");
-    assert.equal(entry.command, "node", label);
-    const files = fileTokens(entry.args);
-    assert.equal(files.length, 1, label + ": one server file in " + JSON.stringify(entry.args));
-    assert.ok(isFile(root, files[0]), label + ": server file " + files[0] + " shipped");
+    assert.equal(entry.args[0], "server", label + ": native binary runs as server");
+    const binary = stripRoot(String(entry.command).split('"').join(""));
+    assert.equal(path.posix.basename(binary), "hook", label + ": command names the hook binary: " + entry.command);
+    assert.ok(isFile(root, binary), label + ": server binary " + binary + " shipped");
   }
   function assertHooks(root, rel, label) {
     assert.ok(isFile(root, rel), label + ": hook file " + rel + " shipped");
@@ -1265,8 +1265,8 @@ describe("ADR-0023 build: native host manifests", () => {
   test("[W-CODEX-7] native/codex: mcp.json keeps cwd \".\" and relative args (Codex does not expand ${...} in args)", () => {
     const s = json(pkg, ".codex-plugin/mcp.json").mcpServers["context-mode"];
     assert.equal(s.cwd, ".");
-    assert.equal(s.command, "node");
-    assert.ok(s.args[0].startsWith("./"), "server path is relative to the plugin root: " + s.args[0]);
+    assert.equal(s.command, "./hook");
+    assert.equal(s.args[0], "server");
     for (const a of s.args) assert.ok(!a.includes("${"), "no placeholder in args: " + a);
   });
 
@@ -1354,7 +1354,7 @@ describe("ADR-0023 build: native host manifests", () => {
     assert.equal(g.version, VERSION);
     assert.ok(!("contextFileName" in g), "gemini: no contextFileName (ADR-0023 D5)");
     assertServers(main, g.mcpServers, "gemini-main");
-    assert.ok(g.mcpServers["context-mode"].args[0].includes(BUILT), "gemini-main: server path is inside " + BUILT);
+    assert.ok(g.mcpServers["context-mode"].command.includes(BUILT), "gemini-main: server path is inside " + BUILT);
     assert.ok(g.mcpServers["context-mode"].args.includes("gemini"), "gemini-main: server runs with --agent gemini");
     assertHooks(main, "hooks/hooks.json", "gemini-main");
     for (const c of hookCommands(json(main, "hooks/hooks.json"))) {
@@ -1368,7 +1368,7 @@ describe("ADR-0023 build: native host manifests", () => {
     assert.equal(q.name, "context-mode");
     assert.equal(q.version, VERSION);
     assertServers(main, q.mcpServers, "qwen-main");
-    assert.ok(q.mcpServers["context-mode"].args[0].includes(BUILT), "qwen-main: server path is inside " + BUILT);
+    assert.ok(q.mcpServers["context-mode"].command.includes(BUILT), "qwen-main: server path is inside " + BUILT);
     assert.ok(q.mcpServers["context-mode"].args.includes("qwen"), "qwen-main: server runs with --agent qwen");
     assertHooks(main, q.hooks, "qwen-main");
     for (const c of hookCommands(json(main, q.hooks))) {

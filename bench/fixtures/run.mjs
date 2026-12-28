@@ -56,7 +56,7 @@ function queriesWithHits(text, queries) {
 
 // Minimal newline-delimited JSON-RPC client (MCP stdio).
 function mcp(bundle, env, cwd) {
-  const child = spawn(process.execPath, [path.join(bundle, "server.mjs"), "--agent", "claude-code"], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+  const child = spawn(path.join(bundle, "hook"), ["server", "--agent", "claude-code"], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
   let buf = "", id = 0, err = "";
   const pending = new Map();
   child.stderr.on("data", (d) => { err += d; });
@@ -96,7 +96,7 @@ function hook(env, project, rel, text, n) {
     tool_use_id: "toolu_bench_" + String(n).padStart(2, "0"),
   };
   const t = performance.now();
-  const r = spawnSync(process.execPath, [path.join(BUNDLE, "hook.mjs"), "--agent", "claude-code"], { cwd: project, env, input: JSON.stringify(payload), encoding: "utf8", timeout: 30000 });
+  const r = spawnSync(path.join(BUNDLE, "hook"), ["--agent", "claude-code"], { cwd: project, env, input: JSON.stringify(payload), encoding: "utf8", timeout: 30000 });
   const ms = performance.now() - t;
   if (r.status !== 0) return { error: "hook exit " + r.status + ": " + (r.stderr ?? "").slice(-300), ms };
   if (r.stdout.trim() === "") return { seen: text, replaced: false, ms }; // allow: the model sees the raw stdout

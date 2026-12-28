@@ -440,8 +440,10 @@ process.stdout.write("Extension installed\\n");`,
     mkdirSync(tmp);
     // The dir on this process's PATH that holds git (git.exe on Windows). No `which`: Windows has none,
     // and Git for Windows' libexec/git-core binary needs DLLs from another dir (M7-W5).
+    const hasClaude = (d) => ["claude", "claude.exe", path.join("node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe")]
+      .some((p) => existsSync(path.join(d, p)));
     const gitDir = (process.env.PATH ?? "").split(path.delimiter)
-      .find((d) => d !== "" && ["git", "git.exe"].some((n) => existsSync(path.join(d, n))));
+      .find((d) => d !== "" && !hasClaude(d) && ["git", "git.exe"].some((n) => existsSync(path.join(d, n))));
     assert.ok(gitDir, "git on PATH");
     const PATH = [bin, gitDir].join(path.delimiter);
     return { root, repo: pathToFileURL(bare).href, tmp, PATH, stubs };
