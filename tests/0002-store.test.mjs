@@ -3,7 +3,7 @@
 import { describe, test } from "node:test";
 import { CONC } from "./_lib/concurrency.mjs";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path, { join } from "node:path";
 import { dataRootOf, resolveConfigDir } from "../src/core/project/config-dir.ts";
@@ -1151,6 +1151,40 @@ describe("ADR-0002: retention cleanup and dead-project sweep", { concurrency: CO
       const deleted = sweepDeadProjects(configDir);
       assert.equal(deleted.includes(project.projectKey), false);
       assert.ok(existsSync(join(configDir, "projects", project.projectKey)));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("sweepDeadProjects keeps an empty store created now with no owner file (context.db mtime is last access)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-sweep-empty-fresh-"));
+    const configDir = join(root, "cm-config");
+    try {
+      const project = fakeProjectUnderConfig(configDir, "6".repeat(16));
+      const db = await openDb(project);
+      closeDb(db);
+
+      const deleted = sweepDeadProjects(configDir);
+      assert.equal(deleted.includes(project.projectKey), false);
+      assert.ok(existsSync(project.dbPath));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("sweepDeadProjects deletes an empty store whose context.db file time is 15 days old", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-sweep-empty-old-"));
+    const configDir = join(root, "cm-config");
+    try {
+      const project = fakeProjectUnderConfig(configDir, "5".repeat(16));
+      const db = await openDb(project);
+      closeDb(db);
+      const old = new Date(Date.now() - (C.PROJECT_DEAD_IDLE_DAYS + 1) * C.MS_PER_DAY);
+      utimesSync(project.dbPath, old, old);
+
+      const deleted = sweepDeadProjects(configDir);
+      assert.ok(deleted.includes(project.projectKey));
+      assert.equal(existsSync(join(configDir, "projects", project.projectKey)), false);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

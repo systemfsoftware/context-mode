@@ -1,0 +1,49 @@
+namespace context_mode_hook
+
+test "sweep keeps an empty store created now with no owner file" {
+    provide { std.sys.Host, ShimSafe, Sqlite } {
+        let tmp = std.r#test.TempDir.with_prefix("cm-sweep-fresh-")?
+        defer tmp.close_quiet()
+        let config_dir = std.path.join(tmp.path().clone(), "cm-config")
+        let project_dir = std.path.join(
+            std.path.join(config_dir.clone(), "projects"),
+            "aaaaaaaaaaaaaaaa"
+        )
+        std.sys.Fs.make_dir_all(project_dir.clone())?
+        let db_path = std.path.join(project_dir.clone(), "context.db")
+        let store = open_store(db_path.clone())?
+        close_store(store)
+
+        store_sweep_dead_projects(config_dir.clone())
+
+        let kept = std.sys.Fs.exists(db_path.clone())?
+        assert kept
+    }
+}
+
+test "sweep deletes an empty store whose context.db file time is 15 days old" {
+    provide { std.sys.Host, ShimSafe, Sqlite } {
+        let tmp = std.r#test.TempDir.with_prefix("cm-sweep-old-")?
+        defer tmp.close_quiet()
+        let config_dir = std.path.join(tmp.path().clone(), "cm-config")
+        let project_dir = std.path.join(
+            std.path.join(config_dir.clone(), "projects"),
+            "bbbbbbbbbbbbbbbb"
+        )
+        std.sys.Fs.make_dir_all(project_dir.clone())?
+        let db_path = std.path.join(project_dir.clone(), "context.db")
+        let store = open_store(db_path.clone())?
+        close_store(store)
+
+        let old_ns = std.time.wall_ns() - 15i64 * 86_400_000i64 * 1_000_000i64
+        let old_time = std.sys.FileTime.At { value: std.time.Timestamp { ns: old_ns } }
+        std.sys.Fs.set_times(db_path.clone(), std.sys.FileTime.Omit, old_time)?
+
+        store_sweep_dead_projects(config_dir.clone())
+
+        let db_exists = std.sys.Fs.exists(db_path.clone())?
+        let dir_exists = std.sys.Fs.exists(project_dir.clone())?
+        assert !db_exists
+        assert !dir_exists
+    }
+}

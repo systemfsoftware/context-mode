@@ -1,23 +1,18 @@
 // impl/12 §4 (OpenCode 2 plugin), impl/10 §11; DEVIATIONS D-M5-arch-2, D-M5-A1-1, D-M5-P2-1..4.
-// In-process: no spawn, no MCP hop (impl/12 §1). Every hook builds the raw call-site object the
-// opencode adapter decodes (D-M5-A1-1) and calls handleHook; this file never opens context.db.
-import {
-  INTERNAL_ERROR_LINE, OC_ANY_RESOURCE, OC_LEGACY_SHELL_ACTION, OC_READ_ACTION, OC_SHELL_ACTION, OC_WEBFETCH_ACTION, PLUGIN_ID,
-} from "../core/contracts/constants.ts";
-import { READ_TOOL_NAME, SHELL_TOOL_NAMES } from "../adapters/opencode.ts";
-import { CtxError } from "../core/contracts/errors.ts";
-import type { HookOutput, HostPermission, ProjectContext, ToolContext, ToolReply } from "../core/contracts/types.ts";
-import { handleHook } from "../core/hooks/dispatch.ts";
-import { isShellLanguage } from "../core/policy/decide.ts";
-import { parseShell } from "../core/policy/parse.ts";
-import { ownJournal } from "../core/journal/own-call.ts";
-import { resolveProject } from "../core/project/resolve.ts";
-import { TOOLS, checkCall, type RegisteredTool } from "../core/tools/registry.ts";
-import { INSTRUCTIONS } from "../prompt/_generated.ts";
-import { resolve } from "node:path";
+// Thin shim: every hook and tool call goes over the Blood server connection; no direct core calls.
+import { INSTRUCTIONS, TOOL_SURFACE } from "../prompt/_generated.ts";
 import { z } from "zod/v4";
+import { HookServer, HOOK_TIMEOUT_MS, checkToolCall, toolZodSchema, type HookOutput } from "./pi.ts";
 
 const AGENT = "opencode";
+const INTERNAL_ERROR_LINE = "Internal error. Fix: run ctx_doctor.";
+const CANCELLED_LINE = "Cancelled.";
+const PLUGIN_ID = "context-mode";
+const READ_TOOL_NAME = "read";
+const SHELL_TOOL_NAMES = ["bash", "shell"] as const;
+type HostPermission = "wired" | "missing";
+
+interface ToolSurface { name: string; description: string; schema: Record<string, unknown> }
 
 /** OpenCode's `app` handle at plugin load: `directory` is the spawn cwd (impl/12 §4.3 step 1). */
 export interface OpenCodeApp {
@@ -41,65 +36,35 @@ export interface OpenCodeToolCtx {
 /** D-1331-OC-PERM-1: one OpenCode permission check, the shape the built-in tools assert. */
 export interface PermissionRequest { action: string; resources: string[]; save: string[] }
 
-const slash = (p: string): string => p.replaceAll("\\", "/");
-
-function shellRequest(commands: readonly string[]): PermissionRequest {
-  const resources: string[] = [];
-  for (const cmd of commands) {
-    const parsed = parseShell(cmd);
-    const raws = parsed.ok ? parsed.commands.map((c) => c.raw.trim()).filter((r) => r !== "") : [];
-    resources.push(...(raws.length > 0 ? raws : [cmd.trim()]));
+async function permissionRequestsFor(client: HookServer, tool: string, input: unknown, cwd: string): Promise<PermissionRequest[] | null> {
+  let raw: unknown;
+  try {
+    raw = await client.request("context-mode/permission-requests", { tool, input: input ?? {}, cwd });
+  } catch {
+    return null;
   }
-  return { action: OC_SHELL_ACTION, resources, save: resources };
-}
-
-/** D-1331-OC-PERM-1 (#1331): the OpenCode permission checks a ctx_* call needs, in order. The first names the tool
- *  itself (a per-tool rule, or the catch-all "*"); then the built-in action the call matches: shell for shell code
- *  and ctx_batch commands, read for a file, webfetch for a URL (the actions OpenCode 2.2.5's own tools assert). */
-export function permissionRequests(tool: string, input: unknown, base: string): PermissionRequest[] {
-  const i = (input ?? {}) as Record<string, unknown>;
-  const str = (v: unknown): string | undefined => (typeof v === "string" && v !== "" ? v : undefined);
+  if (!Array.isArray(raw) || raw.length === 0) return null;
   const out: PermissionRequest[] = [];
-  const read = (p: string): PermissionRequest => {
-    const abs = slash(resolve(base, p));
-    return { action: OC_READ_ACTION, resources: [abs], save: [abs] };
-  };
-  if (tool === "ctx_execute") {
-    const language = str(i.language) ?? OC_ANY_RESOURCE;
-    out.push({ action: tool, resources: [language], save: [language] });
-    if (isShellLanguage(language) && typeof i.code === "string") out.push(shellRequest([i.code]));
-    const file = str(i.file);
-    if (file !== undefined) out.push(read(file));
-    return out;
+  for (const item of raw) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) return null;
+    const row = item as { action?: unknown; resources?: unknown; save?: unknown };
+    if (typeof row.action !== "string" || row.action === "" || !Array.isArray(row.resources) || !Array.isArray(row.save)) return null;
+    if (!row.resources.every((v) => typeof v === "string") || !row.save.every((v) => typeof v === "string")) return null;
+    out.push({ action: row.action, resources: row.resources as string[], save: row.save as string[] });
   }
-  if (tool === "ctx_batch") {
-    const commands = Array.isArray(i.commands) ? i.commands.filter((c): c is string => typeof c === "string") : [];
-    out.push({ action: tool, resources: commands, save: commands });
-    if (commands.length > 0) out.push(shellRequest(commands));
-    return out;
-  }
-  if (tool === "ctx_index") {
-    const path = str(i.path);
-    const url = str(i.url);
-    const what = path ?? url ?? OC_ANY_RESOURCE;
-    out.push({ action: tool, resources: [what], save: [what] });
-    if (path !== undefined) out.push(read(path));
-    if (url !== undefined) out.push({ action: OC_WEBFETCH_ACTION, resources: [url], save: [OC_ANY_RESOURCE] });
-    return out;
-  }
-  return [{ action: tool, resources: [OC_ANY_RESOURCE], save: [OC_ANY_RESOURCE] }];
+  return out;
 }
 
 /** The OpenCode 1.19 plugin check: `toolCtx.ask` (its shell action is "bash"); it rejects on deny. */
 async function legacyAsk(req: PermissionRequest, toolCtx: OpenCodeToolCtx): Promise<void> {
-  const permission = req.action === OC_SHELL_ACTION ? OC_LEGACY_SHELL_ACTION : req.action;
+  const permission = req.action === "shell" ? "bash" : req.action;
   await toolCtx.ask?.({ permission, patterns: req.resources, always: req.save, metadata: {} });
 }
 
 /** One ctx_* tool as OpenCode registers it (#1171). */
 export interface OpenCodeToolDef {
   description: string;
-  args: RegisteredTool<unknown>["schema"];
+  args: z.ZodType;
   execute(args: unknown, toolCtx: OpenCodeToolCtx): Promise<string>;
 }
 
@@ -115,71 +80,51 @@ export const id = PLUGIN_ID;
  *  hook object, closed over `cwd`. OpenCode 2 does not call this; it calls `setup(ctx)` below (D-OC2-SETUP-1). */
 export async function setupLegacy(app: OpenCodeApp) {
   const cwd = app.directory; // §4.2 step 2: read once per plugin load
-  const env = process.env;
   const turns = new Map<string, number>(); // sessionID -> turn, counted by chat.message
   const payloads = new Map<string, Promise<string>>(); // sessionID -> fixed system payload (§4.6 step 4)
+  const client = new HookServer(AGENT);
+  void client.start().catch(() => {});
 
-  const call = (raw: Record<string, unknown>): Promise<HookOutput> =>
-    handleHook(AGENT, { ...raw, directory: cwd }, env);
+  const call = (raw: Record<string, unknown>, deadline = Date.now() + HOOK_TIMEOUT_MS): Promise<HookOutput> =>
+    client.callHook({ ...raw, directory: cwd }, deadline);
   const turnOf = (sessionId: string): number => turns.get(sessionId) ?? 0;
 
   // §4.4 step 2, §4.6: the first hook seen for a session computes the one system payload (the
   // SessionStart lines handleHook returns, then INSTRUCTIONS). It is never recomputed (Q12).
-  function payloadFor(sessionId: string): Promise<string> {
+  function payloadFor(sessionId: string, deadline: number): Promise<string> {
     let p = payloads.get(sessionId);
     if (p === undefined) {
-      p = call({ type: "context", sessionID: sessionId, turn: turnOf(sessionId) })
+      p = call({ type: "context", sessionID: sessionId, turn: turnOf(sessionId) }, deadline)
         .then((out) => [out.stdout, INSTRUCTIONS].filter((s) => s !== "").join("\n\n"));
       payloads.set(sessionId, p);
     }
     return p;
   }
 
-  const journal = ownJournal(); // D-HF-INPROC-JOURNAL-1
-
-  function project(): ProjectContext {
-    return resolveProject(AGENT, { env, argv: process.argv, cwd: cwd ?? "" });
-  }
-
-  // #1171: every ctx_* tool registers through the host's tool API; the handler is the same TOOLS
-  // entry the MCP server calls (impl/12 §1).
-  for (const tool of TOOLS) {
+  // #1171: the ctx_* tools come from the build-generated surface; calls run through the binary's tools/call.
+  for (const tool of TOOL_SURFACE) {
     app.tool(tool.name, {
       description: tool.description,
-      args: tool.schema,
+      args: toolZodSchema(tool),
       async execute(args, toolCtx) {
-        const checked = checkCall(tool, args);
+        const checked = checkToolCall(tool, args);
         if (!checked.ok) return checked.line;
         const sessionId = toolCtx.sessionID ?? "";
-        let resolved: ProjectContext | undefined;
-        const ctx: ToolContext = {
-          get project(): ProjectContext {
-            resolved ??= project();
-            return resolved;
-          },
-          sessionId,
-          turn: turnOf(sessionId),
-          signal: toolCtx.abort ?? new AbortController().signal,
-          protocolVersion: "",
-        };
         // D-1331-OC-PERM-1 (#1331): OpenCode's own permission rules run before the handler; a deny or a reject
         // rejects here and reaches OpenCode unchanged (the built-in tools do the same).
         const permission = app.permission ?? (typeof toolCtx.ask === "function" ? "wired" : undefined);
-        if (permission !== undefined) ctx.hostPermission = permission;
         if (permission === "wired") {
-          let base = cwd ?? "";
-          try { base = ctx.project.worktree; } catch { /* an unresolved project keeps the plugin directory */ }
           const check = app.assert ?? legacyAsk;
-          for (const req of permissionRequests(tool.name, checked.data, base)) await check(req, toolCtx);
+          const requests = await permissionRequestsFor(client, tool.name, checked.data, cwd ?? "");
+          if (requests === null) return INTERNAL_ERROR_LINE;
+          for (const req of requests) await check(req, toolCtx);
         }
-        let reply: ToolReply;
-        try {
-          reply = await tool.handler(checked.data, ctx);
-        } catch (err) {
-          return err instanceof CtxError ? err.toLine() : INTERNAL_ERROR_LINE;
-        }
-        // D-HF-INPROC-JOURNAL-1: the row the MCP server writes; an unresolved project has no DB, so no row.
-        if (resolved !== undefined) await journal(resolved, ctx, tool.name, reply);
+        const reply = await client.callTool(
+          tool.name,
+          checked.data,
+          { sessionId, turn: turnOf(sessionId), "codex/sandbox-state-meta": { sandboxCwd: cwd ?? "" } },
+          toolCtx.abort,
+        );
         return reply.text;
       },
     });
@@ -197,11 +142,12 @@ export async function setupLegacy(app: OpenCodeApp) {
     // §4.4. Deny (exit 2) throws with the reason; the reason carries any rewritten command (Q3, D-M5-P2-3).
     "tool.execute.before": async (input: ToolInput, output: { args?: unknown }) => {
       const sessionId = input.sessionID ?? "";
-      await payloadFor(sessionId);
+      const deadline = Date.now() + HOOK_TIMEOUT_MS;
+      await payloadFor(sessionId, deadline);
       const out = await call({
         type: "execute.before", sessionID: sessionId, tool: input.tool, callID: input.callID, args: output.args,
         agentID: input.agentID, agentTools: input.agentTools, turn: turnOf(sessionId),
-      });
+      }, deadline);
       if (out.exitCode === 2) throw new Error(out.stdout);
     },
 
@@ -209,19 +155,21 @@ export async function setupLegacy(app: OpenCodeApp) {
     // returns this same object to the model after the trigger; the 2.x bridge copies it into result.content (#1347).
     "tool.execute.after": async (input: ToolInput, output: { output?: unknown; isError?: boolean }) => {
       const sessionId = input.sessionID ?? "";
-      await payloadFor(sessionId);
+      const deadline = Date.now() + HOOK_TIMEOUT_MS;
+      await payloadFor(sessionId, deadline);
       const out = await call({
         type: "execute.after", sessionID: sessionId, tool: input.tool, callID: input.callID, args: input.args,
         output: output.output, isError: output.isError, agentID: input.agentID, agentTools: input.agentTools,
         turn: turnOf(sessionId),
-      });
+      }, deadline);
       if (out.stdout !== "") output.output = out.stdout;
     },
 
     // §4.6: one system entry per session, the same bytes on every request (#1085, Q12). A second
     // transform on the same array finds the entry and adds nothing.
     "experimental.chat.system.transform": async (input: { sessionID?: string }, output: { system: string[] }) => {
-      const payload = await payloadFor(input.sessionID ?? "");
+      const deadline = Date.now() + HOOK_TIMEOUT_MS;
+      const payload = await payloadFor(input.sessionID ?? "", deadline);
       if (!output.system.includes(payload)) output.system.push(payload);
     },
 
@@ -238,6 +186,8 @@ export async function setupLegacy(app: OpenCodeApp) {
       const sessionId = part.sessionID ?? "";
       await call({ type: "step-finish", sessionID: sessionId, turn: turnOf(sessionId) });
     },
+
+    dispose: (): void => client.close(),
   };
 }
 
@@ -429,7 +379,7 @@ export async function setup(ctx: OpenCode2Context): Promise<() => void> {
       await hooks.event({ event: { type: "message.part.updated", properties: { part: { type: "step-finish", sessionID: e.data?.sessionID } } } });
     }
   })().catch(() => { /* a hook never errors (ADR-0001); an ended stream is the dispose path */ });
-  return () => stop.abort();
+  return () => { stop.abort(); hooks.dispose?.(); };
 }
 
 /** ADR-0020, D-HA-6: the OpenCode 1.19.4 loader takes `export default { id, server }`; `server(input)` returns the
