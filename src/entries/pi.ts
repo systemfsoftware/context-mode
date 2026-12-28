@@ -192,6 +192,9 @@ interface PendingEntry {
 
 type RefHandle = { ref?: () => void; unref?: () => void } | null | undefined;
 
+const LIVE_SERVERS = new Set<HookServer>();
+let exitWaitInstalled = false;
+
 export class HookServer {
   private readonly agent: string;
   private child: ChildProcess | undefined;
@@ -205,6 +208,43 @@ export class HookServer {
 
   constructor(agent: string) {
     this.agent = agent;
+    LIVE_SERVERS.add(this);
+    if (!exitWaitInstalled) {
+      exitWaitInstalled = true;
+      process.on("beforeExit", () => {
+        const active = [...LIVE_SERVERS];
+        if (active.length === 0) return;
+        for (const server of active) void server.shutdownForExit();
+      });
+    }
+  }
+
+  private shutdownForExit(): Promise<void> {
+    const child = this.child;
+    LIVE_SERVERS.delete(this);
+    this.closed = true;
+    if (child === undefined) return Promise.resolve();
+    this.markDead(child, new Error("host exiting"));
+    try { child.stdin?.end(); } catch {}
+    if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+    return new Promise<void>((resolveP) => {
+      let done = false;
+      const finish = (): void => {
+        if (done) return;
+        done = true;
+        clearTimeout(term);
+        clearTimeout(kill);
+        resolveP();
+      };
+      const term = setTimeout(() => { try { child.kill("SIGTERM"); } catch {} }, 400);
+      const kill = setTimeout(() => { try { child.kill("SIGKILL"); } catch {} finish(); }, 1200);
+      child.once("exit", finish);
+      child.once("close", finish);
+      const handles: RefHandle[] = [child, child.stdin as RefHandle, child.stdout as RefHandle, child.stderr as RefHandle];
+      for (const handle of handles) {
+        try { handle?.ref?.(); } catch {}
+      }
+    });
   }
 
   instructions(): string {
@@ -522,6 +562,7 @@ export class HookServer {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    LIVE_SERVERS.delete(this);
     const child = this.child;
     if (child !== undefined) {
       this.markDead(child, new Error("connection closed"));
