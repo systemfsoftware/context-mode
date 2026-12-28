@@ -28,7 +28,7 @@ import { pickRecall, pickUnits, unitLine } from "../src/core/compaction/recall.t
 import { appendEvent } from "../src/core/journal/append.ts";
 import { blankTokens, isWordChar, wordTokens } from "../src/core/store/words.ts";
 import ts from "typescript";
-import { ctxIndex, ctxSearch, folderLabels } from "./_lib/binary-tools.mjs";
+import { ctxIndex, ctxSearch, folderLabels, openCtxToolSession } from "./_lib/binary-tools.mjs";
 import { TOOL_SURFACE } from "../src/prompt/_generated.ts";
 import { toolZodSchema } from "../src/entries/pi.ts";
 import { ctxExecute } from "../src/core/tools/execute.ts";
@@ -2044,6 +2044,33 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
         }
       });
 
+      test("D-SEARCH-CLEANUP-1: first ctx_search answers from an idle source before settling retention", async () => {
+        const root = mkdtempSync(join(tmpdir(), "cm-se-cleanup-"));
+        try {
+          const ctx = ctxFor(root);
+          const old = Date.now() - 40 * 86_400_000;
+          await seed(ctx, [{ sessionId: "s1", worktree: root, label: "aged", text: "oldterm stayed forty days", createdAt: old }]);
+          const first = await ctxSearch.handler({ queries: ["oldterm"] }, ctx);
+          assert.equal(first.isError, false, first.text);
+          assert.ok(first.text.includes("aged #0: oldterm stayed forty days"), first.text);
+          const db = new DatabaseSync(ctx.project.dbPath);
+          try {
+            assert.deepEqual(db.prepare("SELECT label FROM sources ORDER BY id").all(), [], "the idle source is cleaned after the first reply");
+          } finally {
+            db.close();
+          }
+          assert.equal((await ctxIndex.handler({ content: "newer text", source: "newer" }, ctx)).isError, false);
+          const after = new DatabaseSync(ctx.project.dbPath);
+          try {
+            assert.deepEqual(after.prepare("SELECT label FROM sources ORDER BY id").all().map((r) => r.label), ["newer"]);
+          } finally {
+            after.close();
+          }
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+
       test("ctxSearch finds content indexed by ctx_index in the default (worktree) scope", async () => {
         const root = mkdtempSync(join(tmpdir(), "cm-se3-"));
         try {
@@ -2199,25 +2226,27 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
           const row = ("needle <b>&</b> 😀 " + "x".repeat(80) + " ").repeat(52000);
           assert.ok(Buffer.byteLength(row, "utf8") >= 5 * 1024 * 1024);
           await seed(ctx, [{ sessionId: "s1", worktree: root, label: "big", text: row }]);
-          // The test helper starts a binary for each call; under the concurrent file run that startup can be
-          // delayed past a second. Keep the 1 s bound for a call and allow a few loaded attempts.
-          let out;
-          let ms = Infinity;
-          for (let attempt = 0; attempt < 6 && ms >= 1000; attempt++) {
+          const client = await openCtxToolSession(ctx);
+          try {
+            // Start the server and warm its store before timing: process start is not part of the 1 s bound.
+            const warm = await client.call("ctx_search", { queries: ["warmup-no-match"] });
+            assert.equal(warm.isError, false, warm.text.slice(0, 300));
             const t0 = performance.now();
-            out = await ctxSearch.handler({ queries: ["needle"] }, ctx);
-            ms = performance.now() - t0;
+            const out = await client.call("ctx_search", { queries: ["needle"] });
+            const ms = performance.now() - t0;
+            assert.ok(ms < 1000, "ctx_search took " + ms + " ms");
+            assert.equal(out.isError, false);
+            assert.ok(Buffer.byteLength(out.text, "utf8") <= C.OUTPUT_CAP);
+            const line = out.text.split("\n").find((l) => l.startsWith("big #0: "));
+            const snippet = line.slice("big #0: ".length);
+            assert.ok(Buffer.byteLength(snippet, "utf8") <= C.SNIPPET_MAX_BYTES);
+            assert.ok(snippet.includes("needle <b>&</b> 😀"), "D-SEARCH-7: stored text, no entity encoding");
+            assert.ok(row.includes(snippet), "one contiguous slice of the stored row");
+            assert.ok(snippet.isWellFormed());
+            assert.equal(snippet, highlight(row, "needle", C.SNIPPET_MAX_BYTES));
+          } finally {
+            client.close();
           }
-          assert.ok(ms < 1000, "ctx_search took " + ms + " ms");
-          assert.equal(out.isError, false);
-          assert.ok(Buffer.byteLength(out.text, "utf8") <= C.OUTPUT_CAP);
-          const line = out.text.split("\n").find((l) => l.startsWith("big #0: "));
-          const snippet = line.slice("big #0: ".length);
-          assert.ok(Buffer.byteLength(snippet, "utf8") <= C.SNIPPET_MAX_BYTES);
-          assert.ok(snippet.includes("needle <b>&</b> 😀"), "D-SEARCH-7: stored text, no entity encoding");
-          assert.ok(row.includes(snippet), "one contiguous slice of the stored row");
-          assert.ok(snippet.isWellFormed());
-          assert.equal(snippet, highlight(row, "needle", C.SNIPPET_MAX_BYTES));
         } finally {
           rmSync(root, { recursive: true, force: true });
         }
@@ -2230,11 +2259,10 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
         try {
           const other = join(root, "other-wt");
           const ctx = ctxAt(root, root, "s1");
-          const now = Date.now();
           await seed(ctx, [
-            { sessionId: "s1", worktree: root, label: "session", text: "rankterm " + "filler ".repeat(40), createdAt: now - 3000 },
-            { sessionId: "s2", worktree: root, label: "worktree", text: "rankterm rankterm " + "filler ".repeat(10), createdAt: now - 2000 },
-            { sessionId: "s3", worktree: other, label: "project", text: "rankterm rankterm rankterm", createdAt: now - 1000 },
+            { sessionId: "s1", worktree: root, label: "session", text: "rankterm " + "filler ".repeat(40), createdAt: 1000 },
+            { sessionId: "s2", worktree: root, label: "worktree", text: "rankterm rankterm " + "filler ".repeat(10), createdAt: 2000 },
+            { sessionId: "s3", worktree: other, label: "project", text: "rankterm rankterm rankterm", createdAt: 3000 },
           ]);
           const out = await ctxSearch.handler({ queries: ["rankterm"], scope: "project" }, ctx);
           assert.deepEqual(hitLabels(out.text), ["session", "worktree", "project"]);
@@ -2706,6 +2734,62 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
           assert.equal(new Set(cursors).size, cursors.length, "no two More: lines with one cursor:\n" + out.text);
           assert.equal(mores.length, 1, "both queries sit at one cursor");
           assert.ok(mores[0].includes('"gadget"') && mores[0].includes('"gadget handler"'), mores[0]);
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+
+      test("D-SEARCH-CAP-1: many queries fill the reply; every paging line is whole and paging shows every hit once", async () => {
+        const root = mkdtempSync(join(tmpdir(), "cm-cap-"));
+        try {
+          const ctx = ctxFor(root);
+          const count = 30;
+          const per = 6;
+          const queries = Array.from({ length: count }, (_, i) => `capq${String(i).padStart(3, "0")}`);
+          const items = [];
+          for (const q of queries) {
+            for (let j = 0; j < per; j++) {
+              items.push({ sessionId: "s1", worktree: root, label: `${q}-${j}`, text: `${q} hit ${j} ` + "filler words for the reply cap ".repeat(4) });
+            }
+          }
+          await seed(ctx, items);
+          const parseCall = (line) => {
+            if (!line.startsWith("More: ctx_search({") || !line.endsWith("})")) return null;
+            const obj = line.slice("More: ctx_search(".length, -1);
+            const json = obj.replace(/([{,]\s*)(queries|scope|source|offset|sort|after):/g, '$1"$2":');
+            try { return JSON.parse(json); } catch { return null; }
+          };
+          const seen = new Map();
+          const pending = [{ queries }];
+          const visited = new Set();
+          let first = null;
+          let calls = 0;
+          while (pending.length > 0) {
+            const args = pending.shift();
+            const key = JSON.stringify(args);
+            if (visited.has(key)) continue;
+            visited.add(key);
+            const out = await ctxSearch.handler(args, ctx);
+            if (first === null) first = out;
+            calls++;
+            assert.equal(out.isError, false, out.text.slice(0, 300));
+            assert.ok(Buffer.byteLength(out.text, "utf8") <= C.OUTPUT_CAP, "reply within cap");
+            for (const line of out.text.split("\n")) {
+              if (!line.startsWith("More: ")) continue;
+              const next = parseCall(line);
+              assert.ok(next !== null, "paging line is whole: " + line.slice(0, 200));
+              pending.push(next);
+            }
+            for (const m of out.text.matchAll(/^(\S+) #(\d+): /gm)) {
+              const hit = m[1] + "#" + m[2];
+              assert.equal(seen.has(hit), false, "hit shown twice: " + hit);
+              seen.set(hit, true);
+            }
+            assert.ok(calls < 200, "paging terminates");
+          }
+          assert.ok(Buffer.byteLength(first.text, "utf8") > C.OUTPUT_CAP * 0.75, "first reply fills the cap");
+          assert.ok(first.text.split("\n").some((l) => l.startsWith("More: ")), "first reply pages");
+          assert.equal(seen.size, count * per, "paging reaches every hit once");
         } finally {
           rmSync(root, { recursive: true, force: true });
         }

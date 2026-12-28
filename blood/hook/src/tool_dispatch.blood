@@ -7,6 +7,11 @@ pub fn tool_dispatch_owns(name: str) -> bool {
     name == "ctx_index" || name == "ctx_search"
 }
 
+/// Tools that answer from the store before retention cleanup runs; their call settles the store after the reply.
+pub fn tool_dispatch_reads_first(name: str) -> bool {
+    name == "ctx_search"
+}
+
 pub fn tool_dispatch_url_request(tool_name: str, params_raw: str) -> Option<str> {
     if tool_name == "ctx_index" {
         return idx_ctx_index_url_request(params_raw)

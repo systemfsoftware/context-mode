@@ -1389,7 +1389,6 @@ describe("ADR-0009 section 8: decision tag, timeline and cross-session ranking i
           db.raw.prepare("UPDATE events SET created_at = ? WHERE seq = ?").run(t, seq);
         }
         const id = ftsInsert(db, { projectKey: ctx.project.projectKey, sessionId: "s1", worktree: r, agent: "codex", kind: "content", label: "doc", bytes: 1, chunkCount: 1, createdAt: 2000 }, [{ ord: 0, text: "d", bytes: 1 }]);
-        db.raw.prepare("UPDATE sources SET accessed_ts = ? WHERE id = ?").run(Date.now(), id);
         return id;
       });
     };
@@ -1414,8 +1413,7 @@ describe("ADR-0009 section 8: decision tag, timeline and cross-session ranking i
       // Write the timestamps in reverse seq order: the same ms for all three.
       for (const s of out.slice().reverse()) db.raw.prepare("UPDATE events SET created_at = 5000 WHERE seq = ?").run(s);
       // A content row at the same ms sorts after every journal row.
-      const id = ftsInsert(db, { projectKey: ctx.project.projectKey, sessionId: "s1", worktree: root, agent: "codex", kind: "content", label: "aaa", bytes: 1, chunkCount: 1, createdAt: 5000 }, [{ ord: 0, text: "c", bytes: 1 }]);
-      db.raw.prepare("UPDATE sources SET accessed_ts = ? WHERE id = ?").run(Date.now(), id);
+      ftsInsert(db, { projectKey: ctx.project.projectKey, sessionId: "s1", worktree: root, agent: "codex", kind: "content", label: "aaa", bytes: 1, chunkCount: 1, createdAt: 5000 }, [{ ord: 0, text: "c", bytes: 1 }]);
       return out;
     });
     const out = await ctxSearch.handler({ queries: [], sort: "timeline" }, ctx);
@@ -1493,19 +1491,31 @@ describe("ADR-0009 section 8: decision tag, timeline and cross-session ranking i
 
   test("[M4] GP5/same-session-outranks-cross-session: a fresh own-session hit beats an older higher-BM25 hit", withRoot("cm-sd13-", async (root) => {
     const mine = ctxAt(root, "s1");
-    const other = ctxAt(root, "s2");
     await withDb(mine, (db) => {
       const put = (sessionId, label, text, createdAt) => ftsInsert(db, { projectKey: mine.project.projectKey, sessionId, worktree: root, agent: "codex", kind: "content", label, bytes: 1, chunkCount: 1, createdAt }, [{ ord: 0, text, bytes: Buffer.byteLength(text) }]);
-      const now = Date.now();
-      put("s2", "older-cross", "rrfterm rrfterm rrfterm", now - 3000);
-      put("s1", "fresh-own", "rrfterm " + "pad ".repeat(30), now - 2000);
+      put("s2", "older-cross", "rrfterm rrfterm rrfterm", 1000);
+      put("s1", "fresh-own", "rrfterm " + "pad ".repeat(30), 2000);
     });
+    // A first search settles retention after its reply, which deletes these aged sources; give each call its own copy.
+    const key = mine.project.projectKey;
+    const run = async (sessionId, scope) => {
+      const copy = mkdtempSync(join(tmpdir(), "cm-sd13-pair-"));
+      try {
+        const src = join(root, "projects", key);
+        const dst = join(copy, "projects", key);
+        mkdirSync(dst, { recursive: true });
+        for (const f of readdirSync(src)) if (f !== "owners") copyFileSync(join(src, f), join(dst, f));
+        return await ctxSearch.handler({ queries: ["rrfterm"], scope }, ctxAt(copy, sessionId, root));
+      } finally {
+        rmSync(copy, { recursive: true, force: true });
+      }
+    };
     for (const scope of ["project", "worktree"]) {
-      const out = await ctxSearch.handler({ queries: ["rrfterm"], scope }, mine);
+      const out = await run("s1", scope);
       assert.deepEqual(labelsOf(out.text), ["fresh-own", "older-cross"], scope + ": " + out.text);
     }
     // The other session sees its own row first: the order is per caller, not per row.
-    const theirs = await ctxSearch.handler({ queries: ["rrfterm"], scope: "project" }, other);
+    const theirs = await run("s2", "project");
     assert.deepEqual(labelsOf(theirs.text), ["older-cross", "fresh-own"]);
   }));
 
@@ -1514,10 +1524,9 @@ describe("ADR-0009 section 8: decision tag, timeline and cross-session ranking i
     await withDb(mine, (db) => {
       const put = (label, text, createdAt) => ftsInsert(db, { projectKey: mine.project.projectKey, sessionId: "s2", worktree: root, agent: "codex", kind: "content", label, bytes: 1, chunkCount: 1, createdAt }, [{ ord: 0, text, bytes: Buffer.byteLength(text) }]);
       // BM25 ranks: a=1, b=2, c=3. Recency ranks: c=1, a=2, b=3.
-      const now = Date.now();
-      put("b", "fuse fuse " + "pad ".repeat(5), now - 3000);
-      put("a", "fuse fuse fuse", now - 2000);
-      put("c", "fuse " + "pad ".repeat(30), now - 1000);
+      put("b", "fuse fuse " + "pad ".repeat(5), 1000);
+      put("a", "fuse fuse fuse", 2000);
+      put("c", "fuse " + "pad ".repeat(30), 3000);
     });
     // RRF: a = 1/61 + 1/62, c = 1/63 + 1/61, b = 1/62 + 1/63 -> a, c, b.
     assert.equal(C.RRF_K, 60);

@@ -44,6 +44,11 @@ test "search argument checks cover defaults, missing and bad fields" {
     assert nul.ok
     assert nul.input.queries[0u64].len() == 3u64
     assert nul.input.source == .Some("  ")
+
+    let dup = search_check_arguments("{\"queries\":[\"first\"],\"queries\":[\"last\"]}")
+    assert dup.ok
+    assert dup.input.queries.len() == 1u64
+    assert dup.input.queries[0u64] == "last"
 }
 
 test "search keeps every hit inside its session, worktree and project scope" {

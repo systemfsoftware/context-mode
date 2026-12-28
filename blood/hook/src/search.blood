@@ -416,6 +416,7 @@ pub fn search_check_arguments(args_json: str) -> SearchArgsResult {
     let is_obj = false
     let keys: Vec<str> = []
     let values: Vec<std.json.Value> = []
+    let key_pos = std.Map.new<str, i64>()
     match value {
         .Object { keys: k, values: v } => {
             is_obj = true
@@ -423,17 +424,15 @@ pub fn search_check_arguments(args_json: str) -> SearchArgsResult {
             let i: u64 = 0u64
             while i < k.len() && i < v.len() {
                 let name = k[i].clone()
-                let at: i64 = 0i64 - 1i64
-                let j: u64 = 0u64
-                while j < keys.len() {
-                    if keys[j] == name { at = j.to_i64() }
-                    j += 1u64
-                }
-                if at >= 0i64 {
-                    values[at.to_u64()] = v[i].clone()
-                } else {
-                    keys.push(name)
-                    values.push(v[i].clone())
+                match key_pos.lookup(name.clone()) {
+                    .Some(at) => {
+                        values[at.to_u64()] = v[i].clone()
+                    }
+                    .None => {
+                        key_pos.insert(name.clone(), keys.len().to_i64())
+                        keys.push(name)
+                        values.push(v[i].clone())
+                    }
                 }
                 i += 1u64
             }
@@ -1478,7 +1477,7 @@ fn sr_relevance(store: u64, given: SrEffective, scope: SearchScope, session_id: 
     let qi2: u64 = 0u64
     while qi2 < queries.len() {
         let cursor = "offset:${offset + size}"
-        reserve += sr_bytes(sr_call_text([queries[qi2].clone()], scope, nm.arg.clone(), cursor)) + 1i64
+        reserve += sr_bytes("More: ${sr_call_text([queries[qi2].clone()], scope, nm.arg.clone(), cursor)}") + 1i64
         qi2 += 1u64
     }
     // bytes_total per source id in the shown pages
