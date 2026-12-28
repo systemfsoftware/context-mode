@@ -513,13 +513,6 @@ pub fn close_store(store: u64) needs { Sqlite } {
     let _ = Sqlite.close(store)
 }
 
-pub fn store_user_version(store: u64) -> i64 needs { Sqlite } {
-    match read_user_version(store) {
-        .Ok(v) => v,
-        .Err(_) => -1i64,
-    }
-}
-
 // A transaction body runs on the loop-owned connection; the caller rolls it back on any Err.
 fn index_text_tx(
     db: u64,

@@ -188,12 +188,10 @@ export function applyMigrations(db: DatabaseSync, fromVersion: number): void {
   if (fromVersion > SCHEMA_VERSION) {
     throw new CtxError("SCHEMA_STALE", { found: fromVersion, want: SCHEMA_VERSION });
   }
-  // A SQL recorder supplies only exec; real DatabaseSync handles expose prepare for the re-read.
-  const canRead = typeof (db as { prepare?: unknown }).prepare === "function";
   db.exec(PRAGMAS);
   db.exec("BEGIN IMMEDIATE");
   try {
-    const locked = canRead ? currentVersion(db) : fromVersion;
+    const locked = currentVersion(db);
     if (locked > SCHEMA_VERSION) {
       throw new CtxError("SCHEMA_STALE", { found: locked, want: SCHEMA_VERSION });
     }

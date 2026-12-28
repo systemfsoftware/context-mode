@@ -963,7 +963,7 @@ fn ptu_fault_answer(agent: str, root: std.json.Cursor, stage: str, label: str, m
     Answer { stdout: ans.stdout, stderr: line.clone(), exit_code: ans.exit_code }
 }
 
-/// The same PreToolUse decision as ptu_handle, returned as data for the long-lived server hook method.
+/// The PreToolUse decision returned as data for the server hook method and the hook command.
 pub fn ptu_answer(agent: str, root: std.json.Cursor) -> Option<Answer> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if !ptu_supported(agent) {
         return Option.None
@@ -1005,13 +1005,3 @@ pub fn ptu_answer(agent: str, root: std.json.Cursor) -> Option<Answer> needs { s
     Option.Some(ptu_encode(agent, decision))
 }
 
-pub fn ptu_handle(agent: str, root: std.json.Cursor) -> Option<u8> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    match ptu_answer(agent, root) {
-        .Some(ans) => {
-            let code = ans.exit_code
-            emit_answer(ans)
-            Option.Some(code)
-        },
-        .None => Option.None,
-    }
-}

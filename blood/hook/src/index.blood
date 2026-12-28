@@ -1828,7 +1828,8 @@ pub fn idx_ctx_index_path(
     let from = idx_user_label(raw_from)
     let got_file: Option<str> = if items.len() == 1u64 { items[0].file.clone() } else { .None }
     // One helper process per call for every HTML file in a folder; a non-HTML path starts no node.
-    // Each file is read once and its text is kept for both the helper and the store rows.
+    // HTML files are read up front for the helper and kept for their raw rows; every other file is
+    // read one at a time in the store loop below, so folder memory does not grow with file count.
     let readables: Vec<Option<IdxReadable>> = []
     let file_texts: Vec<Option<str>> = []
     let html_pos: Vec<u64> = []
@@ -1836,9 +1837,9 @@ pub fn idx_ctx_index_path(
     let hpre: u64 = 0u64
     while hpre < items.len() {
         readables.push(.None)
-        let read_opt = idx_read_utf8(items[hpre].abs_path.clone())
-        file_texts.push(match read_opt.clone() { .Some(v) => .Some(v), .None => .None })
         if items[hpre].kind == "html" {
+            let read_opt = idx_read_utf8(items[hpre].abs_path.clone())
+            file_texts.push(match read_opt.clone() { .Some(v) => .Some(v), .None => .None })
             match read_opt {
                 .Some(t) => {
                     html_pos.push(hpre)
@@ -1846,6 +1847,8 @@ pub fn idx_ctx_index_path(
                 },
                 .None => {}
             }
+        } else {
+            file_texts.push(.None)
         }
         hpre = hpre + 1u64
     }
@@ -1897,13 +1900,23 @@ pub fn idx_ctx_index_path(
     while i < items.len() {
         let item_label = items[i].label.clone()
         let item_kind = items[i].kind.clone()
-        let text = match file_texts[i].clone() {
-            .Some(v) => v,
-            .None => {
-                i = i + 1u64
-                continue
-            },
-        }
+        let text = if item_kind == "html" {
+            match file_texts[i].clone() {
+                .Some(v) => v,
+                .None => {
+                    i = i + 1u64
+                    continue
+                },
+            }
+        } else {
+            match idx_read_utf8(items[i].abs_path.clone()) {
+                .Some(v) => v,
+                .None => {
+                    i = i + 1u64
+                    continue
+                },
+            }
+        };
         total_bytes = total_bytes + idx_utf8_len(text.clone())
         let label = idx_user_label(item_label)
         if item_kind == "html" {
