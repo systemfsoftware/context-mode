@@ -3,7 +3,7 @@
 import { after, before, describe, test } from "node:test";
 import { CONC } from "./_lib/concurrency.mjs";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { closeDb, openDb } from "../src/core/store/db.ts";
@@ -20,7 +20,7 @@ import * as opencodePlugin from "../src/entries/opencode.ts";
 import piExtension from "../src/entries/pi.ts";
 import { ctxResume } from "../src/core/tools/resume.ts";
 import { pickRecall, recallLine } from "../src/core/compaction/recall.ts";
-import { ctxSearch } from "../src/core/tools/search.ts";
+import { ctxSearch } from "./_lib/binary-tools.mjs";
 import { ctxIndex } from "./_lib/binary-tools.mjs";
 import { ftsInsert, insertUnits, queryUnits } from "../src/core/store/fts.ts";
 import { indexText } from "../src/core/index/text.ts";
@@ -1369,31 +1369,41 @@ describe("ADR-0009 section 8: decision tag, timeline and cross-session ranking i
     const ctx = ctxAt(root, "s1");
     const s1 = await seedDecision(ctx, "Q: Ship? → A: Yes", 1000);
     const s2 = await seedDecision(ctx, "Q: Now? → A: Later", 2000);
+    // Without a source filter the reserved chunk source is still not a second timeline row.
+    const all = await ctxSearch.handler({ queries: [], sort: "timeline" }, ctx);
+    assert.equal(all.text.split("\n").length, 2, all.text);
     const out = await ctxSearch.handler({ queries: [], source: C.DECISION_SOURCE, sort: "timeline" }, ctx);
     assert.equal(out.isError, false);
     assert.deepEqual(out.text.split("\n"), [
       "[1970-01-01T00:00:01.000Z] decision #" + s1 + " Q: Ship? → A: Yes",
       "[1970-01-01T00:00:02.000Z] decision #" + s2 + " Q: Now? → A: Later",
     ]);
-    // Without a source filter the reserved chunk source is still not a second timeline row.
-    const all = await ctxSearch.handler({ queries: [], sort: "timeline" }, ctx);
-    assert.equal(all.text.split("\n").length, 2, all.text);
   }));
 
   test("[M4] GP5/timeline-repeat-identical: same journal state, same merged order", withRoot("cm-sd9-", async (root) => {
-    const ctx = ctxAt(root, "s1");
-    await withDb(ctx, (db) => {
-      for (const t of [3000, 1000, 2000, 2000]) {
-        const seq = appendEvent(db, ev(ctx, { body: "t" + t }));
-        db.raw.prepare("UPDATE events SET created_at = ? WHERE seq = ?").run(t, seq);
-      }
-      const id = ftsInsert(db, { projectKey: ctx.project.projectKey, sessionId: "s1", worktree: root, agent: "codex", kind: "content", label: "doc", bytes: 1, chunkCount: 1, createdAt: 2000 }, [{ ord: 0, text: "d", bytes: 1 }]);
-      return id;
-    });
-    const a = await ctxSearch.handler({ queries: [], sort: "timeline" }, ctx);
-    const b = await ctxSearch.handler({ queries: [], sort: "timeline" }, ctx);
-    assert.equal(a.text, b.text);
-    assert.equal(a.text.split("\n").length, 5);
+    const seed = (r) => {
+      const ctx = ctxAt(r, "s1");
+      return withDb(ctx, (db) => {
+        for (const t of [3000, 1000, 2000, 2000]) {
+          const seq = appendEvent(db, ev(ctx, { body: "t" + t }));
+          db.raw.prepare("UPDATE events SET created_at = ? WHERE seq = ?").run(t, seq);
+        }
+        const id = ftsInsert(db, { projectKey: ctx.project.projectKey, sessionId: "s1", worktree: r, agent: "codex", kind: "content", label: "doc", bytes: 1, chunkCount: 1, createdAt: 2000 }, [{ ord: 0, text: "d", bytes: 1 }]);
+        db.raw.prepare("UPDATE sources SET accessed_ts = ? WHERE id = ?").run(Date.now(), id);
+        return id;
+      });
+    };
+    await seed(root);
+    const rootB = mkdtempSync(join(tmpdir(), "cm-sd9b-"));
+    try {
+      await seed(rootB);
+      const a = await ctxSearch.handler({ queries: [], sort: "timeline" }, ctxAt(root, "s1"));
+      const b = await ctxSearch.handler({ queries: [], sort: "timeline" }, ctxAt(rootB, "s1"));
+      assert.equal(a.text, b.text);
+      assert.equal(a.text.split("\n").length, 5);
+    } finally {
+      rmSync(rootB, { recursive: true, force: true });
+    }
   }));
 
   test("[M4] GP5/timeline-tie-by-seq: equal timestamps order by seq, not by source or insert order", withRoot("cm-sd10-", async (root) => {
@@ -1404,7 +1414,8 @@ describe("ADR-0009 section 8: decision tag, timeline and cross-session ranking i
       // Write the timestamps in reverse seq order: the same ms for all three.
       for (const s of out.slice().reverse()) db.raw.prepare("UPDATE events SET created_at = 5000 WHERE seq = ?").run(s);
       // A content row at the same ms sorts after every journal row.
-      ftsInsert(db, { projectKey: ctx.project.projectKey, sessionId: "s1", worktree: root, agent: "codex", kind: "content", label: "aaa", bytes: 1, chunkCount: 1, createdAt: 5000 }, [{ ord: 0, text: "c", bytes: 1 }]);
+      const id = ftsInsert(db, { projectKey: ctx.project.projectKey, sessionId: "s1", worktree: root, agent: "codex", kind: "content", label: "aaa", bytes: 1, chunkCount: 1, createdAt: 5000 }, [{ ord: 0, text: "c", bytes: 1 }]);
+      db.raw.prepare("UPDATE sources SET accessed_ts = ? WHERE id = ?").run(Date.now(), id);
       return out;
     });
     const out = await ctxSearch.handler({ queries: [], sort: "timeline" }, ctx);
@@ -1453,12 +1464,28 @@ describe("ADR-0009 section 8: decision tag, timeline and cross-session ranking i
       [{ queries: ["README overview"], source: "", offset: 0, after: 0 }, { queries: ["README overview"] }],
       [{ queries: ["README overview"], source: "  ", sort: "timeline", offset: 0, after: 0 }, { queries: ["README overview"], sort: "timeline" }],
     ];
+    const key = ctx.project.projectKey;
+    const copyStore = () => {
+      const r = mkdtempSync(join(tmpdir(), "cm-sd12z-pair-"));
+      const src = join(root, "projects", key);
+      const dst = join(r, "projects", key);
+      mkdirSync(dst, { recursive: true });
+      for (const f of readdirSync(src)) if (f !== "owners") copyFileSync(join(src, f), join(dst, f));
+      return r;
+    };
     for (const [zero, bare] of pairs) {
-      const z = await ctxSearch.handler(zero, ctx);
-      const b = await ctxSearch.handler(bare, ctx);
-      assert.equal(z.isError, false, JSON.stringify(zero) + " -> " + z.text);
-      assert.ok(b.text.includes("README overview"), JSON.stringify(bare) + " -> " + b.text);
-      assert.equal(z.text, b.text, JSON.stringify(zero));
+      const r1 = copyStore();
+      const r2 = copyStore();
+      try {
+        const z = await ctxSearch.handler(zero, ctxAt(r1, "s1", root));
+        const b = await ctxSearch.handler(bare, ctxAt(r2, "s1", root));
+        assert.equal(z.isError, false, JSON.stringify(zero) + " -> " + z.text);
+        assert.ok(b.text.includes("README overview"), JSON.stringify(bare) + " -> " + b.text);
+        assert.equal(z.text, b.text, JSON.stringify(zero));
+      } finally {
+        rmSync(r1, { recursive: true, force: true });
+        rmSync(r2, { recursive: true, force: true });
+      }
     }
   }));
 
@@ -1469,8 +1496,9 @@ describe("ADR-0009 section 8: decision tag, timeline and cross-session ranking i
     const other = ctxAt(root, "s2");
     await withDb(mine, (db) => {
       const put = (sessionId, label, text, createdAt) => ftsInsert(db, { projectKey: mine.project.projectKey, sessionId, worktree: root, agent: "codex", kind: "content", label, bytes: 1, chunkCount: 1, createdAt }, [{ ord: 0, text, bytes: Buffer.byteLength(text) }]);
-      put("s2", "older-cross", "rrfterm rrfterm rrfterm", 1000);
-      put("s1", "fresh-own", "rrfterm " + "pad ".repeat(30), 2000);
+      const now = Date.now();
+      put("s2", "older-cross", "rrfterm rrfterm rrfterm", now - 3000);
+      put("s1", "fresh-own", "rrfterm " + "pad ".repeat(30), now - 2000);
     });
     for (const scope of ["project", "worktree"]) {
       const out = await ctxSearch.handler({ queries: ["rrfterm"], scope }, mine);
@@ -1486,9 +1514,10 @@ describe("ADR-0009 section 8: decision tag, timeline and cross-session ranking i
     await withDb(mine, (db) => {
       const put = (label, text, createdAt) => ftsInsert(db, { projectKey: mine.project.projectKey, sessionId: "s2", worktree: root, agent: "codex", kind: "content", label, bytes: 1, chunkCount: 1, createdAt }, [{ ord: 0, text, bytes: Buffer.byteLength(text) }]);
       // BM25 ranks: a=1, b=2, c=3. Recency ranks: c=1, a=2, b=3.
-      put("b", "fuse fuse " + "pad ".repeat(5), 1000);
-      put("a", "fuse fuse fuse", 2000);
-      put("c", "fuse " + "pad ".repeat(30), 3000);
+      const now = Date.now();
+      put("b", "fuse fuse " + "pad ".repeat(5), now - 3000);
+      put("a", "fuse fuse fuse", now - 2000);
+      put("c", "fuse " + "pad ".repeat(30), now - 1000);
     });
     // RRF: a = 1/61 + 1/62, c = 1/63 + 1/61, b = 1/62 + 1/63 -> a, c, b.
     assert.equal(C.RRF_K, 60);

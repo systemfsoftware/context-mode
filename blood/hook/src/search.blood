@@ -1315,8 +1315,6 @@ fn sr_timeline_line(r: TimelineRow) -> str {
         .Some(v) => " #${v}",
         .None => "".clone(),
     }
-    let ts = "2020-01-01T00:00:00.000Z" // replaced below by iso_time
-    let _ = ts
     "[${sr_iso(r.ts)}] ${shown_label(r.label.clone(), r.source_id)}${seq} ${first}"
 }
 

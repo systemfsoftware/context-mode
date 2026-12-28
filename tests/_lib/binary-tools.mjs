@@ -167,3 +167,11 @@ export const ctxIndex = {
     return callCtxTool("ctx_index", input, ctx, opts);
   },
 };
+
+export const ctxSearch = {
+  name: "ctx_search",
+  readOnly: true,
+  handler(input, ctx, opts) {
+    return callCtxTool("ctx_search", input, ctx, opts);
+  },
+};

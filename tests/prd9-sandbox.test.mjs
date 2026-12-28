@@ -21,7 +21,7 @@ import { findRuntime } from "../src/core/sandbox/runtimes.ts";
 import { runProcess } from "../src/core/sandbox/spawn.ts";
 import { ctxBatch, runBatch, runPool } from "../src/core/tools/batch.ts";
 import { ctxExecute, ctxExecuteSchema } from "../src/core/tools/execute.ts";
-import { ctxSearch } from "../src/core/tools/search.ts";
+import { ctxSearch } from "./_lib/binary-tools.mjs";
 
 describe("PRD-v2 section 9: output cap", { concurrency: CONC }, () => {
   // Unit tests for src/core/sandbox/cap.ts (impl/03 §3).
@@ -459,7 +459,7 @@ describe("PRD-v2 section 9: ctx_batch", { concurrency: CONC }, () => {
       const lb = b.text.match(/source:"([^"]+)"/)[1];
       assert.notEqual(la, lb);
       assert.ok(la.startsWith("ctx_batch:1"), la);
-      const { ctxSearch } = await import("../src/core/tools/search.ts");
+      const { ctxSearch } = await import("./_lib/binary-tools.mjs");
       const sb = await ctxSearch.handler({ queries: ["three"], source: lb }, ctx);
       assert.ok(sb.text.includes("three-"), sb.text);
       const sa = await ctxSearch.handler({ queries: ["three"], source: la }, ctx);
