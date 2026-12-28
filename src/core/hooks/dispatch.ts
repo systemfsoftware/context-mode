@@ -7,7 +7,7 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import { AGENT_IDS, type AgentId } from "../contracts/agents.ts";
 import {
   COMPACTED_META_PREFIX, COMPACT_POINTER_LINE, OUTPUT_CAP, COMPACT_STATE_KEY, DECISION_OPTION_KEY, DECISION_SOURCE, DECISION_TOOL, EDIT_PATH_KEYS, EDIT_TOOLS, EXIT_CODE_LINE_PREFIX,
-  OWN_TOOL_PREFIX, MCP_SERVER_TOOL_PREFIX, PLUGIN_CALL_ID_PREFIX, prefixToolNames, MAX_CHUNK_BYTES, REPLACE_CHUNK_BYTES, REPLACE_HANDLE_LINE, REPLACE_RETURN_BYTES, REPLACE_TRIGGER_BYTES, RANGE_READ_TOOLS, READ_PATH_KEYS, SKILL_LOAD_TOOLS, READ_RANGE_KEYS, SHAPE_RETURN_BYTES, PARSE_ERROR_DENY_LINE, PENDING_COMPACT_FLAG, PENDING_COMPACT_KEY,
+  OWN_TOOL_PREFIX, MCP_SERVER_TOOL_PREFIX, PLUGIN_CALL_ID_PREFIX, prefixToolNames, MAX_CHUNK_BYTES, REPLACE_CHUNK_BYTES, REPLACE_HANDLE_LINE, REPLACE_RETURN_BYTES, REPLACE_TRIGGER_BYTES, RANGE_READ_TOOLS, READ_PATH_KEYS, SKILL_LOAD_TOOLS, READ_RANGE_KEYS, SHAPE_RETURN_BYTES, PARSE_ERROR_DENY_LINE, PENDING_COMPACT_KEY,
   PENDING_COMPACT_META_PREFIX, POLICY_UNREADABLE_LINE, RECALL_KEY, RECALL_MAX_ROWS, RECALL_SEEN_META_PREFIX, RECALL_UNIT_CANDIDATES, RECALL_UNITS_SEEN_META_PREFIX, RESUME_HINT, RESUME_HINT_KEY, RUN_WRAPPER_FILE,
   RUN_WRAPPER_AGENT, RUN_WRAPPER_NODE, PERSISTED_FILE_LINE, SEARCH_TWIN_LINE, SEARCH_WRAPPER_FILE, SUBAGENT_HANDLE_LINE, ECHO_MAX_BYTES, SHELL_TOOL, SOURCE_LABEL_MAX_CHARS, SUBAGENT_SOURCE_PREFIX, SYNC_INDEX_MAX_BYTES, TOOL_PREFIX_SLOT,
   USER_DENY_REASON_PREFIX,
@@ -138,10 +138,6 @@ function dispatch(ev: CanonicalHookEvent, row: AdapterRow, project: ProjectConte
       return preToolUse(ev, row, project, env);
     case "PostToolUse":
       return postToolUse(ev, row, project, env, settle);
-    case "PreCompact":
-      return preCompact(ev, row, project);
-    case "Usage":
-      return usage(ev, project);
   }
   return Promise.resolve(ALLOW); // step 4 defensive default
 }
@@ -797,16 +793,6 @@ export function sourceRowOf(project: ProjectContext, sessionId: string, label: s
   return { sessionId, worktree: project.worktree, agent: project.agent, kind: "content", label, createdAt: Date.now() };
 }
 
-// ---------- §4.7 PreCompact ----------
-
-async function preCompact(ev: CanonicalHookEvent, row: AdapterRow, project: ProjectContext): Promise<Decision> {
-  const db = await hookDb(project);
-  metaSet(db, PENDING_COMPACT_META_PREFIX + ev.sessionId, PENDING_COMPACT_FLAG);
-  if (hasRecall(row)) markCompacted(db, ev.sessionId);
-  endLostBets(db, ev.sessionId); // D-0027-LOSTBET-1
-  return ALLOW;
-}
-
 // D-0027-LOSTBET-1 (ADR-0027 10.6): a compaction ends Passing; the next output with a marked key is a bet again.
 function endLostBets(db: DbHandle, sessionId: string): void {
   try {
@@ -814,18 +800,4 @@ function endLostBets(db: DbHandle, sessionId: string): void {
   } catch {
     // ADR-0027 section 12: a failed clear never blocks the compaction; the marks stay
   }
-}
-
-// ---------- Usage (D-M5-arch-2) ----------
-
-// One kind:"cost" row per Usage event (OpenCode step-finish), detached like every hook journal write (A21).
-// handleHook is the only writer; a repeat for the same (session_id, turn) is dropped by the store's
-// partial unique index, so this path does no dedup of its own. Cost rows are not ctx_stats call rows
-// (D-M4-S3-1): tool stays null and the byte columns stay 0.
-function usage(ev: CanonicalHookEvent, project: ProjectContext): Promise<Decision> {
-  appendDetached(project, ev.sessionId, {
-    session_id: ev.sessionId, worktree: project.worktree, agent: ev.agent, kind: "cost", tool: null, key: null,
-    path: null, ok: 1, exit_code: null, bytes: 0, body: "", turn: ev.turn ?? 0, sandbox_bytes: 0, returned_bytes: 0,
-  });
-  return Promise.resolve(ALLOW);
 }

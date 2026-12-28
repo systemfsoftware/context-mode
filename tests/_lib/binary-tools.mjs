@@ -1,5 +1,5 @@
 // Test helper: call native binary tools through JSON-RPC, using the same project/store a test's ctx names.
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -15,6 +15,19 @@ export function binaryProject(root, { agent = "claude-code", worktree = root, co
   const projectKey = p.projectKey;
   const projectDir = join(configDir, "projects", projectKey);
   return { projectKey, projectDir, dbPath: join(projectDir, "context.db"), worktree: p.worktree, agent, source: p.source };
+}
+
+export function callBinaryHook(agent, raw, { env = process.env, cwd, timeoutMs = 10000 } = {}) {
+  if (!existsSync(HOOK_BIN)) throw new Error("release-out/hook is missing: run `nix develop -c node build/build.mjs --out release-out`");
+  const res = spawnSync(HOOK_BIN, ["--agent", agent], {
+    cwd: cwd ?? process.cwd(),
+    env: { ...process.env, ...env },
+    input: JSON.stringify(raw),
+    encoding: "utf8",
+    timeout: timeoutMs,
+  });
+  if (res.error !== undefined) throw res.error;
+  return { stdout: res.stdout, stderr: res.stderr, exitCode: res.status ?? 0 };
 }
 
 export async function callBinaryTool(agent, toolName, args, { meta = {}, env = process.env, cwd, timeoutMs = 60000 } = {}) {

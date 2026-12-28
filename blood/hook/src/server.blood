@@ -538,21 +538,36 @@ fn maybe_stop_for_marker(server_id: str, config_dir: str) needs { std.sys.Fs, st
     }
 }
 
-fn handle_hook_request(lock: Shared<Mutex<u64>>, id_raw: str, params_raw: str, agent: str, ctl: std.sync.Sink<str>) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn handle_hook_request(lock: Shared<Mutex<u64>>, idx_sink: std.sync.Sink<str>, id_raw: str, params_raw: str, agent: str, ctl: std.sync.Sink<str>) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ShimSafe, Sqlite } {
     let pb = std.bytes.of_str(params_raw.clone())
     let root = valid_json_root(pb.view_of())
     match root {
-        .Some(r) => match hook_answer(agent.clone(), r) {
-            .Some(ans) => {
-                if ans.stderr.len > 0 {
-                    std.sys.Stdio.eprintln(ans.stderr.clone())
-                }
-                let code: i64 = ans.exit_code.to_i64()
-                let result = "{\"stdout\":${quote_json(ans.stdout)},\"exitCode\":$code}"
-                write_json_line(lock, "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result}")
-                return
-            },
-            .None => {},
+        .Some(r) => {
+            match hook_decode_event(agent.clone(), r) {
+                .Some(_) => {
+                    let job = "{\"kind\":\"hook_store\",\"hostIdRaw\":$id_raw,\"params\":$params_raw}"
+                    match idx_sink.send(job) {
+                        .Ok(_) => return,
+                        .Err(_) => {
+                            emit_error(lock, id_raw, -32603i64, "hook store worker unavailable")
+                            return
+                        },
+                    }
+                },
+                .None => {},
+            }
+            match hook_answer(agent.clone(), r) {
+                .Some(ans) => {
+                    if ans.stderr.len > 0 {
+                        std.sys.Stdio.eprintln(ans.stderr.clone())
+                    }
+                    let code: i64 = ans.exit_code.to_i64()
+                    let result = "{\"stdout\":${quote_json(ans.stdout)},\"exitCode\":$code}"
+                    write_json_line(lock, "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result}")
+                    return
+                },
+                .None => {},
+            }
         },
         .None => {}
     }
@@ -637,7 +652,7 @@ priv fn handle_request(lock: Shared<Mutex<u64>>, ctl: std.sync.Sink<str>, idx_si
     }
     if msg.method == "hooks/event" {
         if msg.has_id {
-            handle_hook_request(lock, msg.id_raw, msg.params_raw, agent, ctl)
+            handle_hook_request(lock, idx_sink, msg.id_raw, msg.params_raw, agent, ctl)
         }
         return
     }
@@ -1235,6 +1250,13 @@ priv fn idx_worker_handle_msg(
     let bytes = std.bytes.of_str(msg.clone())
     let c = std.json.Cursor.new(bytes.view_of())
     let kind = match str_field(c, "kind") { .Some(v) => v, .None => "".clone() }
+    if kind == "hook_store" {
+        match hook_store_job(msg.clone(), agent.clone(), config_dir.clone(), mut stores) {
+            .Some(line) => write_json_line(lock, line),
+            .None => {},
+        }
+        return true
+    }
     if kind == "ctl" {
         if raw_field(c, "msg") is .Some(m) {
             let cs = ctl.share()
