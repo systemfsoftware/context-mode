@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import path, { dirname, join, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { handleHook } from "../src/core/hooks/dispatch.ts";
+import { callBinaryHook } from "./_lib/binary-tools.mjs";
 import { ctxSearch } from "../src/core/tools/search.ts";
 import { ctxStats } from "../src/core/tools/stats.ts";
 import { chunkText } from "../src/core/index/chunk.ts";
@@ -173,20 +174,32 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
   test("PreCompact (vscode, pending-flag): sets the pending_compact meta key", async () => {
     // D-HF-VSCODE-PROJECT-1: a vscode hook resolves its project from the payload cwd.
     const p = cc({ hook_event_name: "PreCompact" });
-    await handleHook("vscode", p, { ...env, CLAUDE_PROJECT_DIR: "" });
+    assert.deepEqual(await callBinaryHook("vscode", p, { env: { ...env, CLAUDE_PROJECT_DIR: "" }, cwd: repo }), { stdout: "", exitCode: 0 });
     assert.deepEqual(query("SELECT value FROM meta WHERE key = ?", PENDING_COMPACT_META_PREFIX + p.session_id).map((r) => r.value), ["1"]);
     // No cwd in the payload: no project, so no flag.
     const q = cc({ hook_event_name: "PreCompact", cwd: "" });
-    await handleHook("vscode", q, { ...env, CLAUDE_PROJECT_DIR: "" });
+    await callBinaryHook("vscode", q, { env: { ...env, CLAUDE_PROJECT_DIR: "" }, cwd: repo });
     assert.equal(query("SELECT value FROM meta WHERE key = ?", PENDING_COMPACT_META_PREFIX + q.session_id).length, 0);
   });
 
   test("PreCompact (gemini PreCompress, pending-flag): sets pending_compact:<sid> = 1 (ADR-0009 §6)", async () => {
     const p = cc({ hook_event_name: "PreCompress" });
-    const out = await handleHook("gemini", p, env);
+    const out = await callBinaryHook("gemini", p, { env, cwd: repo });
     assert.deepEqual(out, { stdout: "", exitCode: 0 });
     const rows = query("SELECT value FROM meta WHERE key = ?", PENDING_COMPACT_META_PREFIX + p.session_id);
     assert.deepEqual(rows.map((r) => r.value), ["1"]);
+  });
+
+  test("Pi and OMP session_compact answer natively and write the resume hint once", async () => {
+    for (const agent of ["pi", "omp"]) {
+      const s = "compact-" + agent + "-" + Math.random().toString(36).slice(2);
+      const p = { type: "session_compact", sessionId: s, cwd: repo, turn: 1 };
+      assert.deepEqual(await callBinaryHook(agent, p, { env, cwd: repo }), {
+        stdout: "This session may have run before. Call ctx_resume for a summary of what happened.", exitCode: 0,
+      }, agent);
+      assert.deepEqual(await callBinaryHook(agent, p, { env, cwd: repo }), { stdout: "", exitCode: 0 }, agent);
+      assert.deepEqual(query("SELECT value FROM meta WHERE key = ?", "hint:" + s + ":resume-hint").map((r) => r.value), ["1"], agent);
+    }
   });
 
   // D-M7-RR-1: claude-code now allows curl (run, then replace); codex (no replace) keeps the deny.
@@ -848,8 +861,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     assert.equal(typeof (await readOut(S1, F, content)).updatedToolOutput, "object");
     assert.equal(await readOut(S1, F, content, { offset: 10, limit: 20 }), null);
     assert.equal(await readOut(S1, F, content), null, "the lost bet on F holds before the compaction");
-    await handleHook("claude-code", { session_id: S1, cwd: repo, hook_event_name: "PreCompact", trigger: "auto" }, env);
-    await handleHook("claude-code", { session_id: S1, cwd: repo, hook_event_name: "SessionStart", source: "compact" }, env);
+    await callBinaryHook("vscode", { session_id: S1, cwd: repo, hook_event_name: "PreCompact", trigger: "auto" }, { env, cwd: repo });
     assert.equal(typeof (await readOut(S1, F, content)).updatedToolOutput, "object", "after the compaction the full Read of F is a bet again");
   });
 
@@ -1391,7 +1403,7 @@ describe("PRD-v2 section 10: compaction delivery, recall and decision rows (GP6)
     const s = sid();
     await handleHook("gemini", payload(s, { hook_event_name: "BeforeAgent", prompt: "rename the config loader" }), env);
     await waitRows("SELECT seq FROM events WHERE session_id = ?", [s], 1);
-    await handleHook("gemini", payload(s, { hook_event_name: "PreCompress" }), env);
+    await callBinaryHook("gemini", payload(s, { hook_event_name: "PreCompress" }), { env, cwd: repo });
     const text = context(await handleHook("gemini", payload(s, { hook_event_name: "BeforeAgent", prompt: "go on" }), env));
     assert.ok(text !== null && isStateBlock(text), String(text));
     assert.notEqual(text, COMPACT_POINTER_LINE);
@@ -1523,7 +1535,7 @@ describe("PRD-v2 section 10: compaction delivery, recall and decision rows (GP6)
   test("[M7] recall/pending-flag row (gemini): state block on the first BeforeAgent, recall on a later one", async () => {
     const s = sid();
     await longSession("gemini", s, "BeforeAgent");
-    await handleHook("gemini", payload(s, { hook_event_name: "PreCompress" }), env);
+    await callBinaryHook("gemini", payload(s, { hook_event_name: "PreCompress" }), { env, cwd: repo });
     const state = context(await handleHook("gemini", payload(s, { hook_event_name: "BeforeAgent", prompt: "go on" }), env));
     assert.ok(state !== null && isStateBlock(state), String(state));
     const text = context(await handleHook("gemini", payload(s, { hook_event_name: "BeforeAgent", prompt: ASK_ERROR }), env));
@@ -3545,7 +3557,7 @@ describe("PRD-v2 section 10: usage rows", () => {
 
   test("[M5] usage/opencode-step-finish-maps-to-Usage-event", async () => {
     const repo = newRepo();
-    const out = await handleHook("opencode", stepFinish(repo, "s-usage-1", 1), env);
+    const out = await callBinaryHook("opencode", stepFinish(repo, "s-usage-1", 1), { env, cwd: repo });
     assert.deepEqual(out, { stdout: "", exitCode: 0 });
     const rows = await waitRows("s-usage-1", 1);
     assert.equal(rows.length, 1);
@@ -3560,10 +3572,10 @@ describe("PRD-v2 section 10: usage rows", () => {
     const repo = newRepo();
     // Three step-finish events in one turn: one row (store dedup); a new turn adds one row.
     for (let i = 0; i < 3; i++) {
-      const out = await handleHook("opencode", stepFinish(repo, "s-usage-2", 1), env);
+      const out = await callBinaryHook("opencode", stepFinish(repo, "s-usage-2", 1), { env, cwd: repo });
       assert.deepEqual(out, { stdout: "", exitCode: 0 });
     }
-    await handleHook("opencode", stepFinish(repo, "s-usage-2", 2), env);
+    await callBinaryHook("opencode", stepFinish(repo, "s-usage-2", 2), { env, cwd: repo });
     const rows = await waitRows("s-usage-2", 2);
     await new Promise((r) => setTimeout(r, 100)); // let any late detached duplicate land
     const final = costRows("s-usage-2");
@@ -3573,26 +3585,27 @@ describe("PRD-v2 section 10: usage rows", () => {
 
   test("[M5] usage/plugins-never-touch-context.db-directly (impl/12 §1): handleHook is the only writer", async () => {
     const repo = newRepo();
-    // The plugin entry passes only the raw call-site object: no db handle, no path. handleHook opens the DB.
-    const out = await handleHook("opencode", stepFinish(repo, "s-usage-3", 1), env);
+    // The plugin entry passes only the raw call-site object: no db handle, no path. The native hook opens the DB.
+    const out = await callBinaryHook("opencode", stepFinish(repo, "s-usage-3", 1), { env, cwd: repo });
     assert.deepEqual(out, { stdout: "", exitCode: 0 });
     assert.equal((await waitRows("s-usage-3", 1)).length, 1);
   });
 
   test("[M5] usage/no-project-fails-open-with-no-row", async () => {
-    const out = await handleHook("opencode", { type: "step-finish", sessionID: "s-usage-4", turn: 1 }, env);
+    const repo = newRepo();
+    const out = await callBinaryHook("opencode", { type: "step-finish", sessionID: "s-usage-4", turn: 1 }, { env, cwd: repo });
     assert.deepEqual(out, { stdout: "", exitCode: 0 });
     await new Promise((r) => setTimeout(r, 100));
     assert.equal(costRows("s-usage-4").length, 0);
   });
 
   // D-M5-P2-4, impl/12 §4.6 step 2: the OpenCode `context` call (SessionStart) reads and clears the
-  // pending-compact marker inside handleHook; the plugin never opens context.db.
+  // pending-compact marker inside handleHook; the plugin never opens context.db. The native PreCompact wrote it.
   test("[M5] usage/opencode-context-takes-pending-compact-once", async () => {
     const repo = newRepo();
     const sid = "s-usage-5";
     const ctx = () => handleHook("opencode", { type: "context", sessionID: sid, directory: repo, turn: 1 }, env);
-    const pre = await handleHook("opencode", { type: "compaction", sessionID: sid, directory: repo, turn: 1 }, env);
+    const pre = await callBinaryHook("opencode", { type: "compaction", sessionID: sid, directory: repo, turn: 1 }, { env, cwd: repo });
     assert.deepEqual(pre, { stdout: "", exitCode: 0 });
     const first = await ctx();
     assert.equal(first.exitCode, 0);
