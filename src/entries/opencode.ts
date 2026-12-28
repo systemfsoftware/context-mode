@@ -1,310 +1,18 @@
 // impl/12 §4 (OpenCode 2 plugin), impl/10 §11; DEVIATIONS D-M5-arch-2, D-M5-A1-1, D-M5-P2-1..4.
-// In-process: no spawn, no MCP hop (impl/12 §1). Every hook builds the raw call-site object the
-// opencode adapter decodes (D-M5-A1-1) and calls handleHook; this file never opens context.db.
-import {
-  OC_ANY_RESOURCE, OC_LEGACY_SHELL_ACTION, OC_READ_ACTION, OC_SHELL_ACTION, OC_WEBFETCH_ACTION, PLUGIN_ID,
-} from "../core/contracts/constants.ts";
-import { READ_TOOL_NAME, SHELL_TOOL_NAMES } from "../adapters/opencode.ts";
-import type { HookOutput, HostPermission } from "../core/contracts/types.ts";
-import { handleHook } from "../core/hooks/dispatch.ts";
-import { isShellLanguage } from "../core/policy/decide.ts";
-import { parseShell } from "../core/policy/parse.ts";
+// Thin shim: every hook and tool call goes over the Blood server connection; no direct core calls.
 import { INSTRUCTIONS, TOOL_SURFACE } from "../prompt/_generated.ts";
-import { dirname, resolve } from "node:path";
 import { z } from "zod/v4";
-import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+import { HookServer, checkToolCall, toolZodSchema, type HookOutput } from "./pi.ts";
 
 const AGENT = "opencode";
 const INTERNAL_ERROR_LINE = "Internal error. Fix: run ctx_doctor.";
 const CANCELLED_LINE = "Cancelled.";
+const PLUGIN_ID = "context-mode";
+const READ_TOOL_NAME = "read";
+const SHELL_TOOL_NAMES = ["bash", "shell"] as const;
+type HostPermission = "wired" | "missing";
 
 interface ToolSurface { name: string; description: string; schema: Record<string, unknown> }
-
-function toolTextOf(result: unknown): string {
-  const r = (typeof result === "object" && result !== null ? result : {}) as { content?: unknown };
-  if (!Array.isArray(r.content)) return "";
-  return r.content
-    .filter((b): b is { type?: unknown; text?: unknown } => typeof b === "object" && b !== null)
-    .filter((b) => b.type === "text" && typeof b.text === "string")
-    .map((b) => b.text as string)
-    .join("");
-}
-
-function schemaToZod(schema: Record<string, unknown>): z.ZodType {
-  const anyOf = schema.anyOf;
-  if (Array.isArray(anyOf) && anyOf.length > 0) {
-    const options = anyOf.map((s) => schemaToZod((s ?? {}) as Record<string, unknown>));
-    return options.length === 1 ? options[0] : z.union(options as [z.ZodType, z.ZodType, ...z.ZodType[]]);
-  }
-  if (Array.isArray(schema.enum)) {
-    const values = schema.enum.filter((v): v is string => typeof v === "string");
-    if (values.length > 0) return z.enum(values as [string, ...string[]]);
-  }
-  const type = schema.type;
-  if (type === "string") {
-    let out = z.string();
-    if (typeof schema.minLength === "number") out = out.min(schema.minLength);
-    if (typeof schema.maxLength === "number") out = out.max(schema.maxLength);
-    return out;
-  }
-  if (type === "integer" || type === "number") {
-    let out = z.number();
-    if (type === "integer") out = out.int();
-    if (typeof schema.minimum === "number") out = out.gte(schema.minimum);
-    if (typeof schema.exclusiveMinimum === "number") out = out.gt(schema.exclusiveMinimum);
-    if (typeof schema.maximum === "number") out = out.lte(schema.maximum);
-    if (typeof schema.exclusiveMaximum === "number") out = out.lt(schema.exclusiveMaximum);
-    return out;
-  }
-  if (type === "boolean") return z.boolean();
-  if (type === "array") {
-    let out = z.array(schemaToZod((schema.items ?? {}) as Record<string, unknown>));
-    if (typeof schema.minItems === "number") out = out.min(schema.minItems);
-    if (typeof schema.maxItems === "number") out = out.max(schema.maxItems);
-    return out;
-  }
-  if (type === "object") {
-    const props = (schema.properties ?? {}) as Record<string, Record<string, unknown>>;
-    const required = new Set(Array.isArray(schema.required) ? schema.required.filter((k): k is string => typeof k === "string") : []);
-    const shape: Record<string, z.ZodType> = {};
-    for (const [key, value] of Object.entries(props)) {
-      const field = schemaToZod(value);
-      shape[key] = required.has(key) ? field : field.optional();
-    }
-    let out = z.object(shape);
-    if (schema.additionalProperties === false) out = out.strict();
-    return out;
-  }
-  return z.unknown();
-}
-
-function schemaObject(schema: Record<string, unknown>): z.ZodObject<Record<string, z.ZodType>> {
-  const props = (schema.properties ?? {}) as Record<string, Record<string, unknown>>;
-  const required = new Set(Array.isArray(schema.required) ? schema.required.filter((k): k is string => typeof k === "string") : []);
-  const shape: Record<string, z.ZodType> = {};
-  for (const [key, value] of Object.entries(props)) {
-    const field = schemaToZod(value);
-    shape[key] = required.has(key) ? field : field.optional();
-  }
-  let out = z.object(shape);
-  if (schema.additionalProperties === false) out = out.strict();
-  return out;
-}
-
-function hookBinaryPath(): string {
-  const here = dirname(fileURLToPath(import.meta.url));
-  const packaged = resolve(here, "..", "hook");
-  if (existsSync(packaged)) return packaged;
-  const dev = resolve(here, "..", "..", "release-out", "hook");
-  return existsSync(dev) ? dev : packaged;
-}
-
-interface PendingEntry {
-  resolve: (msg: { result?: unknown; error?: { message?: string } }) => void;
-  reject: (err: Error) => void;
-  cleanup?: () => void;
-}
-
-class HookServer {
-  private readonly agent: string;
-  private child: ChildProcess | undefined;
-  private ready: Promise<void> | undefined;
-  private nextId = 0;
-  private pending = new Map<number, PendingEntry>();
-  private instructionsVar = "";
-  private closed = false;
-
-  constructor(agent: string) {
-    this.agent = agent;
-  }
-
-  instructions(): string {
-    return this.instructionsVar;
-  }
-
-  start(): Promise<void> {
-    if (this.closed) return Promise.reject(new Error("connection closed"));
-    if (this.ready !== undefined) return this.ready;
-    const binary = hookBinaryPath();
-    if (!existsSync(binary)) {
-      return Promise.reject(new Error("hook binary missing"));
-    }
-    let child: ChildProcess;
-    const args = ["server", "--agent", this.agent];
-    if (process.versions.bun === undefined) args.push("--node", process.execPath);
-    try {
-      child = spawn(binary, args, { stdio: ["pipe", "pipe", "pipe"], env: process.env, windowsHide: true });
-    } catch {
-      return Promise.reject(new Error("hook binary failed to start"));
-    }
-    this.child = child;
-    child.stdin?.on("error", () => {});
-    child.stdout?.on("error", () => {});
-    child.stderr?.on("error", () => {});
-    child.stderr?.on("data", () => {});
-    child.stdout?.setEncoding("utf8");
-    let buf = "";
-    child.stdout?.on("data", (chunk: string) => {
-      buf += chunk;
-      let nl = buf.indexOf("\n");
-      while (nl >= 0) {
-        const line = buf.slice(0, nl);
-        buf = buf.slice(nl + 1);
-        if (line.trim() !== "") this.onLine(line);
-        nl = buf.indexOf("\n");
-      }
-    });
-    const dead = (): void => {
-      if (this.child !== child) return;
-      this.child = undefined;
-      this.ready = undefined;
-      const entries = [...this.pending.values()];
-      this.pending.clear();
-      for (const entry of entries) {
-        entry.cleanup?.();
-        entry.reject(new Error("hook server unavailable"));
-      }
-    };
-    child.once("error", dead);
-    child.once("exit", dead);
-    child.once("close", dead);
-    child.unref();
-    const ready = new Promise<void>((resolveP, rejectP) => {
-      const id = ++this.nextId;
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        rejectP(new Error("hook server startup timed out"));
-      }, 5000);
-      timer.unref();
-      this.pending.set(id, {
-        resolve: (msg) => {
-          clearTimeout(timer);
-          const result = (typeof msg.result === "object" && msg.result !== null ? msg.result : {}) as { instructions?: unknown };
-          this.instructionsVar = typeof result.instructions === "string" ? result.instructions : "";
-          this.writeTo(child, { jsonrpc: "2.0", method: "notifications/initialized", params: {} });
-          resolveP();
-        },
-        reject: (err) => {
-          clearTimeout(timer);
-          rejectP(err);
-        },
-      });
-      if (!this.writeTo(child, {
-        jsonrpc: "2.0", id, method: "initialize",
-        params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "context-mode", version: "0" } },
-      })) {
-        clearTimeout(timer);
-        this.pending.delete(id);
-        rejectP(new Error("hook server write failed"));
-      }
-    });
-    this.ready = ready.catch((err) => {
-      if (this.child === child) {
-        dead();
-        try { child.kill(); } catch {}
-      }
-      throw err;
-    });
-    return this.ready;
-  }
-
-  private writeTo(child: ChildProcess, msg: unknown): boolean {
-    try {
-      if (child.stdin === null || child.stdin.destroyed) return false;
-      child.stdin.write(JSON.stringify(msg) + "\n");
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  private onLine(line: string): void {
-    let msg: { id?: unknown; result?: unknown; error?: { message?: string }; method?: unknown };
-    try {
-      msg = JSON.parse(line) as typeof msg;
-    } catch {
-      return;
-    }
-    if (typeof msg.method === "string") return;
-    if (typeof msg.id !== "number") return;
-    const entry = this.pending.get(msg.id);
-    if (entry === undefined) return;
-    this.pending.delete(msg.id);
-    entry.cleanup?.();
-    if (msg.error !== undefined) entry.reject(new Error(msg.error.message ?? "rpc error"));
-    else entry.resolve(msg);
-  }
-
-  async callTool(name: string, args: unknown, meta: Record<string, unknown>, signal?: AbortSignal): Promise<{ text: string; isError: boolean }> {
-    if (this.closed || signal?.aborted === true) return { text: signal?.aborted === true ? CANCELLED_LINE : INTERNAL_ERROR_LINE, isError: true };
-    try {
-      await this.start();
-    } catch {
-      return { text: INTERNAL_ERROR_LINE, isError: true };
-    }
-    const child = this.child;
-    if (child === undefined) return { text: INTERNAL_ERROR_LINE, isError: true };
-    const id = ++this.nextId;
-    return await new Promise<{ text: string; isError: boolean }>((resolveP) => {
-      let done = false;
-      const cleanup = (): void => {
-        if (signal !== undefined) signal.removeEventListener("abort", onAbort);
-      };
-      const finish = (out: { text: string; isError: boolean }): void => {
-        if (done) return;
-        done = true;
-        this.pending.delete(id);
-        cleanup();
-        resolveP(out);
-      };
-      const onAbort = (): void => {
-        this.writeTo(child, { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id } });
-        finish({ text: CANCELLED_LINE, isError: true });
-      };
-      if (signal !== undefined) signal.addEventListener("abort", onAbort, { once: true });
-      this.pending.set(id, {
-        resolve: (msg) => {
-          const result = (typeof msg.result === "object" && msg.result !== null ? msg.result : {}) as { isError?: boolean };
-          finish({ text: toolTextOf(result), isError: result.isError === true });
-        },
-        reject: () => finish({ text: INTERNAL_ERROR_LINE, isError: true }),
-      });
-      if (!this.writeTo(child, {
-        jsonrpc: "2.0", id, method: "tools/call",
-        params: { name, arguments: args ?? {}, _meta: meta },
-      })) {
-        finish({ text: INTERNAL_ERROR_LINE, isError: true });
-      }
-    });
-  }
-
-  close(): void {
-    if (this.closed) return;
-    this.closed = true;
-    const child = this.child;
-    this.child = undefined;
-    this.ready = undefined;
-    const entries = [...this.pending.values()];
-    this.pending.clear();
-    for (const entry of entries) {
-      entry.cleanup?.();
-      entry.reject(new Error("connection closed"));
-    }
-    if (child !== undefined) {
-      try { child.stdin?.end(); } catch {}
-      const timer = setTimeout(() => {
-        try { child.kill("SIGTERM"); } catch {}
-      }, 500);
-      timer.unref();
-    }
-  }
-}
-
-function oneToolSurface(): readonly ToolSurface[] {
-  return TOOL_SURFACE.filter((tool) => tool.name === "ctx_index");
-}
 
 /** OpenCode's `app` handle at plugin load: `directory` is the spawn cwd (impl/12 §4.3 step 1). */
 export interface OpenCodeApp {
@@ -328,58 +36,24 @@ export interface OpenCodeToolCtx {
 /** D-1331-OC-PERM-1: one OpenCode permission check, the shape the built-in tools assert. */
 export interface PermissionRequest { action: string; resources: string[]; save: string[] }
 
-const slash = (p: string): string => p.replaceAll("\\", "/");
-
-function shellRequest(commands: readonly string[]): PermissionRequest {
-  const resources: string[] = [];
-  for (const cmd of commands) {
-    const parsed = parseShell(cmd);
-    const raws = parsed.ok ? parsed.commands.map((c) => c.raw.trim()).filter((r) => r !== "") : [];
-    resources.push(...(raws.length > 0 ? raws : [cmd.trim()]));
-  }
-  return { action: OC_SHELL_ACTION, resources, save: resources };
-}
-
-/** D-1331-OC-PERM-1 (#1331): the OpenCode permission checks a ctx_* call needs, in order. The first names the tool
- *  itself (a per-tool rule, or the catch-all "*"); then the built-in action the call matches: shell for shell code
- *  and ctx_batch commands, read for a file, webfetch for a URL (the actions OpenCode 2.2.5's own tools assert). */
-export function permissionRequests(tool: string, input: unknown, base: string): PermissionRequest[] {
-  const i = (input ?? {}) as Record<string, unknown>;
-  const str = (v: unknown): string | undefined => (typeof v === "string" && v !== "" ? v : undefined);
+async function permissionRequestsFor(client: HookServer, tool: string, input: unknown, cwd: string): Promise<PermissionRequest[]> {
+  const raw = await client.request("context-mode/permission-requests", { tool, input: input ?? {}, cwd });
+  if (!Array.isArray(raw)) return [];
   const out: PermissionRequest[] = [];
-  const read = (p: string): PermissionRequest => {
-    const abs = slash(resolve(base, p));
-    return { action: OC_READ_ACTION, resources: [abs], save: [abs] };
-  };
-  if (tool === "ctx_execute") {
-    const language = str(i.language) ?? OC_ANY_RESOURCE;
-    out.push({ action: tool, resources: [language], save: [language] });
-    if (isShellLanguage(language) && typeof i.code === "string") out.push(shellRequest([i.code]));
-    const file = str(i.file);
-    if (file !== undefined) out.push(read(file));
-    return out;
+  for (const item of raw) {
+    if (typeof item !== "object" || item === null) continue;
+    const row = item as { action?: unknown; resources?: unknown; save?: unknown };
+    if (typeof row.action !== "string" || !Array.isArray(row.resources) || !Array.isArray(row.save)) continue;
+    const resources = row.resources.filter((v): v is string => typeof v === "string");
+    const save = row.save.filter((v): v is string => typeof v === "string");
+    out.push({ action: row.action, resources, save });
   }
-  if (tool === "ctx_batch") {
-    const commands = Array.isArray(i.commands) ? i.commands.filter((c): c is string => typeof c === "string") : [];
-    out.push({ action: tool, resources: commands, save: commands });
-    if (commands.length > 0) out.push(shellRequest(commands));
-    return out;
-  }
-  if (tool === "ctx_index") {
-    const path = str(i.path);
-    const url = str(i.url);
-    const what = path ?? url ?? OC_ANY_RESOURCE;
-    out.push({ action: tool, resources: [what], save: [what] });
-    if (path !== undefined) out.push(read(path));
-    if (url !== undefined) out.push({ action: OC_WEBFETCH_ACTION, resources: [url], save: [OC_ANY_RESOURCE] });
-    return out;
-  }
-  return [{ action: tool, resources: [OC_ANY_RESOURCE], save: [OC_ANY_RESOURCE] }];
+  return out;
 }
 
 /** The OpenCode 1.19 plugin check: `toolCtx.ask` (its shell action is "bash"); it rejects on deny. */
 async function legacyAsk(req: PermissionRequest, toolCtx: OpenCodeToolCtx): Promise<void> {
-  const permission = req.action === OC_SHELL_ACTION ? OC_LEGACY_SHELL_ACTION : req.action;
+  const permission = req.action === "shell" ? "bash" : req.action;
   await toolCtx.ask?.({ permission, patterns: req.resources, always: req.save, metadata: {} });
 }
 
@@ -402,12 +76,13 @@ export const id = PLUGIN_ID;
  *  hook object, closed over `cwd`. OpenCode 2 does not call this; it calls `setup(ctx)` below (D-OC2-SETUP-1). */
 export async function setupLegacy(app: OpenCodeApp) {
   const cwd = app.directory; // §4.2 step 2: read once per plugin load
-  const env = process.env;
   const turns = new Map<string, number>(); // sessionID -> turn, counted by chat.message
   const payloads = new Map<string, Promise<string>>(); // sessionID -> fixed system payload (§4.6 step 4)
+  const client = new HookServer(AGENT);
+  void client.start().catch(() => {});
 
   const call = (raw: Record<string, unknown>): Promise<HookOutput> =>
-    handleHook(AGENT, { ...raw, directory: cwd }, env);
+    client.callHook({ ...raw, directory: cwd });
   const turnOf = (sessionId: string): number => turns.get(sessionId) ?? 0;
 
   // §4.4 step 2, §4.6: the first hook seen for a session computes the one system payload (the
@@ -422,28 +97,26 @@ export async function setupLegacy(app: OpenCodeApp) {
     return p;
   }
 
-  const client = new HookServer(AGENT);
-  void client.start().catch(() => {});
-
   // #1171: the ctx_* tools come from the build-generated surface; calls run through the binary's tools/call.
-  for (const tool of oneToolSurface()) {
+  for (const tool of TOOL_SURFACE) {
     app.tool(tool.name, {
       description: tool.description,
-      args: schemaObject(tool.schema),
+      args: toolZodSchema(tool),
       async execute(args, toolCtx) {
+        const checked = checkToolCall(tool, args);
+        if (!checked.ok) return checked.line;
         const sessionId = toolCtx.sessionID ?? "";
         // D-1331-OC-PERM-1 (#1331): OpenCode's own permission rules run before the handler; a deny or a reject
         // rejects here and reaches OpenCode unchanged (the built-in tools do the same).
         const permission = app.permission ?? (typeof toolCtx.ask === "function" ? "wired" : undefined);
         if (permission === "wired") {
-          const base = cwd ?? "";
           const check = app.assert ?? legacyAsk;
-          for (const req of permissionRequests(tool.name, args, base)) await check(req, toolCtx);
+          for (const req of await permissionRequestsFor(client, tool.name, checked.data, cwd ?? "")) await check(req, toolCtx);
         }
         const reply = await client.callTool(
           tool.name,
-          args ?? {},
-          { sessionId, turn: turnOf(sessionId), cwd: cwd ?? "", "context-mode/cwd": cwd ?? "", "codex/sandbox-state-meta": { sandboxCwd: cwd ?? "" } },
+          checked.data,
+          { sessionId, turn: turnOf(sessionId), "codex/sandbox-state-meta": { sandboxCwd: cwd ?? "" } },
           toolCtx.abort,
         );
         return reply.text;

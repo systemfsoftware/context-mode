@@ -4,11 +4,7 @@
 // process. Every hook goes through handleHook with the D-M5-A1-1 raw shape (`type` = call-site name).
 // One instance per session (impl/12 A22): all state lives in this closure, none at module level, so a
 // reload leaves nothing behind (#983). No console writes: Pi owns the terminal (#868).
-import { TOOL_NAME_PREFIX, checkPermission } from "../adapters/pi.ts";
-import { RESUME_HINT, TOOL_PREFIX_SLOT } from "../core/contracts/constants.ts";
-import type { AgentId } from "../core/contracts/agents.ts";
-import type { HookOutput, ToolReply } from "../core/contracts/types.ts";
-import { handleHook } from "../core/hooks/dispatch.ts";
+import { z } from "zod/v4";
 import { INSTRUCTIONS, TOOL_SURFACE } from "../prompt/_generated.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -17,10 +13,157 @@ import { fileURLToPath } from "node:url";
 
 const INTERNAL_ERROR_LINE = "Internal error. Fix: run ctx_doctor.";
 const CANCELLED_LINE = "Cancelled.";
+export interface HookOutput { stdout: string; exitCode: 0 | 2 }
+interface ToolReply { text: string; isError: boolean; sandboxBytes: number }
 
-interface ToolSurface { name: string; description: string; schema: Record<string, unknown> }
+export interface ToolSurface { name: string; description: string; schema: Record<string, unknown> }
 
-function toolTextOf(result: unknown): string {
+function strictErrorFor(toolName: string) {
+  if (toolName === "ctx_doctor") return undefined;
+  if (toolName === "ctx_resume") {
+    return (issue: z.core.$ZodRawIssue): string | undefined =>
+      issue.code === "unrecognized_keys" ? "ctx_resume: unknown field — only session and seq are accepted." : undefined;
+  }
+  if (toolName === "ctx_stats") {
+    return (issue: z.core.$ZodRawIssue): string | undefined =>
+      issue.code === "unrecognized_keys" ? "ctx_stats: unknown field — this tool takes no arguments." : undefined;
+  }
+  return (issue: z.core.$ZodRawIssue): string | undefined =>
+    issue.code === "unrecognized_keys" ? `Unknown field "${issue.keys[0]}". Fix: use "queries".` : undefined;
+}
+
+function schemaToZod(schema: Record<string, unknown>): z.ZodType {
+  const anyOf = schema.anyOf;
+  if (Array.isArray(anyOf) && anyOf.length > 0) {
+    const options = anyOf.map((s) => schemaToZod((s ?? {}) as Record<string, unknown>));
+    return options.length === 1 ? options[0] : z.union(options as [z.ZodType, z.ZodType, ...z.ZodType[]]);
+  }
+  if (Array.isArray(schema.enum)) {
+    const values = schema.enum.filter((v): v is string => typeof v === "string");
+    if (values.length > 0) return z.enum(values as [string, ...string[]]);
+  }
+  const type = schema.type;
+  if (type === "string") {
+    let out = z.string();
+    if (typeof schema.minLength === "number") out = out.min(schema.minLength);
+    if (typeof schema.maxLength === "number") out = out.max(schema.maxLength);
+    return out;
+  }
+  if (type === "integer" || type === "number") {
+    let out = z.number();
+    if (type === "integer") out = out.int();
+    if (typeof schema.minimum === "number") out = out.gte(schema.minimum);
+    if (typeof schema.exclusiveMinimum === "number") out = out.gt(schema.exclusiveMinimum);
+    if (typeof schema.maximum === "number") out = out.lte(schema.maximum);
+    if (typeof schema.exclusiveMaximum === "number") out = out.lt(schema.exclusiveMaximum);
+    return out;
+  }
+  if (type === "boolean") return z.boolean();
+  if (type === "array") {
+    let out = z.array(schemaToZod((schema.items ?? {}) as Record<string, unknown>));
+    if (typeof schema.minItems === "number") out = out.min(schema.minItems);
+    if (typeof schema.maxItems === "number") out = out.max(schema.maxItems);
+    return out;
+  }
+  return z.unknown();
+}
+
+const ZOD_BY_TOOL = new Map<string, z.ZodObject<Record<string, z.ZodType>>>();
+
+export function toolZodSchema(tool: ToolSurface): z.ZodObject<Record<string, z.ZodType>> {
+  const cached = ZOD_BY_TOOL.get(tool.name);
+  if (cached !== undefined) return cached;
+  const props = (tool.schema.properties ?? {}) as Record<string, Record<string, unknown>>;
+  const required = new Set(Array.isArray(tool.schema.required) ? tool.schema.required.filter((k): k is string => typeof k === "string") : []);
+  const shape: Record<string, z.ZodType> = {};
+  for (const [key, value] of Object.entries(props)) {
+    const field = schemaToZod(value);
+    shape[key] = required.has(key) ? field : field.optional();
+  }
+  let out = z.object(shape, { ...(strictErrorFor(tool.name) === undefined ? {} : { error: strictErrorFor(tool.name) }) });
+  if (tool.schema.additionalProperties === false) out = out.strict();
+  ZOD_BY_TOOL.set(tool.name, out);
+  return out;
+}
+
+function callExample(tool: ToolSurface): string {
+  const a = tool.description.indexOf("`");
+  const b = tool.description.indexOf("`", a + 1);
+  return a < 0 || b < 0 ? tool.name + "({})" : tool.description.slice(a + 1, b);
+}
+
+const EXAMPLE_ARGS = new Map<string, Record<string, unknown>>();
+function exampleArgs(tool: ToolSurface): Record<string, unknown> {
+  const cached = EXAMPLE_ARGS.get(tool.name);
+  if (cached !== undefined) return cached;
+  const call = callExample(tool);
+  const src = call.slice(tool.name.length + 1, -1);
+  let json = "";
+  let inString = false;
+  let keyStart = -1;
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i] as string;
+    if (inString) {
+      json += c;
+      if (c === "\\") json += src[++i] ?? "";
+      else if (c === '"') inString = false;
+    } else if (keyStart >= 0) {
+      if (c === ":") { json += '"' + src.slice(keyStart, i) + '":'; keyStart = -1; }
+    } else {
+      json += c;
+      if (c === '"') inString = true;
+      else if ((c === "{" || c === ",") && src[i + 1] !== undefined && src[i + 1] !== '"' && src[i + 1] !== "}" && src[i + 1] !== "{" && src[i + 1] !== "[") keyStart = i + 1;
+    }
+  }
+  let args: Record<string, unknown> = {};
+  try {
+    const v = JSON.parse(json === "" ? "{}" : json) as unknown;
+    if (v !== null && typeof v === "object" && !Array.isArray(v)) args = v as Record<string, unknown>;
+  } catch {
+    // a description without an object example falls back to the example text
+  }
+  EXAMPLE_ARGS.set(tool.name, args);
+  return args;
+}
+
+const CORRECTED_CALL_CAP = 300;
+
+function correctedCall(tool: ToolSurface, schema: z.ZodType, input: unknown): string {
+  const example = callExample(tool);
+  if (input === null || typeof input !== "object" || Array.isArray(input)) return example;
+  let args: Record<string, unknown> = { ...exampleArgs(tool) };
+  if (!schema.safeParse(args).success) return example;
+  for (const [key, value] of Object.entries(input as Record<string, unknown>)) {
+    const next = { ...args, [key]: value };
+    if (schema.safeParse(next).success) args = next;
+  }
+  const call = tool.name + "({" + Object.entries(args).map(([k, v]) => k + ":" + JSON.stringify(v)).join(",") + "})";
+  return call.length <= CORRECTED_CALL_CAP ? call : example;
+}
+
+export function checkToolCall(tool: ToolSurface, input: unknown): { ok: true; data: unknown } | { ok: false; line: string } {
+  const schema = toolZodSchema(tool);
+  const parsed = schema.safeParse(input);
+  if (parsed.success) return { ok: true, data: parsed.data };
+  const issues = parsed.error.issues;
+  const given = input !== null && typeof input === "object" && !Array.isArray(input) ? (input as Record<PropertyKey, unknown>) : undefined;
+  const parts: string[] = [];
+  let onlyMissing = given !== undefined && issues.length > 0;
+  for (const issue of issues) {
+    if (issue.path.length !== 1 || (issue.path[0] as PropertyKey) in (given ?? {})) onlyMissing = false;
+  }
+  for (const issue of issues.slice(0, 3)) {
+    const where = issue.path.length === 0 ? "" : issue.path.map(String).join(".") + ": ";
+    let one = (where + (onlyMissing ? "missing" : issue.message)).split("\n").join(" ").trim();
+    while (one.endsWith(".")) one = one.slice(0, -1);
+    parts.push(one);
+  }
+  const detail = parts.length === 0 ? "Invalid arguments" : parts.join("; ");
+  const line = tool.name + ": " + detail + ". Correct call: " + (onlyMissing ? correctedCall(tool, schema, given) : callExample(tool));
+  return { ok: false, line };
+}
+
+export function toolTextOf(result: unknown): string {
   const r = (typeof result === "object" && result !== null ? result : {}) as { content?: unknown };
   if (!Array.isArray(r.content)) return "";
   return r.content
@@ -30,7 +173,7 @@ function toolTextOf(result: unknown): string {
     .join("");
 }
 
-function hookBinaryPath(): string {
+export function hookBinaryPath(): string {
   const here = dirname(fileURLToPath(import.meta.url));
   const packaged = resolve(here, "..", "hook");
   if (existsSync(packaged)) return packaged;
@@ -44,7 +187,7 @@ interface PendingEntry {
   cleanup?: () => void;
 }
 
-class HookServer {
+export class HookServer {
   private readonly agent: string;
   private child: ChildProcess | undefined;
   private ready: Promise<void> | undefined;
@@ -217,6 +360,62 @@ class HookServer {
     });
   }
 
+  async request(method: string, params: unknown): Promise<unknown> {
+    if (this.closed) return undefined;
+    try {
+      await this.start();
+    } catch {
+      return undefined;
+    }
+    const child = this.child;
+    if (child === undefined) return undefined;
+    const id = ++this.nextId;
+    return await new Promise<unknown>((resolveP) => {
+      let done = false;
+      const finish = (value: unknown): void => {
+        if (done) return;
+        done = true;
+        this.pending.delete(id);
+        resolveP(value);
+      };
+      this.pending.set(id, {
+        resolve: (msg) => finish(msg.result),
+        reject: () => finish(undefined),
+      });
+      if (!this.writeTo(child, { jsonrpc: "2.0", id, method, params })) finish(undefined);
+    });
+  }
+
+  async callHook(raw: unknown): Promise<HookOutput> {
+    const allow: HookOutput = { stdout: "", exitCode: 0 };
+    if (this.closed) return allow;
+    try {
+      await this.start();
+    } catch {
+      return allow;
+    }
+    const child = this.child;
+    if (child === undefined) return allow;
+    const id = ++this.nextId;
+    return await new Promise<HookOutput>((resolveP) => {
+      let done = false;
+      const finish = (out: HookOutput): void => {
+        if (done) return;
+        done = true;
+        this.pending.delete(id);
+        resolveP(out);
+      };
+      this.pending.set(id, {
+        resolve: (msg) => {
+          const r = (typeof msg.result === "object" && msg.result !== null ? msg.result : {}) as { stdout?: unknown; exitCode?: unknown };
+          finish({ stdout: typeof r.stdout === "string" ? r.stdout : "", exitCode: r.exitCode === 2 ? 2 : 0 });
+        },
+        reject: () => finish(allow),
+      });
+      if (!this.writeTo(child, { jsonrpc: "2.0", id, method: "hooks/event", params: raw })) finish(allow);
+    });
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;
@@ -237,10 +436,6 @@ class HookServer {
       timer.unref();
     }
   }
-}
-
-function oneToolSurface(): readonly ToolSurface[] {
-  return TOOL_SURFACE.filter((tool) => tool.name === "ctx_index");
 }
 
 /** The Pi handler context fields this file reads (impl/10 §10). */
@@ -305,7 +500,7 @@ function appendPayload(base: unknown, payload: string): string | unknown[] {
 const SECTION = "context_mode";
 
 // D-1431-PI-RESTART-1: the SessionStart resume hint as Pi gets it (bare tool names, dispatch withPrefix).
-const RESUME_TEXT = RESUME_HINT.split(TOOL_PREFIX_SLOT).join(TOOL_NAME_PREFIX);
+const RESUME_TEXT = "This session may have run before. Call ctx_resume for a summary of what happened.";
 
 function deliver(event: PiEvent, payload: string): { systemPrompt?: string | unknown[] } {
   const options = event.systemPromptOptions;
@@ -367,8 +562,7 @@ export default function piExtension(pi: PiApi): void {
 }
 
 export function hostExtension(pi: PiApi, host: PiHostId = "pi"): void {
-  const agent = host as AgentId;
-  const env = process.env;
+  const agent = host;
   let sessionId = ""; // impl/10 §10: ctx.sessionManager.getSessionId(), captured once (impl/12 §3.2)
   let cwd = ""; // impl/12 §3.2 step 2: ctx.cwd, captured once
   let turn = 0;
@@ -391,7 +585,7 @@ export function hostExtension(pi: PiApi, host: PiHostId = "pi"): void {
   }
 
   function hook(raw: PiEvent, atTurn: number): Promise<HookOutput> {
-    return handleHook(agent, { ...raw, sessionId, cwd, turn: atTurn }, env);
+    return client.callHook({ ...raw, sessionId, cwd, turn: atTurn });
   }
 
   function piTool(tool: ToolSurface): PiTool {
@@ -404,13 +598,17 @@ export function hostExtension(pi: PiApi, host: PiHostId = "pi"): void {
       // #1438: Pi checks `parameters` before execute, so a bad call got Pi's multi-line text. This hook runs first
       // and throws our one line with the corrected call; a good call passes through unchanged (same object).
       prepareArguments: (args: unknown): unknown => {
+        const checked = checkToolCall(tool, args);
+        if (!checked.ok) throw new Error(checked.line);
         return args;
       },
       execute: async (_toolCallId, params, signal) => {
+        const checked = checkToolCall(tool, params);
+        if (!checked.ok) return toPi({ text: checked.line, isError: true, sandboxBytes: 0 });
         const reply = await client.callTool(
           tool.name,
-          params ?? {},
-          { sessionId, turn, cwd, "context-mode/cwd": cwd, "codex/sandbox-state-meta": { sandboxCwd: cwd } },
+          checked.data,
+          { sessionId, turn, "codex/sandbox-state-meta": { sandboxCwd: cwd } },
           signal,
         );
         return toPi({ text: reply.text, isError: reply.isError, sandboxBytes: 0 });
@@ -421,7 +619,7 @@ export function hostExtension(pi: PiApi, host: PiHostId = "pi"): void {
   function registerTools(): void {
     if (toolsRegistered) return;
     try {
-      for (const tool of oneToolSurface()) pi.registerTool(piTool(tool));
+      for (const tool of TOOL_SURFACE) pi.registerTool(piTool(tool));
       toolsRegistered = true;
     } catch {
       // #1098: left unregistered; the next before_agent_start registers again.
@@ -475,7 +673,7 @@ export function hostExtension(pi: PiApi, host: PiHostId = "pi"): void {
   pi.on("tool_call", async (event, ctx) => {
     identify(ctx);
     const out = await hook({ type: "tool_call", toolName: event.toolName, toolCallId: event.toolCallId, input: event.input }, turn);
-    return checkPermission(out);
+    return out.exitCode === 2 ? { block: true, reason: out.stdout } : undefined;
   });
 
   // impl/12 §3.5: journal append happens inside handleHook. D-R54-PI-META-1 (#1352): a replace (case C) sets

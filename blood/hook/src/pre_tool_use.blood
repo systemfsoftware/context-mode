@@ -3,7 +3,7 @@ namespace context_mode_hook
 // PreToolUse decode -> project -> user rules -> decide -> subagent adjustment -> encode, inside the
 // Blood hook binary for the eight command-hook hosts. Reads only: no store, no journal, no child process.
 
-const PTU_AGENTS: [str; 8] = ["claude-code", "codex", "gemini", "qwen", "copilot-cli", "vscode", "kiro", "zcode"]
+const PTU_AGENTS: [str; 11] = ["claude-code", "codex", "gemini", "qwen", "copilot-cli", "vscode", "kiro", "zcode", "opencode", "pi", "omp"]
 const PTU_RUN_DENY: str = "context-mode: This command sends its body into the conversation.\nRun the command on the line above with Bash instead. It runs the same command in the same folder, indexes the full output and prints only the part that matches your intent, with the same exit code."
 
 struct PEvent {
@@ -240,6 +240,18 @@ fn ptu_is_pre_event(agent: str, root: std.json.Cursor) -> bool {
     if agent == "kiro" {
         return match ptu_str_field(root, "hook_event_name") {
             .Some(v) => v == "PreToolUse" || v == "preToolUse",
+            .None => false,
+        }
+    }
+    if agent == "opencode" {
+        return match ptu_str_field(root, "type") {
+            .Some(v) => v == "execute.before",
+            .None => false,
+        }
+    }
+    if agent == "pi" || agent == "omp" {
+        return match ptu_str_field(root, "type") {
+            .Some(v) => v == "tool_call",
             .None => false,
         }
     }
@@ -636,6 +648,29 @@ fn ptu_kiro_canonical(name: str) -> str {
     name.clone()
 }
 
+fn ptu_canonical_pi_tool(name: str) -> str {
+    if name == "bash" { return "Bash".clone() }
+    if name == "read" { return "Read".clone() }
+    if name == "edit" { return "Edit".clone() }
+    if name == "write" { return "Write".clone() }
+    if name == "skill" { return "Skill".clone() }
+    name.clone()
+}
+
+fn ptu_canonical_opencode_tool(name: str) -> str {
+    let own = "context-mode_"
+    let base = if name.starts_with(own) {
+        pt_str_slice(name.clone(), own.len(), name.len())
+    } else {
+        name.clone()
+    }
+    if base == "webfetch" { return "WebFetch".clone() }
+    if base == "read" { return "Read".clone() }
+    if base == "skill" { return "Skill".clone() }
+    if base == "bash" || base == "shell" { return "Bash".clone() }
+    base
+}
+
 fn ptu_decode(agent: str, root: std.json.Cursor) -> PDecoded needs { std.sys.Env, std.sys.Fs } {
     if agent == "claude-code" {
         return ptu_decode_claude_shape("claude-code", root, "mcp__plugin_context-mode_context-mode__", true)
@@ -767,6 +802,38 @@ fn ptu_decode(agent: str, root: std.json.Cursor) -> PDecoded needs { std.sys.Env
             agent_type: Option.None,
         })
     }
+    if agent == "pi" || agent == "omp" {
+        let name = ptu_field_js(root, "toolName")
+        let canonical = ptu_canonical_pi_tool(name.clone())
+        let input = ptu_input_object(root, "input")
+        return .Ok(PEvent {
+            agent: agent.clone(),
+            cwd: ptu_field_js(root, "cwd"),
+            tool_name: name,
+            canonical,
+            input,
+            agent_id: Option.None,
+            agent_type: Option.None,
+        })
+    }
+    if agent == "opencode" {
+        let name = ptu_field_js(root, "tool")
+        let canonical = ptu_canonical_opencode_tool(name.clone())
+        let input = ptu_input_object(root, "args")
+        let agent_id: Option<str> = match ptu_str_field(root, "agentID") {
+            .Some(v) => if v != "" { Option.Some(v) } else { Option.None },
+            .None => Option.None,
+        }
+        return .Ok(PEvent {
+            agent: "opencode",
+            cwd: ptu_field_js(root, "directory"),
+            tool_name: name,
+            canonical,
+            input,
+            agent_id: agent_id.clone(),
+            agent_type: agent_id,
+        })
+    }
     .Err { label: "Error", message: "unknown agent" }
 }
 
@@ -794,6 +861,12 @@ fn ptu_native_shell_has(agent: str, name: str) -> bool {
     }
     if agent == "zcode" {
         return name == "Bash"
+    }
+    if agent == "opencode" {
+        return name == "bash"
+    }
+    if agent == "pi" || agent == "omp" {
+        return name == "bash" || name == "powershell"
     }
     false
 }
@@ -901,6 +974,12 @@ fn ptu_encode(agent: str, d: PDecision) -> Answer {
     if d.kind is .Allow {
         return ptu_allow()
     }
+    if kind is .OpenCode || kind is .Pi {
+        if d.kind is .Deny {
+            return Answer { stdout: ptu_reason_final(d), stderr: "", exit_code: 2u8 }
+        }
+        return ptu_allow()
+    }
     let reason = if d.kind is .Ask { d.reason.clone() } else { ptu_reason_final(d) }
     if kind is .Gemini {
         if d.kind is .Ask {
@@ -942,6 +1021,9 @@ fn ptu_project_source(agent: str) -> str {
     }
     if agent == "vscode" {
         return "arg:workspaceFolder"
+    }
+    if agent == "pi" || agent == "omp" {
+        return "pi:ctx.cwd"
     }
     "spawn-cwd"
 }
