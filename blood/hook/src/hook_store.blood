@@ -1848,7 +1848,7 @@ fn hook_store_job_answer(agent: str, config_dir: str, ev: HookEvent, mut stores:
         .Some(h) => h,
         .None => match hook_open_ref_store(rec.clone()) {
             .Ok(h) => {
-                stores.push(StoreEntry { path: rec.db_path.clone(), handle: h })
+                stores.push(StoreEntry { path: rec.db_path.clone(), handle: h, settled: false })
                 h
             },
             .Err(e) => return hook_store_error_answer_at(agent, config_dir, ev.is_usage, e),

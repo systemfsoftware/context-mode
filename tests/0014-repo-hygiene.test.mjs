@@ -182,12 +182,20 @@ describe("ADR-0015 repo: removed-file gate (allow-list)", () => {
     ".claude/settings.json": "{}", ".claude-plugin/plugin.json": "{}", ".codex-plugin/mcp.json": "{}",
     ".agents/plugins/marketplace.json": "{}",
     "README.md": "x", "CONTRIBUTING.md": "x", "LICENSE": "x", "tsconfig.json": "{}", ".gitignore": "x", ".gitattributes": "x",
+    "AGENTS.md": "x", "CODING_STANDARDS.md": "x", "REVIEW.md": "x",
+    "docs/solutions/best-practices/a.md": "x", ".compound-engineering/config.yaml": "x",
   };
 
   test("allow-list: the whole target tree passes (every allowed class)", () => {
     const r = run(fixture(TARGET_TREE));
     assert.equal(r.status, 0);
     assert.deepEqual(r.lines, ["check-removed: clean"]);
+  });
+
+  test("D-COMPOUND-1: the root AGENTS.md passes; one in a subfolder and a tracked plan fail", () => {
+    const r = run(fixture({ ...TARGET_TREE, "src/core/AGENTS.md": "x", "docs/plans/next.md": "x" }));
+    assert.equal(r.status, 1);
+    assert.deepEqual(r.lines, ["check-removed: still present: src/core/AGENTS.md", OUT + "docs/plans/next.md"]);
   });
 
   test("allow-list: a stray v1 path outside the target tree fails, one line per path", () => {
@@ -2154,7 +2162,7 @@ describe("ADR-0015 repo: README thesis, links and figures (D-README-THESIS-1)", 
       // The step text is its first paragraph; an indented sub-part below it (step 5: Code Mode, D-TIC-README-2) is not counted.
       const sentences = s.split("\n\n")[0].split(". ").length;
       assert.ok(sentences >= 2 && sentences <= 6, `step has ${sentences} sentences: ${s.slice(0, 80)}`);
-      assert.ok(s.includes("](src/") || s.includes("](docs/architecture/adr/") || s.includes("](docs/v2/adr/"), `step has no source or ADR link: ${s.slice(0, 80)}`);
+      assert.ok(s.includes("](src/") || s.includes("](blood/") || s.includes("](docs/architecture/adr/") || s.includes("](docs/v2/adr/"), `step has no source or ADR link: ${s.slice(0, 80)}`);
     }
     const order = ["install", "SessionStart", "PreToolUse", "sandbox", "index", "PostToolUse", "compaction", "context.db", "exit 0"];
     let at = -1;

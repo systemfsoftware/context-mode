@@ -1,0 +1,103 @@
+namespace context_mode_hook
+
+test "read auto memory keeps the fixed order and sorted steering files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cm-am-order-")?
+        defer tmp.close_quiet()
+        let root = tmp.path().clone()
+        let steering = std.path.join(std.path.join(root.clone(), ".kiro"), "steering")
+        std.sys.Fs.make_dir_all(std.path.join(root.clone(), ".github"))?
+        std.sys.Fs.make_dir_all(steering.clone())?
+        std.sys.Fs.make_dir_all(std.path.join(steering.clone(), "not-a-file.md"))?
+        std.sys.Fs.write(std.path.join(root.clone(), "CLAUDE.md"), std.bytes.of_str("claude"))?
+        std.sys.Fs.write(std.path.join(root.clone(), "AGENTS.md"), std.bytes.of_str("# Agents\nmemword"))?
+        std.sys.Fs.write(std.path.join(root.clone(), ".github/copilot-instructions.md"), std.bytes.of_str("copilot"))?
+        std.sys.Fs.write(std.path.join(steering.clone(), "b.md"), std.bytes.of_str("steering b"))?
+        std.sys.Fs.write(std.path.join(steering.clone(), "a.md"), std.bytes.of_str("steering a"))?
+        std.sys.Fs.write(std.path.join(steering.clone(), "c.txt"), std.bytes.of_str("ignored"))?
+        let rows = read_auto_memory(root.clone())
+        assert rows.len() == 5u64
+        assert rows[0u64].label == "CLAUDE.md"
+        assert rows[1u64].label == "AGENTS.md"
+        assert rows[2u64].label == ".github/copilot-instructions.md"
+        assert rows[3u64].label == ".kiro/steering/a.md"
+        assert rows[4u64].label == ".kiro/steering/b.md"
+        assert rows[1u64].text.contains("memword")
+        assert rows[1u64].seq is .None
+        assert rows[1u64].source_id is .None
+    }
+}
+
+test "read auto memory returns no rows for a missing worktree and names memory files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cm-am-miss-")?
+        defer tmp.close_quiet()
+        let root = tmp.path().clone()
+        assert read_auto_memory(std.path.join(root.clone(), "missing")).len() == 0u64
+        std.sys.Fs.write(std.path.join(root.clone(), "AGENTS.md"), std.bytes.of_str("alpha body"))?
+        let rows = read_auto_memory(root.clone())
+        assert rows.len() == 1u64
+        match memory_file_named(rows.clone(), "AGENTS.md") {
+            .Some(r) => assert r.label == "AGENTS.md",
+            .None => assert false,
+        }
+        match memory_file_named(rows.clone(), "memory AGENTS.md") {
+            .Some(r) => assert r.label == "AGENTS.md",
+            .None => assert false,
+        }
+        assert memory_file_named(rows, "CLAUDE.md") is .None
+    }
+}
+
+test "memory chunks and hits use negative source ids and file order" {
+    provide { Sqlite } {
+        let chunks: Vec<MemoryChunk> = [
+            MemoryChunk { file_no: 1i64, label: "AGENTS.md".clone(), ord: 0i64, text: "alpha beta".clone() },
+            MemoryChunk { file_no: 1i64, label: "AGENTS.md".clone(), ord: 1i64, text: "alpha only".clone() },
+            MemoryChunk { file_no: 2i64, label: "CLAUDE.md".clone(), ord: 0i64, text: "gamma delta".clone() },
+            MemoryChunk { file_no: 2i64, label: "CLAUDE.md".clone(), ord: 1i64, text: "alpha same".clone() },
+        ]
+        let hits = memory_hits(chunks.clone(), "alpha beta", 10i64)?
+        assert hits.len() == 3u64
+        // The chunk holding every query word comes first, then file and ord order.
+        assert hits[0u64].source_id == -1i64
+        assert hits[0u64].full
+        assert hits[0u64].ord == 0i64
+        assert hits[0u64].label == "memory AGENTS.md"
+        assert !hits[1u64].full
+        assert hits[1u64].source_id == -1i64
+        assert hits[1u64].ord == 1i64
+        assert hits[2u64].source_id == -2i64
+        assert hits[2u64].ord == 1i64
+        let limited = memory_hits(chunks.clone(), "alpha beta", 1i64)?
+        assert limited.len() == 1u64
+        assert limited[0u64].source_id == -1i64
+        let none = memory_hits(chunks.clone(), "unmatched", 5i64)?
+        assert none.len() == 0u64
+        let empty: Vec<MemoryChunk> = []
+        assert memory_hits(empty, "alpha", 5i64)?.len() == 0u64
+    }
+}
+
+test "memory chunks split one file with ascending ord" {
+    let rows: Vec<TimelineRow> = [
+        TimelineRow {
+            origin: .Memory,
+            ts: 1000i64,
+            seq: .None,
+            source_id: .None,
+            path: .Some("AGENTS.md".clone()),
+            label: "AGENTS.md".clone(),
+            text: "# Head\n\nfirst paragraph\n\nsecond paragraph\n",
+        },
+    ]
+    let chunks = memory_chunks(rows)
+    assert chunks.len() >= 1u64
+    let i: u64 = 0u64
+    while i < chunks.len() {
+        assert chunks[i].file_no == 1i64
+        assert chunks[i].label == "AGENTS.md"
+        assert chunks[i].ord == i.to_i64()
+        i += 1u64
+    }
+}

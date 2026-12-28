@@ -1,0 +1,216 @@
+namespace context_mode_hook
+
+// Port of src/core/index/auto-memory.ts. Project memory / instruction files per host, relative
+// to the worktree root (format facts of the hosts, not tunables; same rule as .gitignore in
+// walk.ts). Every agent reads all of them. Order = the order rows are returned.
+
+const AM_MEMORY_LABEL_PREFIX: str = "memory "
+const AM_SNIPPET_MAX_BYTES: i64 = 800i64
+const AM_FILES: [str; 7] = [
+    "CLAUDE.md",
+    "CLAUDE.local.md",
+    ".claude/CLAUDE.md",
+    "AGENTS.md",
+    "GEMINI.md",
+    "QWEN.md",
+    ".github/copilot-instructions.md",
+]
+const AM_STEERING: str = ".kiro/steering"
+const AM_MD: str = ".md"
+
+pub struct MemoryChunk {
+    pub file_no: i64
+    pub label: str
+    pub ord: i64
+    pub text: str
+}
+
+fn am_utf16_units(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        if d.c >= 0x10000u32 {
+            let v = d.c - 0x10000u32
+            out.push(0xd800u32 + (v >> 10u32))
+            out.push(0xdc00u32 + (v & 0x3ffu32))
+        } else {
+            let c: u32 = d.c
+            out.push(c)
+        }
+        i += d.len
+    }
+    out
+}
+
+fn am_utf16_cmp(a: str, b: str) -> std.Ordering {
+    let ua = am_utf16_units(a)
+    let ub = am_utf16_units(b)
+    let n = if ua.len() < ub.len() { ua.len() } else { ub.len() }
+    let i: u64 = 0u64
+    while i < n {
+        if ua[i] < ub[i] { return .Less }
+        if ua[i] > ub[i] { return .Greater }
+        i += 1u64
+    }
+    ua.len().cmp(ub.len())
+}
+
+fn am_push_file(worktree: str, rel: str, mut rows: Vec<TimelineRow>) needs { std.sys.Fs } {
+    let path = std.path.join(worktree, rel)
+    // isInside is false for a missing path and for a symlink that points out of the worktree.
+    if !idx_is_inside(worktree, path) {
+        return
+    }
+    let st = match stat_follow(path) {
+        .Some(v) => v,
+        .None => return,
+    }
+    if !(st.kind is .File) {
+        return
+    }
+    let text = match pt_read_text_lossy(path) {
+        .Some(v) => v,
+        .None => return,
+    }
+    rows.push(TimelineRow {
+        origin: .Memory,
+        ts: st.modified.ns / 1_000_000i64,
+        seq: .None,
+        source_id: .None,
+        path: .Some(path),
+        label: rel.clone(),
+        text,
+    })
+}
+
+/// One row per memory file inside this worktree, for every agent. A file that is missing,
+/// unreadable, or whose realpath leaves the worktree gives no row; this never throws.
+pub fn read_auto_memory(worktree: str) -> Vec<TimelineRow> needs { std.sys.Fs } {
+    let rows: Vec<TimelineRow> = []
+    let i: u64 = 0u64
+    while i < 7u64 {
+        am_push_file(worktree, AM_FILES[i], mut rows)
+        i += 1u64
+    }
+    let steering_dir = std.path.join(worktree, AM_STEERING)
+    let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { std.sys.Fs.list(steering_dir)? }
+    let entries = match listed {
+        .Ok(v) => v,
+        .Err(_) => return rows,
+    }
+    let names: Vec<str> = []
+    let ei: u64 = 0u64
+    while ei < entries.len() {
+        let name = entries[ei].name.clone()
+        if name.ends_with(AM_MD) {
+            names.push(name)
+        }
+        ei += 1u64
+    }
+    names.sort_by { (a: str, b: str) -> std.Ordering => am_utf16_cmp(a, b) }
+    let ni: u64 = 0u64
+    while ni < names.len() {
+        let rel = "${AM_STEERING}/${names[ni]}"
+        am_push_file(worktree, rel, mut rows)
+        ni += 1u64
+    }
+    rows
+}
+
+/// D-MEMORY-SOURCE-1: the memory file a `source` value names: its label (either slash form) or
+/// the label as a hit shows it ("memory AGENTS.md"). No such file -> None.
+pub fn memory_file_named(rows: Vec<TimelineRow>, value: str) -> Option<TimelineRow> {
+    let v: str = if value.contains("\\") {
+        std.text.replace(value, "\\", "/")
+    } else {
+        value.clone()
+    }
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let r = rows[i]
+        if r.label == v || "${AM_MEMORY_LABEL_PREFIX}${r.label}" == v {
+            return .Some(r.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// A memory chunk, ready to rank.
+pub fn memory_chunks(rows: Vec<TimelineRow>) -> Vec<MemoryChunk> {
+    let out: Vec<MemoryChunk> = []
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let r = rows[i]
+        let chunks = chunk_text(r.text, "md", MAX_CHUNK_BYTES)
+        let ci: u64 = 0u64
+        while ci < chunks.len() {
+            let c = chunks[ci]
+            out.push(MemoryChunk {
+                file_no: i.to_i64() + 1i64,
+                label: r.label.clone(),
+                ord: c.ord,
+                text: c.text.clone(),
+            })
+            ci += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Memory chunks that match `q`, best first, scored by the store's BM25 in a private in-memory
+/// FTS. `full` = the chunk holds every query word. Memory hits have sourceId = -fileNo.
+pub fn memory_hits(chunks: Vec<MemoryChunk>, q: str, limit: i64) -> Result<Vec<Hit>, StoreError> needs { Sqlite } {
+    let out: Vec<Hit> = []
+    if chunks.len() == 0u64 {
+        return .Ok(out)
+    }
+    let texts: Vec<str> = []
+    let ti: u64 = 0u64
+    while ti < chunks.len() {
+        texts.push(chunks[ti].text.clone())
+        ti += 1u64
+    }
+    let any = rank_texts(texts, q, .Any)?
+    let all = rank_texts(texts, q, .All)?
+    let order: Vec<u64> = []
+    let oi: u64 = 0u64
+    while oi < chunks.len() {
+        if any[oi] > 0.0f64 { order.push(oi) }
+        oi += 1u64
+    }
+    order.sort_by { (a: u64, b: u64) -> std.Ordering => {
+        let fa = all[a] > 0.0f64
+        let fb = all[b] > 0.0f64
+        if fa != fb { return if fa { .Less } else { .Greater } }
+        if any[a] != any[b] { return if any[a] > any[b] { .Less } else { .Greater } }
+        if chunks[a].file_no != chunks[b].file_no { return chunks[a].file_no.cmp(chunks[b].file_no) }
+        if chunks[a].ord != chunks[b].ord { return chunks[a].ord.cmp(chunks[b].ord) }
+        a.cmp(b)
+    } }
+    let n: u64 = if limit <= 0i64 {
+        0u64
+    } else if limit.to_u64() > order.len() {
+        order.len()
+    } else {
+        limit.to_u64()
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let idx = order[i]
+        let c = chunks[idx]
+        out.push(Hit {
+            source_id: 0i64 - c.file_no,
+            label: "${AM_MEMORY_LABEL_PREFIX}${c.label}",
+            ord: c.ord,
+            snippet: highlight(c.text, q, AM_SNIPPET_MAX_BYTES),
+            score: any[idx],
+            full: all[idx] > 0.0f64,
+        })
+        i += 1u64
+    }
+    .Ok(out)
+}
