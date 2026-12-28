@@ -25,7 +25,7 @@ import { ctxUpgrade } from "../src/core/tools/upgrade.ts";
 import { installExitGuard } from "../src/core/lifecycle/exit.ts";
 import { INSTRUCTIONS } from "../src/entries/server.ts";
 import { AGENT_IDS } from "../src/core/contracts/agents.ts";
-import piExtension from "../src/entries/pi.ts";
+import piExtension, { toolZodSchema } from "../src/entries/pi.ts";
 import * as opencodePlugin from "../src/entries/opencode.ts";
 import { spawnBundle } from "../e2e/harness/mcp-client.mjs";
 
@@ -227,10 +227,8 @@ describe("ADR-0007 call shape on every host", () => {
       const call = exampleOf(surface.description);
       assert.ok(call.startsWith(surface.name + "(") && call.endsWith(")"), call);
       const args = vm.runInNewContext("(" + call.slice(surface.name.length + 1, -1) + ")");
-      if (built !== undefined) {
-        const parsed = built.schema.safeParse(args);
-        assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
-      }
+      const parsed = (built?.schema ?? toolZodSchema(surface)).safeParse(args);
+      assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
     });
 
     test(`${surface.name}: description names the required fields`, () => {
