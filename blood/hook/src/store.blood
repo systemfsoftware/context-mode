@@ -1047,25 +1047,37 @@ pub fn store_cleanup_project(store: u64, config_dir: str, project_key: str) -> R
     }
 }
 
-fn store_last_access(db: u64) -> Result<i64, StoreError> needs { Sqlite } {
-    let stmt = db_prepare(db, "SELECT MAX(COALESCE((SELECT MAX(accessed_ts) FROM sources), 0), COALESCE((SELECT MAX(created_at) FROM events), 0))")?
+fn store_last_access(db: u64, db_path: str) -> Result<Option<i64>, StoreError> needs { Sqlite, std.sys.Fs } {
+    let stmt = db_prepare(db, "SELECT (SELECT COUNT(*) FROM sources), (SELECT COUNT(*) FROM events), MAX(COALESCE((SELECT MAX(accessed_ts) FROM sources), 0), COALESCE((SELECT MAX(created_at) FROM events), 0))")?
     let rc = Sqlite.step(stmt)
     if rc != SQLITE_ROW {
         let err = sqlite_error(db, rc)
         stmt_finalize(stmt)
         return .Err(err)
     }
-    let value = Sqlite.column_int64(stmt, 0i32)
+    let sources = Sqlite.column_int64(stmt, 0i32)
+    let events = Sqlite.column_int64(stmt, 1i32)
+    let value = Sqlite.column_int64(stmt, 2i32)
     let frc = Sqlite.finalize(stmt)
     if frc != 0i32 { return .Err(sqlite_error(db, frc)) }
-    .Ok(value)
+    if sources == 0i64 && events == 0i64 {
+        let st: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(db_path))
+        match st {
+            .Ok(meta) => return .Ok(.Some(meta.modified.ns / 1_000_000i64)),
+            .Err(_) => return .Ok(.None),
+        }
+    }
+    .Ok(.Some(value))
 }
 
-fn sweep_one_tx(db: u64, config_dir: str, project_key: str, cutoff: i64) -> Result<bool, StoreError> needs { Sqlite, std.sys.Fs, ShimSafe } {
+fn sweep_one_tx(db: u64, db_path: str, config_dir: str, project_key: str, cutoff: i64) -> Result<bool, StoreError> needs { Sqlite, std.sys.Fs, ShimSafe } {
     if store_list_live_owners(config_dir, project_key).len() != 0u64 {
         return .Ok(false)
     }
-    let access = store_last_access(db)?
+    let access = match store_last_access(db, db_path)? {
+        .Some(v) => v,
+        .None => return .Ok(false),
+    }
     .Ok(access < cutoff)
 }
 
@@ -1079,7 +1091,7 @@ fn sweep_one_project(db_path: str, config_dir: str, project_key: str, cutoff: i6
             return .Err(e)
         },
     }
-    let inner = sweep_one_tx(db, config_dir.clone(), project_key.clone(), cutoff)
+    let inner = sweep_one_tx(db, db_path.clone(), config_dir.clone(), project_key.clone(), cutoff)
     let result = match inner {
         .Ok(dead) => match db_exec(db, "COMMIT") {
             .Ok(_) => .Ok(dead),

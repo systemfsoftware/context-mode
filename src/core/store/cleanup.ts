@@ -2,7 +2,7 @@
 // cleanupProject: row retention + size cap inside the open project's own DB.
 // sweepDeadProjects: whole-project delete; the live-PID check and the delete decision run in one
 // BEGIN IMMEDIATE (#880 race class). Never on a timer: the caller runs both once (D-M1-11).
-import { existsSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
@@ -88,8 +88,19 @@ function openForSweep(dbPath: string, projectKey: string): DbHandle {
   return { raw, projectKey, path: dbPath };
 }
 
-// D-M1-11: last access = MAX(sources.accessed_ts, events.created_at); an empty project = 0.
-function lastAccess(raw: DatabaseSync): number {
+// D-M1-11: last access = MAX(sources.accessed_ts, events.created_at); an empty project takes
+// context.db's mtime, or undefined when that time cannot be read (keep the project).
+function lastAccess(raw: DatabaseSync, dbPath: string): number | undefined {
+  const counts = raw
+    .prepare("SELECT (SELECT COUNT(*) FROM sources) AS sources, (SELECT COUNT(*) FROM events) AS events")
+    .get() as { sources: number; events: number };
+  if (Number(counts.sources) === 0 && Number(counts.events) === 0) {
+    try {
+      return statSync(dbPath).mtimeMs;
+    } catch {
+      return undefined;
+    }
+  }
   const row = raw
     .prepare(
       "SELECT MAX(COALESCE((SELECT MAX(accessed_ts) FROM sources), 0), COALESCE((SELECT MAX(created_at) FROM events), 0)) AS t",
@@ -106,7 +117,11 @@ function sweepOne(configDir: string, projectKey: string, cutoff: number): boolea
   const db = openForSweep(join(dir, DB_FILE_NAME), projectKey);
   let dead: boolean;
   try {
-    dead = withWrite(db, (h) => listLiveOwners(configDir, projectKey).length === 0 && lastAccess(h.raw) < cutoff);
+    dead = withWrite(db, (h) => {
+      if (listLiveOwners(configDir, projectKey).length > 0) return false;
+      const access = lastAccess(h.raw, h.path);
+      return access !== undefined && access < cutoff;
+    });
   } finally {
     closeDb(db);
   }
