@@ -343,15 +343,6 @@ describe("ADR-0018: contracts (concurrent)", { concurrency: CONC }, () => {
       assert.equal(C.RESUME_EMPTY_LINE, "ctx_resume: no journal rows for this session yet.");
     });
 
-    test("[M4] ctx_stats reply text is the impl/06 §5 text", () => {
-      assert.equal(C.STATS_UNKNOWN_FIELD_LINE, "ctx_stats: unknown field — this tool takes no arguments.");
-      assert.equal(C.STATS_SUMMARY(81.2, 40), "ctx_stats: 81.2% kept out all-time, 40% this session.");
-      assert.deepEqual([...C.STATS_COLUMNS], ["Scope", "Produced", "Returned", "Saved", "Reduction %"]);
-      assert.ok(Object.isFrozen(C.STATS_COLUMNS));
-      assert.equal(C.STATS_NO_DATA, "no data — no tool calls recorded yet");
-      assert.equal(C.PERCENT_SCALE, 100); // reduction_pct = saved / max(1, produced) * 100
-    });
-
     test("[M4] DECAY_SCALE undoes the x1000 of DECAY_X1000 (impl/06 §2 step 6)", () => {
       assert.equal(C.DECAY_SCALE, 1000);
       assert.equal(C.DECAY_X1000[0], C.DECAY_SCALE);
@@ -369,7 +360,7 @@ describe("ADR-0018: contracts (concurrent)", { concurrency: CONC }, () => {
     test("[M4] types.ts declares the impl/06 compaction and tool input types", () => {
       const src = readFileSync(join(SRC, "types.ts"), "utf8");
       for (const name of ["export type CandidateSection", "export interface Candidate {", "export interface ScoredCandidate extends Candidate",
-        "export interface CtxResumeInput", "export interface CtxStatsInput"]) {
+        "export interface CtxResumeInput"]) {
         assert.ok(src.includes(name), name);
       }
       for (const s of ['"last_request"', '"open_errors"', '"changed_files"', '"earlier_requests"', '"indexed_sources"']) assert.ok(src.includes(s), s);
@@ -378,7 +369,7 @@ describe("ADR-0018: contracts (concurrent)", { concurrency: CONC }, () => {
 
     // impl/06: "This module owns none of its own constants" -> the no-literal-number lint covers every M4 file.
     const M4_FILES = ["compaction/candidates.ts", "compaction/score.ts", "compaction/render.ts", "tools/resume.ts",
-      "tools/stats.ts", "hooks/decision.ts"].map((f) => join(SRC, "..", f));
+      "hooks/decision.ts"].map((f) => join(SRC, "..", f));
     test("[M4] no-literal-number lint on M4 files (only 0 and 1)", () => {
       for (const f of M4_FILES.filter((p) => existsSync(p))) {
         assert.deepEqual(numberLiterals(readFileSync(f, "utf8")), [], `${f}: use a constants.ts name`);

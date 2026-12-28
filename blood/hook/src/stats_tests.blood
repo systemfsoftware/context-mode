@@ -1,0 +1,247 @@
+namespace context_mode_hook
+
+fn st_test_cleanup(dir: str) needs { std.sys.Fs } {
+    let _: () = try {
+        std.sys.Fs.remove_tree(dir)?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
+fn st_test_folder(dbp: str, dir: str, agent: str) -> IdxProject {
+    IdxProject {
+        worktree: "/wt/test".clone(),
+        common_dir: .None,
+        project_key: "testkey".clone(),
+        config_dir: dir.clone(),
+        project_dir: dir.clone(),
+        db_path: dbp.clone(),
+        containment_root: "/wt/test".clone(),
+        agent: agent.clone(),
+    }
+}
+
+fn st_test_event(
+    store: u64,
+    session: str,
+    agent: str,
+    kind: str,
+    tool: str,
+    subagent: str,
+    produced: i64,
+    returned: i64,
+    ts: i64,
+    turn: i64,
+) -> Result<(), StoreError> needs { Sqlite } {
+    let row = JournalRow {
+        session_id: session.clone(),
+        worktree: "/wt/test".clone(),
+        agent: agent.clone(),
+        kind: kind.clone(),
+        tool: tool.clone(),
+        key: .None,
+        path: .None,
+        ok: 1i64,
+        bytes: produced,
+        body: "".clone(),
+        turn,
+        sandbox_bytes: produced,
+        returned_bytes: returned,
+        created_ms: ts,
+        call_id: .None,
+    }
+    let seq = store_append_call(store, row)?
+    if subagent != "" {
+        db_exec(store, "UPDATE events SET subagent = '${subagent}' WHERE seq = ${seq}")?
+    }
+    .Ok(())
+}
+
+fn st_test_source(
+    store: u64,
+    session: str,
+    agent: str,
+    label: str,
+    total_bytes: u64,
+    chunks: u64,
+    ts: i64,
+) -> Result<(), StoreError> needs { Sqlite } {
+    let parts: Vec<StoreChunk> = []
+    let per = total_bytes / chunks
+    let left = total_bytes % chunks
+    let i: u64 = 0u64
+    while i < chunks {
+        let size = if i == chunks - 1u64 { per + left } else { per }
+        parts.push(StoreChunk { ord: i.to_i64(), body: std.text.repeat("x", size), title: "" })
+        i += 1u64
+    }
+    let _ = store_index_text(store, session.clone(), "/wt/test".clone(), agent.clone(), "content".clone(), label.clone(), ts, parts)?
+    .Ok(())
+}
+
+fn st_test_remove(path: str) needs { ShimSafe } {
+    let bytes = std.bytes.of_str(path)
+    let _ = ShimSafe.unlink(bytes.view_of())
+}
+
+test "empty store prints the frozen empty report for module and folder callers" {
+    provide { Sqlite, std.sys.Host, ShimSafe } {
+        let dir = std.r#test.TempDir.with_prefix("ctx-stats-empty")?.keep()
+        let dbp = std.path.join(dir.clone(), "context.db")
+        let store = open_store(dbp.clone())?
+        let a = stats_report(store, "sess", st_test_folder(dbp.clone(), dir.clone(), "claude-code"))?
+        let b = stats_report(store, "sess", st_test_folder(dbp.clone(), dir.clone(), "claude-code"))?
+        assert a == b
+        assert a.contains("ctx_stats: 0% kept out all-time, 0% this session.")
+        assert a.contains("```text\ncontext-mode stats\n────────────────────────────────────────────────────────────────────────────────")
+        assert a.contains("no data — no tool calls recorded yet")
+        assert a.contains("Ready. Your savings show up here after the first tool call.")
+        assert a.contains("Large outputs from ctx_execute, ctx_batch and ctx_index stay in the")
+        assert a.contains("sandbox, and only the short answer goes to the chat.")
+        assert a.contains("| Scope | Produced | Returned | Saved | Reduction % |")
+        assert a.contains("| session | 0 B | 0 B | 0 B | no data — no tool calls recorded yet |")
+        assert a.contains("| project | 0 B | 0 B | 0 B | no data — no tool calls recorded yet |")
+        assert a.contains("| all-time | 0 B | 0 B | 0 B | no data — no tool calls recorded yet |")
+        assert a.contains("| agent claude-code | 0 B | 0 B | 0 B | no data — no tool calls recorded yet |")
+        close_store(store)
+        st_test_cleanup(dir)
+    }
+}
+
+test "report counts each call once, keeps subagents under their host and leaves ctx_stats out" {
+    provide { Sqlite, std.sys.Host, ShimSafe } {
+        let dir = std.r#test.TempDir.with_prefix("ctx-stats-report")?.keep()
+        let dbp = std.path.join(dir.clone(), "context.db")
+        let store = open_store(dbp.clone())?
+        let t0 = 1_767_225_600_000i64
+        st_test_event(store, "s1", "claude-code", "cmd", "ctx_execute", "", 10000i64, 1000i64, t0, 1i64)?
+        st_test_event(store, "s1", "claude-code", "cmd", "ctx_search", "", 500i64, 4000i64, t0 + 3_600_000i64, 2i64)?
+        st_test_event(store, "s1", "claude-code", "cmd", "ctx_stats", "", 999999i64, 1i64, t0 + 7_200_000i64, 3i64)?
+        st_test_event(store, "s1", "claude-code", "cost", "ctx_execute", "", 777777i64, 1i64, t0 + 10_800_000i64, 4i64)?
+        st_test_event(store, "s2", "claude-code", "cmd", "Bash", "", 5000i64, 1000i64, t0 + 5000i64, 1i64)?
+        st_test_event(store, "s2", "claude-code", "index", "ctx_execute", "Explore", 2000i64, 500i64, t0 + 6000i64, 2i64)?
+        st_test_event(store, "s3", "codex", "cmd", "Read", "", 3000i64, 3000i64, t0 + 7000i64, 1i64)?
+        st_test_source(store, "s1", "claude-code", "run.mjs:abc", 20000u64, 1u64, t0 + 8000i64)?
+        st_test_source(store, "s2", "claude-code", "src/a.ts", 5000u64, 2u64, t0 + 9000i64)?
+
+        let report = stats_report(store, "s1", st_test_folder(dbp.clone(), dir.clone(), "claude-code"))?
+        assert report.contains("ctx_stats: 53.7% kept out all-time, 52.4% this session.")
+        assert report.contains("This session · 2 calls · 2h 00m active")
+        assert report.contains("  10.3 KB became 4.9 KB: 5.4 KB kept out (52.4%)")
+        assert report.contains("Project hooks: 2 large outputs kept out · 1 sent to the sandbox, 1 cut down")
+        assert report.contains("2 sources · 3 chunks · 24.4 KB · 1 ctx_search call")
+        assert report.contains("| session | 10500 B | 5000 B | 5500 B | 52.4 |")
+        assert report.contains("| project | 20500 B | 9500 B | 11000 B | 53.7 |")
+        assert report.contains("| all-time | 20500 B | 9500 B | 11000 B | 53.7 |")
+        assert report.contains("| agent claude-code | 17500 B | 6500 B | 11000 B | 62.9 |")
+        assert report.contains("| agent claude-code/Explore | 2000 B | 500 B | 1500 B | 75 |")
+        assert report.contains("| agent codex | 3000 B | 3000 B | 0 B | 0 |")
+        assert report.contains("  Explore")
+        assert report.contains("https://contextmode.ai/?utm_source=ctx_stats&utm_medium=stats&utm_content=footer")
+        assert report.contains("github.com/mksglu/context-mode")
+        assert report.contains("ctx_index + ctx_search") == false
+        close_store(store)
+
+        // Only ctx_stats and cost rows: the project has no calls, so the empty report shows.
+        let dir2 = std.r#test.TempDir.with_prefix("ctx-stats-excluded")?.keep()
+        let dbp2 = std.path.join(dir2.clone(), "context.db")
+        let store2 = open_store(dbp2)?
+        st_test_event(store2, "s1", "claude-code", "cmd", "ctx_stats", "", 1000i64, 10i64, t0, 1i64)?
+        st_test_event(store2, "s1", "claude-code", "cost", "ctx_execute", "", 2000i64, 20i64, t0, 2i64)?
+        let empty = stats_report(store2, "s1", st_test_folder(dbp2.clone(), dir2.clone(), "claude-code"))?
+        assert empty.contains("Ready. Your savings show up here after the first tool call.")
+        close_store(store2)
+        st_test_cleanup(dir2)
+        st_test_cleanup(dir)
+    }
+}
+
+test "calling host with no rows gets an empty row and labels keep wide characters aligned" {
+    provide { Sqlite, std.sys.Host, ShimSafe } {
+        let dir = std.r#test.TempDir.with_prefix("ctx-stats-agent")?.keep()
+        let dbp = std.path.join(dir.clone(), "context.db")
+        let store = open_store(dbp.clone())?
+        let t0 = 1_767_225_600_000i64
+        st_test_event(store, "s1", "codex", "index", "very_long_tool_日本語_name_extra", "", 9000i64, 3000i64, t0, 1i64)?
+        let report = stats_report(store, "s1", st_test_folder(dbp.clone(), dir.clone(), "claude-code"))?
+        assert report.contains("| agent claude-code | 0 B | 0 B | 0 B | no data — no tool calls recorded yet |")
+        assert report.contains("By agent (this project)")
+        assert report.contains("hook very_long_tool…")
+        assert !report.contains("very_long_tool_日本語_name_extra")
+        assert report.contains("| agent codex | 9000 B | 3000 B | 6000 B | 66.7 |")
+        close_store(store)
+        st_test_cleanup(dir)
+    }
+}
+
+test "formatting helpers round and clip like the server report" {
+    assert st_bytes(0.0f64) == "0 B"
+    assert st_bytes(1023.0f64) == "1,023 B"
+    assert st_bytes(1024.0f64) == "1.0 KB"
+    assert st_bytes(10500.0f64) == "10.3 KB"
+    assert st_bytes(10_000_000_000.0f64) == "9.3 GB"
+    assert st_span(0.0f64) == "<1m"
+    assert st_span(59_999.0f64) == "<1m"
+    assert st_span(3_600_000.0f64) == "1h 00m"
+    assert st_span(90_000_000.0f64) == "1d 1h"
+    assert st_label("abc") == "abc                  "
+    let wide = "日本語のツール名がとても長い場合追加テスト"
+    let clipped = st_label(wide)
+    assert clipped.starts_with("日本語のツール名がとても長い場合追加テ")
+    assert !clipped.contains("スト")
+    assert clipped.contains("…")
+    assert clipped.ends_with(" ")
+    assert st_bar(0.0f64, 10.0f64, 4u64, "█", "░") == "░░░░"
+    assert st_bar(10.0f64, 10.0f64, 4u64, "█", "░") == "████"
+    assert st_bar(1.0f64, 1000.0f64, 4u64, "█", "░") == "█░░░"
+    assert st_window_line(200_000.0f64 * 4.0f64) == "  about 200K tokens kept out, 1.0 times a 200K window"
+
+    let named: Vec<STNamed> = []
+    named.push(STNamed { name: "ctx_index".clone(), t: STTotals { calls: 1.0f64, produced: 1000.0f64, returned: 300.0f64, saved: 700.0f64 } })
+    named.push(STNamed { name: "ctx_search".clone(), t: STTotals { calls: 2.0f64, produced: 100.0f64, returned: 500.0f64, saved: 0.0f64 } })
+    let joined = st_tool_rows(named.clone())
+    assert joined.len() == 1u64
+    assert joined[0u64].name == "ctx_index + search"
+    assert joined[0u64].t.calls == 3.0f64
+    assert joined[0u64].t.saved == 300.0f64
+
+    let many: Vec<STNamed> = []
+    let i: u64 = 0u64
+    while i < 13u64 {
+        many.push(STNamed { name: "tool-${i}", t: STTotals { calls: 1.0f64, produced: 1000.0f64 + i.to_f64() * 100.0f64, returned: 100.0f64, saved: 900.0f64 + i.to_f64() * 100.0f64 } })
+        i += 1u64
+    }
+    many.push(STNamed { name: "zero-a".clone(), t: STTotals { calls: 1.0f64, produced: 50.0f64, returned: 50.0f64, saved: 0.0f64 } })
+    many.push(STNamed { name: "zero-b".clone(), t: STTotals { calls: 1.0f64, produced: 0.0f64, returned: 0.0f64, saved: 0.0f64 } })
+    let folded = st_tool_rows(many)
+    assert folded.len() == 12u64
+    assert folded[11u64].name == "other (4 tools)"
+    assert folded[11u64].t.calls == 4.0f64
+}
+
+test "stats_report refuses a store whose context.db disappeared" {
+    provide { Sqlite, std.sys.Host, ShimSafe } {
+        let dir = std.r#test.TempDir.with_prefix("ctx-stats-gone")?.keep()
+        let dbp = std.path.join(dir.clone(), "context.db")
+        let store = open_store(dbp.clone())?
+        st_test_event(store, "s1", "claude-code", "cmd", "ctx_execute", "", 1000i64, 100i64, 1_767_225_600_000i64, 1i64)?
+        st_test_remove(dbp.clone())
+        // Leave the sibling behind so the check cannot depend on a clean WAL state.
+        let _ = try {
+            std.sys.Fs.write("${dbp}-wal".clone(), std.bytes.of_str(""))?
+        } catch {
+            std.sys.IoError { .. } => ()
+        }
+        let r = stats_report(store, "s1", st_test_folder(dbp.clone(), dir.clone(), "claude-code"))
+        match r {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert e.kind is .DbGone
+                assert e.message.contains("context.db is gone")
+            },
+        }
+        assert !pt_exists(dbp)
+        close_store(store)
+        st_test_cleanup(dir)
+    }
+}

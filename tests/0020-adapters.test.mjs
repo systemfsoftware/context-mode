@@ -24,6 +24,7 @@ import { existsSync, readFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { callBinaryHook } from "./_lib/binary-tools.mjs";
 import { HOOK_TIMEOUT_MS, RECALL_BUDGET_BYTES, RESUME_CAP, STATE_BUDGET } from "../src/core/contracts/constants.ts";
 import * as __m0 from "../src/adapters/codex.ts";
 import * as __m1 from "../src/adapters/copilot-cli.ts";
@@ -569,7 +570,13 @@ describe("ADR-0020 adapters", () => {
       try {
         spawnSync("git", ["init", "-q", dir]);
         const env = { PATH: process.env.PATH, HOME: dir, USERPROFILE: dir, CLAUDE_PROJECT_DIR: dir };
-        return spawnSync(process.execPath, [HOOK_ENTRY, ...args], { input: JSON.stringify({ ...payload, cwd: dir }), encoding: "utf8", env, cwd: dir });
+        const full = { ...payload, cwd: dir };
+        if (payload.hook_event_name === "SessionStart" || payload.hook_event_name === "UserPromptSubmit") {
+          const agent = args[args.indexOf("--agent") + 1];
+          const r = callBinaryHook(agent, full, { env, cwd: dir });
+          return { status: r.exitCode, stdout: r.stdout, stderr: r.stderr };
+        }
+        return spawnSync(process.execPath, [HOOK_ENTRY, ...args], { input: JSON.stringify(full), encoding: "utf8", env, cwd: dir });
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
