@@ -248,7 +248,7 @@ fn hf_percent_decode_path(path: str) -> Option<str> {
             let h = match hi { .Some(v) => v, .None => return .None }
             let l = match lo { .Some(v) => v, .None => return .None }
             let dec = (h << 4u8) | l
-            if dec == '/' {
+            if dec == '/' || dec == 0u8 {
                 return .None
             }
             out.push_byte(dec)

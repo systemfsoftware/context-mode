@@ -593,7 +593,7 @@ fn handle_tools_call(
     forward: Vec<str>,
     state: Vec<str>,
     mut asks: Vec<PendingAsk>,
-    mut next_ask_id: Vec<u64>
+    mut next_host_id: Vec<u64>
 ) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     let bytes = std.bytes.of_str(params_raw.clone())
     let c = std.json.Cursor.new(bytes.view_of())
@@ -607,9 +607,7 @@ fn handle_tools_call(
     }
     if tool_dispatch_owns(name.clone()) {
         if legacy_vscode_needs_roots_ask(agent.clone(), forward.clone(), state.clone()) {
-            let n = next_ask_id[0]
-            let _ = std.mem.replace(mut next_ask_id[0], n + 1u64)
-            let ask_id = "${n}"
+            let ask_id = host_next_id(mut next_host_id)
             write_json_line(lock, "{\"jsonrpc\":\"2.0\",\"id\":$ask_id,\"method\":\"roots/list\"}")
             let deadline = std.time.wall_ns() + HOST_ROOTS_TIMEOUT_NS
             asks.push(PendingAsk { ask_id: ask_id.clone(), call_id: id_raw.clone(), tool_name: name.clone(), params_raw: params_raw.clone(), deadline_ns: deadline })
@@ -768,6 +766,12 @@ fn route_host_response(
     }
 }
 
+fn host_next_id(mut next_host_id: Vec<u64>) -> str {
+    let n = next_host_id[0]
+    let _ = std.mem.replace(mut next_host_id[0], n + 1u64)
+    "${n}"
+}
+
 fn host_handle_child_request(
     line_text: str,
     lock: Shared<Mutex<u64>>,
@@ -778,9 +782,7 @@ fn host_handle_child_request(
     let c = std.json.Cursor.new(bytes.view_of())
     match raw_field(c, "id") {
         .Some(child_id) => {
-            let n = next_host_id[0]
-            let _ = std.mem.replace(mut next_host_id[0], n + 1u64)
-            let host_id = "${n}"
+            let host_id = host_next_id(mut next_host_id)
             child_reqs.push(ChildHostReq { host_id: host_id.clone(), child_id: child_id.clone() })
             let rewritten = host_rewrite_id(line_text, host_id)
             write_json_line(lock, rewritten)
