@@ -110,6 +110,37 @@ fn pid_alive(pid: u64) -> bool needs { std.sys.Process } {
     r
 }
 
+fn stop_pid(pid: u64) needs { std.sys.Process } {
+    let _: () = try {
+        std.sys.Process.kill(pid, std.os.SIGTERM)?
+    } catch {
+        std.os.Errno { .. } => ()
+    }
+}
+
+fn wait_for_line(move run: Run, limit_ms: u64) -> Option<Run> needs { std.sys.Process, ProcHost, std.sys.Clock } {
+    let started = std.perf.now_ns()
+    let limit_ns = limit_ms * 1_000_000u64
+    loop (current: Run = move run) {
+        let text = std.text.from_utf8_lossy(current.stdout.view_of())
+        if std.text.contains(text, "\n") {
+            break .Some(current)
+        }
+        if std.perf.now_ns() - started > limit_ns {
+            current.stop(KillReason.Cancel)
+            let _res = drive(move current, 5000u64)
+            break .None
+        }
+        match current.poll() {
+            .Done(_) => break .None,
+            .Running(next) => {
+                std.time.sleep(std.time.millis(1))
+                continue(next)
+            }
+        }
+    }
+}
+
 test "cap bytes plain and multibyte" {
     let r = cap_bytes("hello", 100u64)
     assert r.text == "hello"
@@ -387,8 +418,12 @@ test "run drain cap holds a continuously writing background" {
 
 test "run stop kills the group after grace when SIGTERM is ignored" {
     provide { std.sys.Host, std.os.Libc, ProcHost } {
-        let run = start_sh("printf '%s\\n' $$$$; trap '' TERM; while :; do sleep 1; done", 30_000u64, .None, Vec.new<str>())
-        std.time.sleep(std.time.millis(80))
+        let run = start_sh("trap '' TERM; printf '%s\\n' $$$$; while :; do sleep 1; done", 30_000u64, .None, Vec.new<str>())
+        let ready = wait_for_line(move run, 5000u64)
+        let Some(run) = ready else {
+            assert false
+            return
+        }
         run.stop(KillReason.Cancel)
         let started = std.perf.now_ns()
         let res = drive(move run, 10_000u64)
@@ -408,7 +443,11 @@ test "run stop kills the group after grace when SIGTERM is ignored" {
 test "run stop kills a grandchild in the group" {
     provide { std.sys.Host, std.os.Libc, ProcHost } {
         let run = start_sh("sleep 30 & printf '%s %s\\n' $$$$ $$!; wait", 30_000u64, .None, Vec.new<str>())
-        std.time.sleep(std.time.millis(80))
+        let ready = wait_for_line(move run, 5000u64)
+        let Some(run) = ready else {
+            assert false
+            return
+        }
         run.stop(KillReason.Cancel)
         let res = drive(move run, 10_000u64)
         assert res.killed == .Some(KillReason.Cancel)
@@ -462,6 +501,32 @@ test "run held cleanup kills a background group that ignores SIGTERM" {
         // PIPE_EOF_GRACE_MS (250 ms) + KILL_GRACE_MS (1000 ms).
         assert elapsed_ms >= 1100u64
         assert elapsed_ms < 8000u64
+    }
+}
+
+test "a detached background program outlives a normal finish" {
+    provide { std.sys.Host, std.os.Libc, ProcHost } {
+        let t = std.perf.now_ns()
+        let r = run_sh("sleep 6.21 >/dev/null 2>&1 & echo $$!", 10_000u64, .None, Vec.new<str>())
+        let took = (std.perf.now_ns() - t) / 1_000_000u64
+        let (pid, _) = parse_u64_at(std.text.from_utf8_lossy(r.stdout.view_of()), 0u64)
+        assert pid > 1u64
+        assert took < 200u64
+        assert pid_alive(pid)
+        stop_pid(pid)
+        let wait_started = std.perf.now_ns()
+        let waited = false
+        while !waited {
+            if !pid_alive(pid) {
+                waited = true
+            } else if (std.perf.now_ns() - wait_started) / 1_000_000u64 > 2000u64 {
+                waited = true
+            } else {
+                std.time.sleep(std.time.millis(1))
+            }
+        }
+        assert waited
+        assert !pid_alive(pid)
     }
 }
 

@@ -703,11 +703,15 @@ pub fn Run.poll(move run: Run) -> PollOutcome needs { std.sys.Process, ProcHost 
         }
     }
 
-    // Natural close: exit observed and both pipes reached EOF.
+    // Natural close: exit observed and both pipes reached EOF. This is a normal finish;
+    // reap the direct child and settle without signalling whatever the group still holds.
     if r.exited && r.stdout_eof && r.stderr_eof {
         detach_child(move c)
         r.final_exit_code = r.exit_code
         r.final_held = false
+        if r.killed is .None {
+            return PollOutcome.Done(into_result(move r))
+        }
         r.finishing = true
         return poll_finishing(move r)
     }
