@@ -842,8 +842,86 @@ fn exe_allowed_root(containment_root: str, host_roots: Vec<str>, p: str) -> Opti
     .None
 }
 
+fn exe_resolve_links(abs: str) -> str needs { std.sys.Fs } {
+    // Resolve links component by component, including a link whose target does not exist.
+    // path.resolve has already removed "..", so a missing suffix cannot contain a link.
+    let stack: Vec<str> = []
+    let parts = abs.split("/")
+    let n = parts.len()
+    let mut_i = n
+    while mut_i > 0u64 {
+        mut_i = mut_i - 1u64
+        let part = parts[mut_i].clone()
+        if part != "" { stack.push(part) }
+    }
+    let mut_cur: str = "".clone()
+    let mut_links: u64 = 0u64
+    while stack.len() > 0u64 {
+        let comp = match (try { stack.pop()? }) {
+            .Ok(v) => v,
+            .Err(_) => break,
+        }
+        if comp == "." { continue }
+        if comp == ".." {
+            mut_cur = pt_dirname(mut_cur.clone()).clone()
+            continue
+        }
+        let next = if mut_cur == "" || mut_cur == "/" {
+            "/${comp}"
+        } else {
+            "${mut_cur}/${comp}"
+        }
+        let lst: Result<std.sys.Stat, std.sys.IoError> = try { std.sys.Fs.lstat(next.clone())? }
+        match lst {
+            .Err(_) => {
+                let tail = std.bytes.Bytes.new()
+                tail.push_str(next.clone())
+                while stack.len() > 0u64 {
+                    let rem = match (try { stack.pop()? }) {
+                        .Ok(v) => v,
+                        .Err(_) => break,
+                    }
+                    if rem != "" && rem != "." {
+                        if tail.len() == 0u64 || tail.byte(tail.len() - 1u64) != 47u8 {
+                            tail.push_byte(47u8)
+                        }
+                        tail.push_str(rem)
+                    }
+                }
+                return pt_path_resolve("", tail.into_str_lossy())
+            },
+            .Ok(st) => {
+                if st.kind is .Symlink && mut_links < 40u64 {
+                    mut_links = mut_links + 1u64
+                    let target = match (try { std.sys.Fs.read_link(next.clone())? }) {
+                        .Ok(t) => t,
+                        .Err(_) => {
+                            mut_cur = next
+                            continue
+                        },
+                    }
+                    if target.starts_with("/") {
+                        mut_cur = "".clone()
+                    }
+                    let tparts = target.split("/")
+                    let mut_j = tparts.len()
+                    while mut_j > 0u64 {
+                        mut_j = mut_j - 1u64
+                        let p = tparts[mut_j].clone()
+                        if p != "" { stack.push(p) }
+                    }
+                } else {
+                    mut_cur = next
+                }
+            },
+        }
+    }
+    if mut_cur == "" { "/".clone() } else { mut_cur }
+}
+
 fn exe_file_error(given: str, abs: str, root: str, host_roots: Vec<str>) -> Option<str> needs { std.sys.Fs } {
-    let mut_dir = abs.clone()
+    let resolved = exe_resolve_links(abs.clone())
+    let mut_dir = resolved
     loop {
         if pt_exists(mut_dir.clone()) { break }
         let parent = pt_dirname(mut_dir.clone()).clone()
@@ -986,7 +1064,7 @@ fn exe_mkdtemp() -> Option<str> needs { std.sys.Env, std.sys.Fs, ShimSafe } {
         mut_base = mut_base[0u64..mut_base.len() - 1u64].clone()
     }
     let id = new_uuid()
-    let tail = exe_take_hex(id, 12u64)
+    let tail = exe_take_hex(id, 6u64)
     let path = std.path.join(mut_base.clone(), "${EXE_TMP_PREFIX}${tail}")
     let made: Result<(), std.sys.IoError> = try { std.sys.Fs.create_dir_mode(path.clone(), 448u32)? }
     match made {

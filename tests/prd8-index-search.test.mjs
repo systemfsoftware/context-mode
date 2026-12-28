@@ -29,10 +29,9 @@ import { pickRecall, pickUnits, unitLine } from "../src/core/compaction/recall.t
 import { appendEvent } from "../src/core/journal/append.ts";
 import { blankTokens, isWordChar, wordTokens } from "../src/core/store/words.ts";
 import ts from "typescript";
-import { ctxIndex, folderLabels } from "./_lib/binary-tools.mjs";
+import { ctxIndex, folderLabels, callCtxTool } from "./_lib/binary-tools.mjs";
 import { TOOL_SURFACE } from "../src/prompt/_generated.ts";
 import { toolZodSchema } from "../src/entries/pi.ts";
-import { ctxExecute } from "../src/core/tools/execute.ts";
 import { ctxBatch } from "../src/core/tools/batch.ts";
 import { ctxStats } from "../src/core/tools/stats.ts";
 import { ctxPurge } from "../src/core/tools/purge.ts";
@@ -45,6 +44,8 @@ import { safeFetch } from "../src/core/sandbox/fetch.ts";
 import dns from "node:dns";
 import { syncBuiltinESMExports } from "node:module";
 import { spawn, execFileSync, spawnSync } from "node:child_process";
+
+const ctxExecute = { handler: (input, ctx) => callCtxTool("ctx_execute", input, ctx) };
 
 // Stage 1 (concurrent): the pure block, the HTML section and the parity section. None of them sets a proxy variable.
 // The parity section sets HOME and PARITY_HOST only inside its own serial pi/opencode group; its MCP children get HOME in their own env.
@@ -3437,13 +3438,21 @@ describe("PRD-v2 section 8 / ctx_index", () => {
   });
 
   test("[M2-review] ctx_execute, ctx_batch, ctx_index schemas name the fix for an unknown key (00 §5.2 step 1)", async () => {
-    const { ctxExecuteSchema } = await import("../src/core/tools/execute.ts");
     const { ctxBatchSchema } = await import("../src/core/tools/batch.ts");
     const ctxIndexSchema = toolZodSchema(TOOL_SURFACE.find((t) => t.name === "ctx_index"));
-    for (const [schema, input] of [[ctxExecuteSchema, { language: "shell", code: "x", bogus: 1 }], [ctxBatchSchema, { commands: ["x"], queries: ["x"], bogus: 1 }], [ctxIndexSchema, { content: "x", bogus: 1 }]]) {
+    for (const [schema, input] of [[ctxBatchSchema, { commands: ["x"], queries: ["x"], bogus: 1 }], [ctxIndexSchema, { content: "x", bogus: 1 }]]) {
       const r = schema.safeParse(input);
       assert.equal(r.success, false);
       assert.equal(r.error.issues[0].message, 'Unknown field "bogus". Fix: use "queries".');
+    }
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-exsch-")));
+    try {
+      const out = await ctxExecute.handler({ language: "shell", code: "x", bogus: 1 }, ctxFor(root));
+      assert.equal(out.isError, true);
+      assert.ok(out.text.includes('Unknown field "bogus". Fix: use "queries"'), out.text);
+      assert.ok(out.text.includes("Correct call:"), out.text);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 

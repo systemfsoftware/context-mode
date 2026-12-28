@@ -73,6 +73,35 @@ test "ctx_execute canonical key" {
     assert execute_canonical_key("\u{feff} echo".clone()) == "ctx_execute:echo"
 }
 
+test "ctx_execute file containment resolves links including broken targets" {
+    provide { std.sys.Host, std.os.Libc } {
+        let base = std.r#test.TempDir.with_prefix("ctx-links")?.keep()
+        let root = std.path.join(base.clone(), "root")
+        let outside = std.path.join(base.clone(), "outside")
+        let mk1: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(root.clone())? }
+        match mk1 { .Ok(_) => {}, .Err(_) => {} }
+        let mk2: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(outside.clone())? }
+        match mk2 { .Ok(_) => {}, .Err(_) => {} }
+        let s1 = try { std.sys.Fs.symlink(std.path.join(outside.clone(), "missing.txt"), std.path.join(root.clone(), "broken"))? }
+        let _ = s1
+        let s2 = try { std.sys.Fs.symlink(std.path.join(root.clone(), "inside-missing.txt"), std.path.join(root.clone(), "inside-link"))? }
+        let _ = s2
+        let s3 = try { std.sys.Fs.symlink(outside.clone(), std.path.join(root.clone(), "linkdir"))? }
+        let _ = s3
+        let none: Vec<str> = Vec.new<str>()
+        let broken = exe_file_error("broken".clone(), std.path.join(root.clone(), "broken"), root.clone(), none.clone())
+        assert broken.is_some()
+        let linked = exe_file_error("linkdir/x.txt".clone(), std.path.join(root.clone(), "linkdir/x.txt"), root.clone(), none.clone())
+        assert linked.is_some()
+        let inside_link = exe_file_error("inside-link".clone(), std.path.join(root.clone(), "inside-link"), root.clone(), none.clone())
+        assert inside_link.is_none()
+        let missing = exe_file_error("missing.txt".clone(), std.path.join(root.clone(), "missing.txt"), root.clone(), none.clone())
+        assert missing.is_none()
+        let rm: Result<(), std.sys.IoError> = try { std.sys.Fs.remove_tree(base.clone())? }
+        match rm { .Ok(_) => {}, .Err(_) => {} }
+    }
+}
+
 test "ctx_execute foreground reply, journal and temp dir cleanup" {
     provide { Sqlite, std.sys.Host, ShimSafe, std.os.Libc, ProcHost } {
         let dir = std.r#test.TempDir.with_prefix("ctx-exec-test")?.keep()

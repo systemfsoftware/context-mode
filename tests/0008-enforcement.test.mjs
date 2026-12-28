@@ -28,6 +28,7 @@ import { join, sep } from "node:path";
 import { matchesAnyDenyPattern, readUserDeny } from "../src/core/policy/user-deny.ts";
 import { AGENT_IDS } from "../src/core/contracts/agents.ts";
 import { handleHook } from "../src/core/hooks/dispatch.ts";
+import { callCtxTool } from "./_lib/binary-tools.mjs";
 
 describe("ADR-0008 lexer", { concurrency: CONC }, () => {
   // Unit tests for src/core/policy/lexer.ts (impl/08 §1, DECISIONS-r9 P1, P3, E1).
@@ -743,7 +744,6 @@ describe("ADR-0008 security rules (ported from v1)", { concurrency: CONC }, () =
   // project-boundary-852: v2 containment is src/core/project/contain.ts isInside (tests/store/contain.test.mjs
   // covers it); the ctx_execute file argument boundary is checked here end to end.
   test("[W1-core] #852: ctx_execute file outside the project is refused, inside is allowed (symlink escape too)", async () => {
-    const { ctxExecute } = await import("../src/core/tools/execute.ts");
     const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-852-")));
     const outside = realpathSync(mkdtempSync(join(tmpdir(), "cm-852o-")));
     try {
@@ -752,7 +752,7 @@ describe("ADR-0008 security rules (ported from v1)", { concurrency: CONC }, () =
       symlinkSync(outside, join(root, "link"));
       const k = "1".repeat(16);
       const ctx = { project: { projectKey: k, projectDir: join(root, "p"), dbPath: join(root, "p", "c.db"), worktree: root, containmentRoot: root, agent: "claude-code", source: "env:CLAUDE_PROJECT_DIR" }, sessionId: "s", turn: 1, signal: new AbortController().signal };
-      const run = (file) => ctxExecute.handler({ language: "shell", code: "echo ok", file }, ctx);
+      const run = (file) => callCtxTool("ctx_execute", { language: "shell", code: "echo ok", file }, ctx);
       assert.equal((await run("in.txt")).isError, false);
       assert.equal((await run(join(outside, "out.txt"))).isError, true);
       assert.equal((await run("../" + outside.split("/").pop() + "/out.txt")).isError, true);
@@ -838,7 +838,6 @@ describe("ADR-0008 security rules (ported from v1)", { concurrency: CONC }, () =
   });
 
   test("D-R48-DENY-ROUTE-1: every Read deny names a call that works for its path (#1326)", async () => {
-    const { ctxExecute } = await import("../src/core/tools/execute.ts");
     const { root, files, done } = ownLayout();
     try {
       const k = "1".repeat(16);
@@ -849,7 +848,7 @@ describe("ADR-0008 security rules (ported from v1)", { concurrency: CONC }, () =
           const at = d.reason.indexOf('file="');
           if (at >= 0) {
             const named = d.reason.slice(at + 6, d.reason.indexOf('"', at + 6));
-            const r = await ctxExecute.handler({ language: "shell", code: "wc -c < \"$CTX_FILE\"", file: named }, ctx);
+            const r = await callCtxTool("ctx_execute", { language: "shell", code: "wc -c < \"$CTX_FILE\"", file: named }, ctx);
             assert.equal(r.isError, false, k2 + ": the named ctx_execute call must work: " + r.text);
           } else {
             assert.ok(d.reason.includes("offset and limit"), k2 + ": " + d.reason);

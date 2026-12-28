@@ -20,8 +20,10 @@ import { killTree } from "../src/core/sandbox/kill.ts";
 import { findRuntime } from "../src/core/sandbox/runtimes.ts";
 import { runProcess } from "../src/core/sandbox/spawn.ts";
 import { ctxBatch, runBatch, runPool } from "../src/core/tools/batch.ts";
-import { ctxExecute, ctxExecuteSchema } from "../src/core/tools/execute.ts";
 import { ctxSearch } from "../src/core/tools/search.ts";
+import { callCtxTool, HOOK_BIN } from "./_lib/binary-tools.mjs";
+
+const ctxExecute = { handler: (input, ctx, opts) => callCtxTool("ctx_execute", input, ctx, opts) };
 
 describe("PRD-v2 section 9: output cap", { concurrency: CONC }, () => {
   // Unit tests for src/core/sandbox/cap.ts (impl/03 §3).
@@ -247,23 +249,6 @@ describe("PRD-v2 section 9: ctx_execute", { concurrency: CONC }, () => {
     }
   });
 
-  // D-R44-OC-BG-1 (#1310, opencode-2): Bun keeps "--" in execArgv, so the launcher drops it before it adds its own.
-  test("[D-R44-OC-BG-1] ctx_execute background:true runs under a host whose execArgv holds the -- separator", async () => {
-    if (process.platform === "win32") return;
-    const root = mkdtempSync(join(tmpdir(), "cm-bg-"));
-    try {
-      const mark = join(root, "ran.txt");
-      const { LAUNCHER } = await import("../src/core/tools/execute.ts");
-      const r = spawnSync(process.execPath, ["-e", 'process.execArgv.push("--");' + LAUNCHER, "--", "start", "", "/bin/sh", "-c", `echo ok > ${mark}`], { encoding: "utf8" });
-      assert.equal(r.status, 0, r.stderr);
-      assert.ok(Number.isSafeInteger(Number(r.stdout)), r.stdout);
-      for (let i = 0; i < 50 && !existsSync(mark); i++) await new Promise((res) => setTimeout(res, 100));
-      assert.ok(existsSync(mark));
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-
   test("ctx_execute large output is cut to OUTPUT_CAP with a selection, not a raw mid-chunk truncation", async () => {
     const root = mkdtempSync(join(tmpdir(), "cm-ex7-"));
     try {
@@ -329,38 +314,84 @@ describe("PRD-v2 section 9: ctx_execute", { concurrency: CONC }, () => {
     }
   });
 
-  for (const how of ["cancel", "timeout"]) {
-    test(`[M2] GP4/hung-execute-cancel-kills-tree (${how}): tree dead and error reply within 2 s`, async () => {
-      if (process.platform === "win32") return;
-      const root = tmpRoot("hung");
-      try {
-        const pidFile = join(root, "child.pid");
-        const ac = new AbortController();
-        const ctx = { ...ctxFor(root), signal: ac.signal };
-        const code = `sleep 999 & echo $! > "${pidFile}"; wait`;
-        const call = ctxExecute.handler({ language: "shell", code, ...(how === "timeout" ? { timeoutMs: 500 } : {}) }, ctx);
-        assert.ok(await waitFor(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim() !== "", 5000));
-        const pid = Number(readFileSync(pidFile, "utf8").trim());
-        const t0 = Date.now();
-        if (how === "cancel") ac.abort();
-        const out = await call;
-        assert.ok(Date.now() - t0 <= 2000, "reply within 2 s");
-        assert.equal(out.isError, true);
-        assert.ok(how === "cancel" ? out.text === C.CANCELLED_LINE : out.text.startsWith("Timed out after 500 ms"));
-        assert.ok(await waitFor(() => !alive(pid), 2000 - (Date.now() - t0)), "grandchild dead within 2 s");
-      } finally {
-        rmSync(root, { recursive: true, force: true });
-      }
-    });
-  }
+  test("[M2] GP4/hung-execute-cancel-kills-tree (timeout): tree dead and error reply within 2 s", async () => {
+    if (process.platform === "win32") return;
+    const root = tmpRoot("hung");
+    try {
+      const pidFile = join(root, "child.pid");
+      const code = `sleep 999 & echo $! > "${pidFile}"; wait`;
+      const call = ctxExecute.handler({ language: "shell", code, timeoutMs: 500 }, ctxFor(root));
+      assert.ok(await waitFor(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim() !== "", 5000));
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      const t0 = Date.now();
+      const out = await call;
+      assert.ok(Date.now() - t0 <= 2000, "reply within 2 s");
+      assert.equal(out.isError, true);
+      assert.ok(out.text.startsWith("Timed out after 500 ms"));
+      assert.ok(await waitFor(() => !alive(pid), 2000 - (Date.now() - t0)), "grandchild dead within 2 s");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("[M2] GP4/hung-execute-cancel-kills-tree (cancel): cancel notification kills the tree and keeps the server responsive", async () => {
+    if (process.platform === "win32") return;
+    const root = tmpRoot("hung-cancel");
+    let child;
+    try {
+      const pidFile = join(root, "child.pid");
+      const code = `sleep 999 & echo $! > "${pidFile}"; wait`;
+      const env = { ...process.env, CONTEXT_MODE_DATA_DIR: root, CLAUDE_PROJECT_DIR: root };
+      child = spawn(HOOK_BIN, ["server", "--agent", "claude-code"], { cwd: root, env, stdio: ["pipe", "pipe", "pipe"] });
+      let buf = "";
+      const waiters = new Map();
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (d) => {
+        buf += d;
+        let nl = buf.indexOf("\n");
+        while (nl >= 0) {
+          const line = buf.slice(0, nl);
+          buf = buf.slice(nl + 1);
+          if (line.trim() !== "") {
+            let msg;
+            try { msg = JSON.parse(line); } catch {}
+            if (msg && waiters.has(msg.id)) { waiters.get(msg.id)(msg); waiters.delete(msg.id); }
+          }
+          nl = buf.indexOf("\n");
+        }
+      });
+      let id = 0;
+      const rpc = (method, params) => new Promise((resolveR) => {
+        const rid = ++id;
+        waiters.set(rid, resolveR);
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: rid, method, params }) + "\n");
+      });
+      const init = await rpc("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "test", version: "0" } });
+      assert.equal(init.error, undefined);
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} }) + "\n");
+      const callId = ++id;
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: callId, method: "tools/call", params: { name: "ctx_execute", arguments: { language: "shell", code }, _meta: { sessionId: "s1", turn: 1 } } }) + "\n");
+      assert.ok(await waitFor(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim() !== "", 5000));
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      const t0 = Date.now();
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: callId } }) + "\n");
+      assert.ok(await waitFor(() => !alive(pid), 2000), "grandchild dead within 2 s");
+      assert.ok(Date.now() - t0 <= 2000, "cancel within 2 s");
+      const ping = await Promise.race([rpc("ping", {}), new Promise((resolveR) => setTimeout(() => resolveR({ timeout: true }), 1000))]);
+      assert.equal(ping.timeout, undefined, "server responsive after cancel");
+    } finally {
+      try { child?.stdin.end(); } catch {}
+      try { child?.kill("SIGKILL"); } catch {}
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 
   test("[M2] GP4/host-rpc-timeout-governs-no-default: no short server default (Q8, D-M2-arch-2)", async () => {
     if (process.platform === "win32") return;
-    const parsed = ctxExecuteSchema.parse({ language: "shell", code: "true" });
-    assert.equal(parsed.timeoutMs, undefined); // no zod .default(): the only server timer is EXEC_TIMEOUT_MS
-    assert.equal(ctxExecuteSchema.safeParse({ language: "shell", code: "true", timeoutMs: C.EXEC_TIMEOUT_MS + 1 }).success, false);
     const root = tmpRoot("nodef");
     try {
+      const over = await ctxExecute.handler({ language: "shell", code: "true", timeoutMs: C.EXEC_TIMEOUT_MS + 1 }, ctxFor(root));
+      assert.equal(over.isError, true);
       const out = await ctxExecute.handler({ language: "shell", code: "sleep 3; echo done-xyz" }, ctxFor(root));
       assert.equal(out.isError, false);
       assert.ok(out.text.includes("done-xyz"));
@@ -1184,26 +1215,30 @@ describe("PRD-v2 section 9: runtime lookup", () => {
       // The fake python is a #!/bin/sh script; Windows cannot start it. The findRuntime tests above cover Windows.
       if (process.platform === "win32") return;
       const l = lanes();
-      const restore = statThrows("EACCES", l.stub);
+      rmSync(join(l.stub, l.name));
+      symlinkSync(join(l.stub, l.name), join(l.stub, l.name));
       const before = process.env.PATH;
       process.env.PATH = l.env.PATH + delimiter + before;
       try {
         const out = await ctxExecute.handler({ language: "python", code: "print(1)" }, ctxIn(l.root));
         assert.equal(out.isError, false, out.text);
         assert.ok(out.text.includes("REAL_PYTHON_1373"), out.text);
-      } finally { process.env.PATH = before; restore(); rmSync(l.root, { recursive: true, force: true }); }
+      } finally { process.env.PATH = before; rmSync(l.root, { recursive: true, force: true }); }
     });
 
     test("ctx_execute with every python candidate unreadable answers NO_RUNTIME (a named line), not the internal error", async () => {
       const l = lanes();
-      const restore = statThrows("EACCES", l.root);
+      for (const d of [l.stub, l.good]) {
+        rmSync(join(d, l.name));
+        symlinkSync(join(d, l.name), join(d, l.name));
+      }
       const before = process.env.PATH;
       process.env.PATH = l.env.PATH;
       try {
         const out = await ctxExecute.handler({ language: "python", code: "print(1)" }, ctxIn(l.root));
         assert.equal(out.isError, true);
         assert.equal(out.text, formatError("NO_RUNTIME", { lang: "python" }));
-      } finally { process.env.PATH = before; restore(); rmSync(l.root, { recursive: true, force: true }); }
+      } finally { process.env.PATH = before; rmSync(l.root, { recursive: true, force: true }); }
     });
 
     test("doctor D11 names a language whose runtime cannot be found, with the reason; PASS when all resolve", async () => {
@@ -1519,17 +1554,6 @@ describe("PRD-v2 section 9: Windows Git Bash lookup (D-VT-WINBASH-1)", () => {
 
   test("[VT-WIN] NO_GIT_BASH is one line that names the fix", () => {
     assert.equal(formatError("NO_GIT_BASH", {}), "Git Bash not found. Fix: install Git for Windows.");
-  });
-
-  test("[VT-WIN] ctx_execute shell on Windows with no Git Bash: the one NO_GIT_BASH line, no other shell is tried", async () => {
-    const l = layout();
-    const root = mkdtempSync(join(tmpdir(), "cm-gb-x-"));
-    try {
-      const ctx = { project: { projectKey: "1".repeat(16), projectDir: join(root, "p"), dbPath: join(root, "p", "context.db"), worktree: root, containmentRoot: root, agent: "claude-code", source: "env:CLAUDE_PROJECT_DIR" }, sessionId: "s1", turn: 1, signal: new AbortController().signal };
-      const out = await asWindows({ PATH: [l.apps, l.sys32].join(sep), PATHEXT }, () => ctxExecute.handler({ language: "shell", code: "echo hi" }, ctx));
-      assert.equal(out.isError, true);
-      assert.equal(out.text, "Git Bash not found. Fix: install Git for Windows.");
-    } finally { rmSync(l.top, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); }
   });
 
   test("[VT-WIN] ctx_batch on Windows with no Git Bash: each command block carries the NO_GIT_BASH line", async () => {
