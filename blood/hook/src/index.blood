@@ -520,8 +520,19 @@ pub fn idx_ctx_index_content(
     if mut_given != 1i64 {
         return idx_error_reply("Pass exactly one of path, content, url. Fix: drop the extra field.")
     }
-    if has_path || has_url {
-        return idx_error_reply("Indexed 0 source(s), 0 chunk(s). path and url are not wired yet.")
+    if has_path {
+        let path = match pt_jc_str(ac, "path") {
+            .Some(v) => v,
+            .None => return idx_error_reply("ctx_index: Invalid input: expected string for path. Correct call: ctx_index({path:\"file.md\"})"),
+        }
+        let source_opt = pt_jc_str(ac, "source")
+        if pt_jc_has(ac, "source") && source_opt.is_none() {
+            return idx_error_reply("ctx_index: Invalid input: expected string for source. Correct call: ctx_index({path:\"file.md\"})")
+        }
+        return idx_ctx_index_path(params_raw, agent, server_id, forward, client_name, store, mut store_paths, path, source_opt)
+    }
+    if has_url {
+        return idx_error_reply("Indexed 0 source(s), 0 chunk(s). url is not wired yet.")
     }
     let content = match pt_jc_str(ac, "content") {
         .Some(v) => v,
@@ -583,4 +594,748 @@ pub fn idx_ctx_index_content(
 
 fn idx_ensure_error_line(e: StoreError) -> str {
     idx_store_error_line(e)
+}
+
+// ---- path branch and .gitignore walker --------------------------------------------
+
+struct IdxRule {
+    base: Vec<str>
+    parts: Vec<str>
+    negate: bool
+    dir_only: bool
+    anchored: bool
+}
+
+struct IdxFound {
+    dir: Vec<str>
+    name: str
+    abs_path: str
+}
+
+pub struct IdxWalkFile {
+    pub abs_path: str
+    pub rel_path: str
+}
+
+struct IdxPathItem {
+    label: str
+    kind: str
+    abs_path: str
+    file: Option<str>
+}
+
+fn idx_str_less(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let n = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    let i: u64 = 0u64
+    while i < n {
+        if ab[i] != bb[i] {
+            return ab[i] < bb[i]
+        }
+        i = i + 1u64
+    }
+    ab.len() < bb.len()
+}
+
+fn idx_clone_strs(v: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < v.len() {
+        out.push(v[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+fn idx_clone_rules(v: Vec<IdxRule>) -> Vec<IdxRule> {
+    let out: Vec<IdxRule> = []
+    let i: u64 = 0u64
+    while i < v.len() {
+        out.push(IdxRule {
+            base: idx_clone_strs(v[i].base.clone()),
+            parts: idx_clone_strs(v[i].parts.clone()),
+            negate: v[i].negate,
+            dir_only: v[i].dir_only,
+            anchored: v[i].anchored,
+        })
+        i = i + 1u64
+    }
+    out
+}
+
+fn idx_vec_has(v: Vec<str>, key: str) -> bool {
+    let i: u64 = 0u64
+    while i < v.len() {
+        if v[i] == key {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn idx_glob_seg(pat: str, name: str) -> bool {
+    let pb = std.bytes.of_str(pat)
+    let nb = std.bytes.of_str(name)
+    let p_len = pb.len()
+    let n_len = nb.len()
+    let mut_p: u64 = 0u64
+    let mut_n: u64 = 0u64
+    let mut_star: i64 = -1i64
+    let mut_mark: u64 = 0u64
+    while mut_n < n_len {
+        if mut_p < p_len && pb[mut_p] == '*' {
+            mut_star = mut_p.to_i64()
+            mut_mark = mut_n
+            mut_p = mut_p + 1u64
+        } else if mut_p + 1u64 < p_len && pb[mut_p] == '\\' && pb[mut_p + 1u64] == nb[mut_n] {
+            mut_p = mut_p + 2u64
+            mut_n = mut_n + 1u64
+        } else if mut_p < p_len && pb[mut_p] != '\\' && (pb[mut_p] == '?' || pb[mut_p] == nb[mut_n]) {
+            mut_p = mut_p + 1u64
+            mut_n = mut_n + 1u64
+        } else if mut_star >= 0i64 {
+            mut_p = mut_star.to_u64() + 1u64
+            mut_mark = mut_mark + 1u64
+            mut_n = mut_mark
+        } else {
+            return false
+        }
+    }
+    while mut_p < p_len && pb[mut_p] == '*' {
+        mut_p = mut_p + 1u64
+    }
+    mut_p == p_len
+}
+
+fn idx_match_segs(pat: Vec<str>, p: u64, segs: Vec<str>, s: u64) -> bool {
+    if p >= pat.len() {
+        return s == segs.len()
+    }
+    if pat[p] == "**" {
+        let first = if p + 1u64 == pat.len() { s + 1u64 } else { s }
+        let mut_k = first
+        while mut_k <= segs.len() {
+            if idx_match_segs(idx_clone_strs(pat.clone()), p + 1u64, idx_clone_strs(segs.clone()), mut_k) {
+                return true
+            }
+            mut_k = mut_k + 1u64
+        }
+        return false
+    }
+    if s >= segs.len() {
+        return false
+    }
+    if !idx_glob_seg(pat[p].clone(), segs[s].clone()) {
+        return false
+    }
+    idx_match_segs(pat, p + 1u64, segs, s + 1u64)
+}
+
+fn idx_rule_matches(r: IdxRule, segs: Vec<str>) -> bool {
+    if segs.len() <= r.base.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < r.base.len() {
+        if segs[i] != r.base[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    if r.anchored {
+        return idx_match_segs(r.parts, 0u64, segs, r.base.len())
+    }
+    let mut_from = r.base.len()
+    while mut_from < segs.len() {
+        if idx_match_segs(r.parts.clone(), 0u64, segs.clone(), mut_from) {
+            return true
+        }
+        mut_from = mut_from + 1u64
+    }
+    false
+}
+
+fn idx_ignored(rules: Vec<IdxRule>, segs: Vec<str>, is_dir: bool) -> bool {
+    let mut_i = rules.len()
+    while mut_i > 0u64 {
+        mut_i = mut_i - 1u64
+        let r = IdxRule { base: idx_clone_strs(rules[mut_i].base.clone()), parts: idx_clone_strs(rules[mut_i].parts.clone()), negate: rules[mut_i].negate, dir_only: rules[mut_i].dir_only, anchored: rules[mut_i].anchored }
+        if r.dir_only && !is_dir {
+            continue
+        }
+        if idx_rule_matches(r, segs.clone()) {
+            return !rules[mut_i].negate
+        }
+    }
+    false
+}
+
+fn idx_parse_rule(raw: str, base: Vec<str>) -> Option<IdxRule> {
+    let mut_line = std.text.replace(raw, "\r", "")
+    let line_bytes = std.bytes.of_str(mut_line.clone())
+    let mut_end = line_bytes.len()
+    while mut_end > 0u64 && line_bytes[mut_end - 1u64] == ' ' && !(mut_end > 1u64 && line_bytes[mut_end - 2u64] == '\\') {
+        mut_end = mut_end - 1u64
+    }
+    if mut_end < line_bytes.len() {
+        mut_line = pt_str_slice(mut_line.clone(), 0u64, mut_end)
+    }
+    if mut_line == "" || mut_line.starts_with("#") {
+        return .None
+    }
+    let mut_negate = false
+    if mut_line.starts_with("!") {
+        mut_negate = true
+        mut_line = pt_str_slice(mut_line.clone(), 1u64, mut_line.len())
+    } else if mut_line.starts_with("\\#") || mut_line.starts_with("\\!") {
+        mut_line = pt_str_slice(mut_line.clone(), 1u64, mut_line.len())
+    }
+    let mut_dir_only = false
+    if mut_line.ends_with("/") && mut_line.len() > 0u64 {
+        mut_dir_only = true
+        mut_line = pt_str_slice(mut_line.clone(), 0u64, mut_line.len() - 1u64)
+    }
+    let mut_anchored = false
+    if mut_line.starts_with("/") {
+        mut_anchored = true
+        mut_line = pt_str_slice(mut_line.clone(), 1u64, mut_line.len())
+    }
+    let parts: Vec<str> = []
+    for p in mut_line.split("/") {
+        if p != "" {
+            parts.push(p.clone())
+        }
+    }
+    if parts.len() == 0u64 {
+        return .None
+    }
+    .Some(IdxRule { base: base.clone(), parts, negate: mut_negate, dir_only: mut_dir_only, anchored: mut_anchored })
+}
+
+fn idx_read_rules(file: str, base: Vec<str>) -> Vec<IdxRule> needs { std.sys.Fs } {
+    let out: Vec<IdxRule> = []
+    let body = match pt_read_text_lossy(file) {
+        .Some(v) => v,
+        .None => return out,
+    }
+    for raw in body.split("\n") {
+        match idx_parse_rule(raw.clone(), idx_clone_strs(base.clone())) {
+            .Some(r) => out.push(r),
+            .None => {}
+        }
+    }
+    out
+}
+
+fn idx_found_less(a: IdxFound, b: IdxFound) -> bool {
+    let n = if a.dir.len() < b.dir.len() { a.dir.len() } else { b.dir.len() }
+    let i: u64 = 0u64
+    while i < n {
+        if a.dir[i] != b.dir[i] {
+            return idx_str_less(a.dir[i].clone(), b.dir[i].clone())
+        }
+        i = i + 1u64
+    }
+    if a.dir.len() != b.dir.len() {
+        return a.dir.len() < b.dir.len()
+    }
+    idx_str_less(a.name.clone(), b.name.clone())
+}
+
+fn idx_sort_found(items: Vec<IdxFound>) -> Vec<IdxFound> {
+    let out = idx_found_clone(items.clone())
+    let n = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = IdxFound { dir: idx_clone_strs(out[i].dir.clone()), name: out[i].name.clone(), abs_path: out[i].abs_path.clone() }
+        let mut_j = i
+        while mut_j > 0u64 && idx_found_less(key.clone(), out[mut_j - 1u64].clone()) {
+            let prev = out[mut_j - 1u64].clone()
+            let _ = std.mem.replace(mut out[mut_j], IdxFound { dir: idx_clone_strs(prev.dir.clone()), name: prev.name.clone(), abs_path: prev.abs_path.clone() })
+            mut_j = mut_j - 1u64
+        }
+        let _ = std.mem.replace(mut out[mut_j], key)
+        i = i + 1u64
+    }
+    out
+}
+
+fn idx_found_clone(items: Vec<IdxFound>) -> Vec<IdxFound> {
+    let out: Vec<IdxFound> = []
+    let i: u64 = 0u64
+    while i < items.len() {
+        out.push(IdxFound { dir: idx_clone_strs(items[i].dir.clone()), name: items[i].name.clone(), abs_path: items[i].abs_path.clone() })
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn idx_is_inside(root: str, p: str) -> bool needs { std.sys.Fs } {
+    let r = match pt_real_existing(root) { .Some(v) => v, .None => return false }
+    let q = match pt_real_existing(p) { .Some(v) => v, .None => return false }
+    let rc = pt_components(r)
+    let qc = pt_components(q)
+    if qc.len() < rc.len() { return false }
+    let i: u64 = 0u64
+    while i < rc.len() {
+        if rc[i] != qc[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+fn idx_allowed_root(containment_root: str, host_roots: Vec<str>, p: str) -> Option<str> needs { std.sys.Fs } {
+    if idx_is_inside(containment_root.clone(), p.clone()) {
+        return .Some(containment_root.clone())
+    }
+    let i: u64 = 0u64
+    while i < host_roots.len() {
+        if idx_is_inside(host_roots[i].clone(), p.clone()) {
+            return .Some(host_roots[i].clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn idx_walk_visit(abs: str, rel: Vec<str>, parent: Vec<IdxRule>, contain: str, mut seen: Vec<str>, mut found: Vec<IdxFound>) needs { std.sys.Fs } {
+    let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { std.sys.Fs.list(abs.clone())? }
+    let entries = match listed {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    let mut_has_gitignore = false
+    let ei: u64 = 0u64
+    while ei < entries.len() {
+        if entries[ei].name == ".gitignore" && entries[ei].kind is .File {
+            mut_has_gitignore = true
+        }
+        ei = ei + 1u64
+    }
+    let rules: Vec<IdxRule> = if mut_has_gitignore {
+        let r = idx_read_rules(std.path.join(abs.clone(), ".gitignore"), idx_clone_strs(rel.clone()))
+        let concat: Vec<IdxRule> = idx_clone_rules(parent.clone())
+        let i: u64 = 0u64
+        while i < r.len() {
+            concat.push(r[i].clone())
+            i = i + 1u64
+        }
+        concat
+    } else {
+        idx_clone_rules(parent.clone())
+    }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        let kind = entries[i].kind
+        i = i + 1u64
+        if name == ".git" {
+            continue
+        }
+        let path = std.path.join(abs.clone(), name.clone())
+        let mut_is_dir = kind is .Dir
+        let mut_is_file = kind is .File
+        let mut_target = path.clone()
+        let mut_is_link = false
+        if kind is .Symlink {
+            mut_is_link = true
+            let resolved = match pt_real_existing(path.clone()) {
+                .Some(v) => v,
+                .None => continue,
+            }
+            if !idx_is_inside(contain.clone(), resolved.clone()) {
+                continue
+            }
+            match stat_follow(resolved.clone()) {
+                .Some(st) => {
+                    mut_is_dir = st.kind is .Dir
+                    mut_is_file = st.kind is .File
+                }
+                .None => continue,
+            }
+            let _ = std.mem.replace(mut mut_target, resolved)
+        }
+        let segs: Vec<str> = idx_clone_strs(rel.clone())
+        segs.push(name.clone())
+        if idx_ignored(rules.clone(), idx_clone_strs(segs.clone()), mut_is_dir) {
+            continue
+        }
+        if mut_is_file {
+            found.push(IdxFound { dir: idx_clone_strs(rel.clone()), name: name.clone(), abs_path: path.clone() })
+        } else if mut_is_dir {
+            let key = if mut_is_link {
+                mut_target.clone()
+            } else {
+                match pt_real_existing(path.clone()) { .Some(v) => v, .None => path.clone() }
+            }
+            if idx_vec_has(seen.clone(), key.clone()) {
+                continue
+            }
+            seen.push(key)
+            idx_walk_visit(path.clone(), idx_clone_strs(segs.clone()), rules.clone(), contain.clone(), mut seen, mut found)
+        }
+    }
+}
+
+pub fn idx_walk_dir(root: str, containment_root: str) -> Vec<IdxWalkFile> needs { std.sys.Fs } {
+    let real = match pt_real_resolve(root.clone()) { .Some(v) => v, .None => return [] }
+    if !idx_is_inside(containment_root.clone(), real.clone()) {
+        return []
+    }
+    let found: Vec<IdxFound> = []
+    let seen: Vec<str> = [real.clone()]
+    idx_walk_visit(real.clone(), [], [], containment_root, mut seen, mut found)
+    let sorted = idx_sort_found(found)
+    let out: Vec<IdxWalkFile> = []
+    let i: u64 = 0u64
+    while i < sorted.len() {
+        let f = sorted[i].clone()
+        let rel = if f.dir.len() == 0u64 {
+            f.name.clone()
+        } else {
+            let b = std.bytes.Bytes.new()
+            let j: u64 = 0u64
+            while j < f.dir.len() {
+                if j > 0u64 { b.push_byte('/') }
+                b.push_str(f.dir[j].clone())
+                j = j + 1u64
+            }
+            if b.len() > 0u64 { b.push_byte('/') }
+            b.push_str(f.name.clone())
+            b.to_str() ?? f.name.clone()
+        }
+        out.push(IdxWalkFile { abs_path: f.abs_path.clone(), rel_path: rel })
+        i = i + 1u64
+    }
+    out
+}
+
+fn idx_relative(from: str, to: str) -> str {
+    let fb = pt_components(std.path.normalize(from.clone()))
+    let tb = pt_components(std.path.normalize(to.clone()))
+    let mut_common = 0u64
+    while mut_common < fb.len() && mut_common < tb.len() && fb[mut_common] == tb[mut_common] {
+        mut_common = mut_common + 1u64
+    }
+    let parts: Vec<str> = []
+    let i: u64 = 0u64
+    while i < fb.len() - mut_common {
+        parts.push("..".clone())
+        i = i + 1u64
+    }
+    let j: u64 = mut_common
+    while j < tb.len() {
+        parts.push(tb[j].clone())
+        j = j + 1u64
+    }
+    if parts.len() == 0u64 {
+        return "".clone()
+    }
+    let b = std.bytes.Bytes.new()
+    let k: u64 = 0u64
+    while k < parts.len() {
+        if k > 0u64 { b.push_byte('/') }
+        b.push_str(parts[k].clone())
+        k = k + 1u64
+    }
+    b.to_str() ?? ""
+}
+
+fn idx_path_label(p: str) -> str {
+    if !p.contains("\\") {
+        return p.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    let bs = std.bytes.of_str(p)
+    let i: u64 = 0u64
+    while i < bs.len() {
+        if bs[i] == '\\' { out.push_byte('/') } else { out.push_byte(bs[i]) }
+        i = i + 1u64
+    }
+    out.to_str() ?? p.clone()
+}
+
+fn idx_join_label(base: str, rel: str) -> str {
+    if base == "" {
+        return rel.clone()
+    }
+    if rel == "" {
+        return base.clone()
+    }
+    "${base}/${rel}"
+}
+
+fn idx_kind_of_path(p: str) -> str {
+    let ext = pt_extname(p)
+    if std.text.eq_ignore_ascii_case(ext.clone(), ".md") {
+        "md".clone()
+    } else if std.text.eq_ignore_ascii_case(ext.clone(), ".html") || std.text.eq_ignore_ascii_case(ext, ".htm") {
+        "html".clone()
+    } else {
+        "text".clone()
+    }
+}
+
+fn idx_read_utf8(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = match pt_read_bytes(path.clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let res: Option<str> = try {
+        let s = std.text.from_utf8_slice(bytes.view_of())?
+        .Some(s)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    res
+}
+
+fn idx_host_roots(meta_raw: str, params_raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let mb = std.bytes.of_str(meta_raw)
+    let mc = std.json.Cursor.new(mb.view_of())
+    match pt_jc_field(mc, "codex/sandbox-state-meta") {
+        .Some(state) => match pt_jc_field(state, "permissionProfile") {
+            .Some(profile) => match pt_jc_field(profile, "file_system") {
+                .Some(fs) => match pt_jc_field(fs, "entries") {
+                    .Some(entries) => {
+                        if pt_jc_is_arr(entries) {
+                            let mut_i = 0u64
+                            while pt_jc_at(entries, mut_i) is .Some(e) {
+                                match pt_jc_field(e, "access") {
+                                    .Some(acc) => match pt_jc_as_str(acc) {
+                                        .Some(av) => if av == "write" {
+                                            match pt_jc_field(e, "path") {
+                                                .Some(pobj) => {
+                                                    let tp: Option<str> = match pt_jc_field(pobj, "type") {
+                                                        .Some(v) => pt_jc_as_str(v),
+                                                        .None => .None,
+                                                    }
+                                                    let pp: Option<str> = match pt_jc_field(pobj, "path") {
+                                                        .Some(v) => pt_jc_as_str(v),
+                                                        .None => .None,
+                                                    }
+                                                    match tp {
+                                                        .Some(tv) => if tv == "path" {
+                                                            match pp {
+                                                                .Some(pv) => if pv != "" { out.push(pv) },
+                                                                .None => {}
+                                                            }
+                                                        },
+                                                        .None => {}
+                                                    }
+                                                },
+                                                .None => {}
+                                            }
+                                        },
+                                        .None => {}
+                                    },
+                                    .None => {}
+                                }
+                                mut_i = mut_i + 1u64
+                            }
+                        }
+                    },
+                    .None => {}
+                },
+                .None => {}
+            },
+            .None => {}
+        },
+        .None => {}
+    }
+    // Claude Code MRTR roots arrive in params.inputResponses.roots.roots.
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    match pt_jc_field(pc, "inputResponses") {
+        .Some(responses) => match pt_jc_field(responses, "roots") {
+            .Some(rootsResp) => match pt_jc_field(rootsResp, "roots") {
+                .Some(arr) => {
+                    if pt_jc_is_arr(arr) {
+                        let i: u64 = 0u64
+                        while pt_jc_at(arr, i) is .Some(item) {
+                            match pt_jc_field(item, "uri") {
+                                .Some(u) => match pt_jc_as_str(u) {
+                                    .Some(uri) => match idx_file_url_to_path(uri) {
+                                        .Some(fs_path) => out.push(fs_path),
+                                        .None => {}
+                                    },
+                                    .None => {}
+                                },
+                                .None => {}
+                            }
+                            i = i + 1u64
+                        }
+                    }
+                },
+                .None => {}
+            },
+            .None => {}
+        },
+        .None => {}
+    }
+    out
+}
+
+fn idx_outside_line(path: str, root: str) -> str {
+    "Path ${path} is outside the project and the folders added to this session. Fix: use a path inside ${root}, or add its folder to the session (Claude Code /add-dir, Codex --add-dir)."
+}
+
+fn idx_path_items(project: IdxProject, host_roots: Vec<str>, path_input: str, source_opt: Option<str>) -> Result<Vec<IdxPathItem>, IndexReply> needs { std.sys.Fs } {
+    let abs = pt_path_resolve(project.worktree.clone(), path_input.clone())
+    let allowed = match idx_allowed_root(project.containment_root.clone(), host_roots.clone(), abs.clone()) {
+        .Some(a) => a,
+        .None => {
+            // A missing path under an allowed root is a bad argument; anything else is outside.
+            let mut_dir = abs.clone()
+            while !pt_exists(mut_dir.clone()) && pt_dirname(mut_dir.clone()) != mut_dir {
+                mut_dir = pt_dirname(mut_dir).clone()
+            }
+            if mut_dir != abs && idx_allowed_root(project.containment_root.clone(), host_roots, mut_dir).is_some() {
+                return .Err(IndexReply { text: "Invalid argument path. Fix: pass an existing file or folder.".clone(), is_error: true, sandbox_bytes: 0i64, outside_root: false })
+            }
+            return .Err(IndexReply { text: idx_outside_line(path_input.clone(), project.containment_root.clone()), is_error: true, sandbox_bytes: 0i64, outside_root: true })
+        },
+    }
+    let base = idx_relative(project.worktree.clone(), abs.clone())
+    let stat = match stat_follow(abs.clone()) {
+        .Some(s) => s,
+        .None => return .Err(IndexReply { text: "Invalid argument path. Fix: pass an existing file or folder.".clone(), is_error: true, sandbox_bytes: 0i64, outside_root: false }),
+    }
+    let out: Vec<IdxPathItem> = []
+    if stat.kind is .Dir {
+        let walked = idx_walk_dir(abs.clone(), allowed)
+        let i: u64 = 0u64
+        while i < walked.len() {
+            let rel = walked[i].rel_path.clone()
+            let label = idx_path_label(idx_join_label(base.clone(), rel.clone()))
+            out.push(IdxPathItem { label, kind: idx_kind_of_path(rel.clone()), abs_path: walked[i].abs_path.clone(), file: .None })
+            i = i + 1u64
+        }
+        return .Ok(out)
+    }
+    let file = idx_path_label(if base == "" { path_input.clone() } else { base.clone() })
+    let label = match source_opt.clone() {
+        .Some(v) => v,
+        .None => file.clone(),
+    }
+    out.push(IdxPathItem {
+        label,
+        kind: idx_kind_of_path(abs.clone()),
+        abs_path: abs.clone(),
+        file: if source_opt.is_some() { .Some(file) } else { .None },
+    })
+    .Ok(out)
+}
+
+pub fn idx_ctx_index_path(
+    params_raw: str,
+    agent: str,
+    server_id: str,
+    forward: Vec<str>,
+    client_name: str,
+    store: Shared<Mutex<u64>>,
+    mut store_paths: Vec<str>,
+    path_input: str,
+    source_opt: Option<str>
+) -> IndexReply needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, Shim } {
+    let meta_raw = idx_meta_raw_of(params_raw.clone())
+    let session_id = session_id_of(meta_raw.clone(), agent.clone(), server_id.clone())
+    let turn = meta_turn(meta_raw.clone())
+    let call_id = meta_call_id(meta_raw.clone(), agent.clone())
+    let project = match idx_resolve_project(agent.clone(), meta_raw.clone(), forward, client_name) {
+        .Ok(p) => p,
+        .Err(e) => return idx_error_reply(idx_project_error_line(e)),
+    }
+    let host_roots = idx_host_roots(meta_raw.clone(), params_raw.clone())
+    let items = match idx_path_items(IdxProject {
+        worktree: project.worktree.clone(),
+        common_dir: project.common_dir.clone(),
+        project_key: project.project_key.clone(),
+        config_dir: project.config_dir.clone(),
+        project_dir: project.project_dir.clone(),
+        db_path: project.db_path.clone(),
+        containment_root: project.containment_root.clone(),
+        agent: project.agent.clone(),
+    }, host_roots, path_input.clone(), source_opt.clone()) {
+        .Ok(v) => v,
+        .Err(reply) => return reply,
+    }
+    let raw_from = if items.len() == 1u64 {
+        items[0].label.clone()
+    } else {
+        idx_path_label(path_input.clone())
+    }
+    let from = idx_user_label(raw_from)
+    let got_file: Option<str> = if items.len() == 1u64 { items[0].file.clone() } else { .None }
+    match idx_ensure_store(store, mut store_paths, project.db_path.clone()) {
+        .Some(err) => return idx_error_reply(idx_ensure_error_line(err)),
+        .None => {}
+    }
+    if !idx_write_owner(project.config_dir.clone(), project.project_key.clone(), server_id.clone()) {
+        return idx_error_reply(idx_err_internal())
+    }
+    let sources: i64 = 0i64
+    let chunks: i64 = 0i64
+    let total_bytes: i64 = 0i64
+    let last_id: i64 = 0i64
+    let i: u64 = 0u64
+    while i < items.len() {
+        let abs_path = items[i].abs_path.clone()
+        let item_label = items[i].label.clone()
+        let item_kind = items[i].kind.clone()
+        let text = match idx_read_utf8(abs_path) {
+            .Some(v) => v,
+            .None => {
+                i = i + 1u64
+                continue
+            },
+        }
+        total_bytes = total_bytes + idx_utf8_len(text.clone())
+        let label = idx_user_label(item_label)
+        let stored = match store_text(store, session_id.clone(), project.worktree.clone(), project.agent.clone(), "path", label, idx_now_ms(), text, item_kind) {
+            .Ok(v) => v,
+            .Err(e) => return idx_error_reply(idx_store_error_line(e)),
+        }
+        chunks = chunks + stored.chunks
+        last_id = stored.source_id
+        sources = sources + 1i64
+        i = i + 1u64
+    }
+    let head = "Indexed ${sources} source(s), ${chunks} chunk(s) from "
+    let first = if sources == 1i64 && last_id > 0i64 {
+        let handle = idx_source_handle(last_id)
+        let suffix = match got_file.clone() {
+            .Some(f) => " (file: ${f})",
+            .None => "",
+        }
+        "${head}${handle}. ${idx_indexed_label_line(from.clone(), last_id)}${suffix}"
+    } else {
+        "${head}${idx_shown_label(from.clone(), .None)}."
+    }
+    let text = idx_cap_bytes(first, IDX_OUTPUT_CAP)
+    let row = JournalRow {
+        session_id,
+        worktree: project.worktree.clone(),
+        agent: project.agent.clone(),
+        kind: "index".clone(),
+        tool: "ctx_index".clone(),
+        key: .Some(from.clone()),
+        path: .Some(match got_file.clone() { .Some(f) => f, .None => from.clone() }),
+        ok: 1i64,
+        bytes: total_bytes,
+        body: text.clone(),
+        turn,
+        sandbox_bytes: total_bytes,
+        returned_bytes: idx_utf8_len(text.clone()),
+        created_ms: idx_now_ms(),
+        call_id,
+    }
+    match store_append_call(store, row) {
+        .Ok(_) => {}
+        .Err(e) => return idx_error_reply(idx_store_error_line(e)),
+    }
+    IndexReply { text: text.clone(), is_error: false, sandbox_bytes: total_bytes, outside_root: false }
 }
