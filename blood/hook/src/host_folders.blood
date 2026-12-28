@@ -1,0 +1,463 @@
+namespace context_mode_hook
+
+// Host-granted folders and the per-request MCP envelope helpers the server asks the host with.
+// Folder containment itself stays in index.blood (idx_allowed_root / idx_path_allowed_root).
+
+const HF_PROTOCOL_VERSION_META: str = "io.modelcontextprotocol/protocolVersion"
+const HF_CLIENT_CAPABILITIES_META: str = "io.modelcontextprotocol/clientCapabilities"
+const HF_CLIENT_INFO_META: str = "io.modelcontextprotocol/clientInfo"
+const HF_CLAUDE_SESSION_META: str = "claudecode/sessionId"
+const HF_CLAUDE_TMP_ENV: str = "CLAUDE_CODE_TMPDIR"
+const HF_CLAUDE_TMP_DEFAULT: str = "/tmp"
+const HF_CLAUDE_USER_PREFIX: str = "claude-"
+const HF_SCRATCHPAD_DIR: str = "scratchpad"
+const HF_FILE_PREFIX: str = "file:"
+
+/// Internal job parameter carrying host-granted roots the server resolved itself (Claude Code scratchpad).
+pub const HOST_ROOTS_FIELD: str = "_cm_host_roots"
+
+/// True when a params `_meta` object carries the reserved 2026-07-28 protocol claim.
+pub fn host_is_modern_params(params_raw: str) -> bool {
+    let bytes = std.bytes.of_str(params_raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let meta = match pt_jc_field(c, "_meta".clone()) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if !pt_jc_is_obj(meta) {
+        return false
+    }
+    pt_jc_field(meta, HF_PROTOCOL_VERSION_META.clone()).is_some()
+}
+
+/// True when a `_meta` object's clientCapabilities declare `roots` (the key is present).
+pub fn host_envelope_lists_roots(meta_raw: str) -> bool {
+    let bytes = std.bytes.of_str(meta_raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let caps = match pt_jc_field(c, HF_CLIENT_CAPABILITIES_META.clone()) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if !pt_jc_is_obj(caps) {
+        return false
+    }
+    pt_jc_field(caps, "roots".clone()).is_some()
+}
+
+/// True when a call's `_meta` envelope declares roots capability.
+pub fn host_params_declare_roots(params_raw: str) -> bool {
+    let bytes = std.bytes.of_str(params_raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let meta = match pt_jc_field(c, "_meta".clone()) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if !pt_jc_is_obj(meta) {
+        return false
+    }
+    let raw: [u8] = try { meta.raw()? } catch { std.json.Bad { .. } => return false }
+    let text: Result<str, std.Malformed> = try { std.text.from_utf8_slice(raw)? }
+    match text {
+        .Ok(s) => host_envelope_lists_roots(s),
+        .Err(_) => false,
+    }
+}
+
+/// True when a retried call carries a valid `inputResponses.roots` answer (the
+/// SDK's inputResponse(responses, "roots").kind === "roots").
+pub fn host_input_roots_present(params_raw: str) -> bool {
+    let bytes = std.bytes.of_str(params_raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let responses = match pt_jc_field(c, "inputResponses".clone()) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if !pt_jc_is_obj(responses) {
+        return false
+    }
+    let entry = match pt_jc_field(responses, "roots".clone()) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if !pt_jc_is_obj(entry) {
+        return false
+    }
+    match pt_jc_field(entry, "roots".clone()) {
+        .Some(v) => pt_jc_is_arr(v),
+        .None => false,
+    }
+}
+
+/// The old server's dispatch condition: modern envelope declaring roots, no roots answer yet.
+pub fn host_wants_roots_input(params_raw: str) -> bool {
+    host_is_modern_params(params_raw.clone()) && host_params_declare_roots(params_raw.clone()) && !host_input_roots_present(params_raw)
+}
+
+/// True when a legacy `initialize` params object declares client capability roots.
+pub fn host_init_declares_roots(init_params_raw: str) -> bool {
+    let bytes = std.bytes.of_str(init_params_raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let caps = match pt_jc_field(c, "capabilities".clone()) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    pt_jc_is_obj(caps) && pt_jc_field(caps, "roots".clone()).is_some()
+}
+
+/// The reserved envelope keys present in a call's `_meta`, as a JSON object, so the
+/// Node child can be initialized on the same protocol era as the real host.
+pub fn host_envelope_meta_from_params(params_raw: str) -> Option<str> {
+    let bytes = std.bytes.of_str(params_raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let meta = match pt_jc_field(c, "_meta".clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !pt_jc_is_obj(meta) {
+        return .None
+    }
+    let keys: Vec<str> = [
+        HF_PROTOCOL_VERSION_META.clone(),
+        HF_CLIENT_CAPABILITIES_META.clone(),
+        HF_CLIENT_INFO_META.clone(),
+    ]
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let first = true
+    for key in keys {
+        let raw = match raw_field(meta, key.clone()) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        out.push_str(quote_json(key))
+        out.push_byte(':')
+        out.push_str(raw)
+    }
+    out.push_byte('}')
+    let text: Result<str, std.Malformed> = try { out.to_str()? }
+    match text {
+        .Ok(s) => if s == "{}" { .None } else { .Some(s) },
+        .Err(_) => .None,
+    }
+}
+
+/// Client name declared in a modern envelope, when present.
+pub fn host_client_name_from_params(params_raw: str) -> Option<str> {
+    let bytes = std.bytes.of_str(params_raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let meta = match pt_jc_field(c, "_meta".clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !pt_jc_is_obj(meta) {
+        return .None
+    }
+    let info = match pt_jc_field(meta, HF_CLIENT_INFO_META.clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !pt_jc_is_obj(info) {
+        return .None
+    }
+    pt_jc_str(info, "name".clone())
+}
+
+/// Re-encode a JSON object line with only its `id` field replaced.
+pub fn host_rewrite_id(line: str, new_id_raw: str) -> str {
+    let bytes = std.bytes.of_str(line)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let result: Option<str> = try {
+        let kind = c.kind()?
+        if !(kind is .Object) {
+            return line.clone()
+        }
+        let out = std.bytes.Bytes.new()
+        out.push_byte('{')
+        let first = true
+        let cur = c
+        loop {
+            match (try { cur.next_field()? }) {
+                .Ok(.Some(f)) => {
+                    if !first {
+                        out.push_byte(',')
+                    }
+                    first = false
+                    if f.key_eq("id") {
+                        out.push_str("\"id\":")
+                        out.push_str(new_id_raw.clone())
+                    } else {
+                        out.push_byte('"')
+                        out.push_bytes(f.key_raw)
+                        out.push_byte('"')
+                        out.push_byte(':')
+                        let vr = f.value.raw()?
+                        out.push_bytes(vr)
+                    }
+                }
+                .Ok(.None) => break,
+                .Err(_) => break,
+            }
+        }
+        out.push_byte('}')
+        let text = out.to_str()?
+        .Some(text)
+    } catch {
+        _ => .Some(line.clone()),
+    }
+    match result {
+        .Some(s) => s,
+        .None => line.clone(),
+    }
+}
+
+/// A response message line without a method, keyed by its raw id token; None if absent.
+pub fn host_response_id(line: str) -> Option<str> {
+    let bytes = std.bytes.of_str(line)
+    let c = std.json.Cursor.new(bytes.view_of())
+    if str_field(c, "method".clone()).is_some() {
+        return .None
+    }
+    raw_field(c, "id".clone())
+}
+
+fn hf_host_is_localhost(host: str) -> bool {
+    if host == "" {
+        return true
+    }
+    std.text.eq_ignore_ascii_case(host.clone(), "localhost".clone())
+}
+
+fn hf_percent_decode_path(path: str) -> Option<str> {
+    let bytes = std.bytes.of_str(path)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '%' {
+            if i + 2u64 >= bytes.len() {
+                return .None
+            }
+            let hi = idx_hex_nibble(bytes[i + 1u64])
+            let lo = idx_hex_nibble(bytes[i + 2u64])
+            let h = match hi { .Some(v) => v, .None => return .None }
+            let l = match lo { .Some(v) => v, .None => return .None }
+            let dec = (h << 4u8) | l
+            if dec == '/' {
+                return .None
+            }
+            out.push_byte(dec)
+            i = i + 3u64
+            continue
+        }
+        out.push_byte(b)
+        i = i + 1u64
+    }
+    let text: Result<str, std.Malformed> = try { out.to_str()? }
+    match text {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+fn hf_normalize_url_path(path: str) -> str {
+    let parts = pt_components(path)
+    let stack: Vec<str> = []
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let p = parts[i].clone()
+        if p == "." {
+            // drop
+        } else if p == ".." {
+            if stack.len() > 0u64 {
+                match (try { stack.pop()? }) {
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
+            }
+        } else {
+            stack.push(p.clone())
+        }
+        i = i + 1u64
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('/')
+    let j: u64 = 0u64
+    while j < stack.len() {
+        if j > 0u64 {
+            out.push_byte('/')
+        }
+        out.push_str(stack[j].clone())
+        j = j + 1u64
+    }
+    if parts.len() > 0u64 && parts[parts.len() - 1u64] == ".." && out.len() > 1u64 {
+        out.push_byte('/')
+    }
+    out.to_str() ?? "/"
+}
+
+/// Node's `fileURLToPath` for a local file URL, or None when Node would throw.
+pub fn host_file_url_to_path(uri: str) -> Option<str> {
+    if !uri.starts_with(HF_FILE_PREFIX.clone()) {
+        return .None
+    }
+    let n = uri.len()
+    let mut_rest: str = pt_str_slice(uri.clone(), 5u64, n)
+    let rest_bytes = std.bytes.of_str(mut_rest.clone())
+    let mut_cut = rest_bytes.len()
+    let ci: u64 = 0u64
+    while ci < rest_bytes.len() {
+        if rest_bytes[ci] == '?' || rest_bytes[ci] == '#' {
+            mut_cut = ci
+            break
+        }
+        ci = ci + 1u64
+    }
+    mut_rest = pt_str_slice(mut_rest, 0u64, mut_cut)
+    let rest = std.text.replace(mut_rest, "\\", "/")
+    let mut_path: str = "".clone()
+    if rest.starts_with("//") {
+        let after = pt_str_slice(rest.clone(), 2u64, rest.len())
+        let slash: Result<u64, std.NotFound> = try { after.find("/".clone())? }
+        match slash {
+            .Ok(pos) => {
+                let host = pt_str_slice(after.clone(), 0u64, pos)
+                if !hf_host_is_localhost(host) {
+                    return .None
+                }
+                mut_path = pt_str_slice(after.clone(), pos, after.len())
+            }
+            .Err(_) => {
+                if !hf_host_is_localhost(after) {
+                    return .None
+                }
+                mut_path = "/".clone()
+            }
+        }
+    } else if rest.starts_with("/") {
+        mut_path = rest.clone()
+    } else if rest == "" {
+        mut_path = "/".clone()
+    } else {
+        mut_path = "/${rest}"
+    }
+    let decoded = match hf_percent_decode_path(mut_path) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some(hf_normalize_url_path(decoded))
+}
+
+fn hf_lstat_owned(p: str, uid: u32) -> bool needs { std.os.Libc } {
+    let res: Result<std.sys.CStat, std.os.Errno> = try { std.os.lstat(p)? }
+    match res {
+        .Ok(st) => {
+            let meta = std.sys.stat_meta(st)
+            meta.kind is .Dir && std.sys.stat_uid(st) == uid
+        }
+        .Err(_) => false,
+    }
+}
+
+/// Claude Code's per-session scratchpad folder, when present and owned by this uid with no link on the way.
+pub fn host_scratchpad_of(agent: str, meta_raw: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if agent != "claude-code" {
+        return .None
+    }
+    let uid = match std.os.current_euid() {
+        .Some(u) => u,
+        .None => return .None,
+    }
+    let meta_bytes = std.bytes.of_str(meta_raw)
+    let meta_c = std.json.Cursor.new(meta_bytes.view_of())
+    let from_meta: Option<str> = pt_jc_str(meta_c, HF_CLAUDE_SESSION_META.clone())
+    let sid = match from_meta {
+        .Some(v) => v,
+        .None => match std.sys.Env.var("CLAUDE_CODE_SESSION_ID".clone()) {
+            .Some(v) => if v == "" { return .None } else { v },
+            .None => return .None,
+        },
+    }
+    if sid == "" || sid == "." || sid == ".." || sid.contains("/") {
+        return .None
+    }
+    let tmp = match std.sys.Env.var(HF_CLAUDE_TMP_ENV.clone()) {
+        .Some(v) => if v == "" { HF_CLAUDE_TMP_DEFAULT.clone() } else { v },
+        .None => HF_CLAUDE_TMP_DEFAULT.clone(),
+    }
+    let user_dir = std.path.join(tmp, "${HF_CLAUDE_USER_PREFIX}${uid}")
+    if !hf_lstat_owned(user_dir.clone(), uid) {
+        return .None
+    }
+    let names = match pt_list_names(user_dir.clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let i: u64 = 0u64
+    while i < names.len() {
+        let slug_dir = std.path.join(user_dir.clone(), names[i].clone())
+        let session_dir = std.path.join(slug_dir.clone(), sid.clone())
+        let dir = std.path.join(session_dir.clone(), HF_SCRATCHPAD_DIR.clone())
+        if hf_lstat_owned(dir.clone(), uid) && hf_lstat_owned(session_dir.clone(), uid) && hf_lstat_owned(slug_dir.clone(), uid) {
+            return .Some(dir)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// The first file root in a `roots/list` result, as a path; None on error, malformed result or no file root.
+pub fn host_workspace_from_roots_result(result_raw: str) -> Option<str> {
+    let bytes = std.bytes.of_str(result_raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    if !pt_jc_is_obj(c) {
+        return .None
+    }
+    let roots = match pt_jc_field(c, "roots".clone()) {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    if !pt_jc_is_arr(roots) {
+        return .None
+    }
+    let i: u64 = 0u64
+    while pt_jc_at(roots, i) is .Some(item) {
+        if !pt_jc_is_obj(item) {
+            return .None
+        }
+        let uri = match pt_jc_str(item, "uri".clone()) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        if uri.starts_with(HF_FILE_PREFIX.clone()) {
+            return host_file_url_to_path(uri)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Extract the first file root path from a host JSON-RPC response line.
+pub fn host_workspace_from_roots_answer(line: str) -> Option<str> {
+    let bytes = std.bytes.of_str(line)
+    let c = std.json.Cursor.new(bytes.view_of())
+    if !pt_jc_is_obj(c) {
+        return .None
+    }
+    if pt_jc_field(c, "error".clone()).is_some() {
+        return .None
+    }
+    let result = match pt_jc_field(c, "result".clone()) {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    let result_bytes: [u8] = try { result.raw()? } catch { std.json.Bad { .. } => return .None }
+    let text: Result<str, std.Malformed> = try { std.text.from_utf8_slice(result_bytes)? }
+    match text {
+        .Ok(s) => host_workspace_from_roots_result(s),
+        .Err(_) => .None,
+    }
+}
