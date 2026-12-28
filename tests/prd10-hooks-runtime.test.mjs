@@ -10,7 +10,7 @@ import path, { dirname, join, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { handleHook } from "../src/core/hooks/dispatch.ts";
 import { ctxSearch } from "../src/core/tools/search.ts";
-import { ctxStats } from "../src/core/tools/stats.ts";
+import { callCtxTool } from "./_lib/binary-tools.mjs";
 import { chunkText } from "../src/core/index/chunk.ts";
 import { getAdapter, ADAPTERS, hasRecall, hasReplace } from "../src/adapters/table.ts";
 import { SEARCH_TWIN_LINE, PERSISTED_FILE_LINE, SEARCH_WRAPPER_FILE, COMPACT_POINTER_LINE, OUTPUT_CAP, REPLACE_TRIGGER_BYTES, REPLACE_RETURN_BYTES, REPLACE_CHUNK_BYTES, SYNC_INDEX_MAX_BYTES, PENDING_COMPACT_META_PREFIX, DECISION_OPTION_KEY, DECISION_SOURCE, RECALL_BUDGET_BYTES, RECALL_CLOSE_TAG, RECALL_OPEN_TAG, STATE_BUDGET, HOOK_TIMEOUT_MS,D5_LAST_HOOK_ERROR, MCP_HINT_EVERY, PARSE_ERROR_DENY_LINE, POLICY_UNREADABLE_LINE, REPLACE_HANDLE_LINE, REQUIRE_SECURITY_ENV, TOOL_ORDER, prefixToolNames } from "../src/core/contracts/constants.ts";
@@ -618,7 +618,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     assert.equal(rows[0].sandbox_bytes, Buffer.byteLength(text));
     assert.equal(rows[0].returned_bytes, Buffer.byteLength(replaced), "returned_bytes is the replace text the model got");
     assert.equal(rows[0].blen, text.length, "the row body stays the whole text");
-    const reply = await ctxStats.handler({}, searchCtx(p.session_id));
+    const reply = await callCtxTool("ctx_stats", {}, searchCtx(p.session_id));
     const s = statsSession(reply.text, p.session_id);
     assert.equal(s.produced, Buffer.byteLength(text));
     assert.equal(s.returned, Buffer.byteLength(replaced));
@@ -634,7 +634,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     const replaced = replacedText(out.updatedToolOutput);
     const rows = await waitRows("SELECT sandbox_bytes, returned_bytes FROM events WHERE session_id = ? AND tool = 'Read'", [p.session_id], 1);
     assert.deepEqual(rows.map((r) => ({ ...r })), [{ sandbox_bytes: Buffer.byteLength(text), returned_bytes: Buffer.byteLength(replaced) }]);
-    const s = statsSession((await ctxStats.handler({}, searchCtx(p.session_id))).text, p.session_id);
+    const s = statsSession((await callCtxTool("ctx_stats", {}, searchCtx(p.session_id))).text, p.session_id);
     assert.deepEqual(s, { produced: Buffer.byteLength(text), returned: Buffer.byteLength(replaced), saved: Buffer.byteLength(text) - Buffer.byteLength(replaced) });
   });
 
@@ -644,7 +644,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     const p = cc({ hook_event_name: "PostToolUse", agent_id: "sub-1437", agent_type: "sheller", tool_name: "Bash", tool_input: { command: "cat big.log", description: "needle target" }, tool_use_id: "toolu_s1437", tool_response: { stdout: text, stderr: "", interrupted: false, isImage: false } });
     const replaced = replacedText(parsed(await handleHook("claude-code", p, env)).updatedToolOutput);
     await waitRows("SELECT 1 FROM events WHERE session_id = ? AND kind = 'cmd'", [p.session_id], 1);
-    const reply = (await ctxStats.handler({}, searchCtx(p.session_id))).text;
+    const reply = (await callCtxTool("ctx_stats", {}, searchCtx(p.session_id))).text;
     const line = reply.split("\n").find((l) => l.startsWith("| agent claude-code/sheller |"));
     assert.ok(line !== undefined, "no subagent row in the table: " + reply);
     const [made, sent] = line.split("|").slice(2, 4).map((c) => Number(c.trim().split(" ")[0]));

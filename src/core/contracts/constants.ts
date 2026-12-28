@@ -452,7 +452,6 @@ export const AGENT_ARG = "--agent"; // hook entry argv flag (impl/09 §5.2 step 
 // M4 tools-session (impl/06 §2-§6; DEVIATIONS D-M4-arch-3..5). impl/06 gives these as exact reply texts,
 // so they are fixed lines here, not ERROR_TEXT keys (same rule as CANCELLED_LINE); impl/06 owns no constant.
 export const DECAY_SCALE = 1000; // impl/06 §2 step 6: undoes the x1000 baked into DECAY_X1000
-export const PERCENT_SCALE = 100; // impl/06 §5: reduction_pct = saved / max(1, produced) * 100
 export const SQLITE_BUSY_CODE = 5; // impl/06 §6 errors: SQLITE_BUSY primary code (via SQLITE_PRIMARY_CODE_MASK) -> PURGE_BUSY_LINE
 
 // ctx_resume (impl/06 §4 errors and step 5)
@@ -463,72 +462,8 @@ export function RESUME_NO_ROW_LINE(seq: number): string {
 }
 export const RESUME_EMPTY_LINE = "ctx_resume: no journal rows for this session yet."; // not an error (step 5)
 
-// ctx_stats (impl/06 §5; DEVIATIONS D-M4-arch-4: sums sandbox_bytes/returned_bytes)
-export const STATS_UNKNOWN_FIELD_LINE = "ctx_stats: unknown field — this tool takes no arguments.";
-export function STATS_SUMMARY(allTimePct: number, sessionPct: number): string {
-  return `ctx_stats: ${allTimePct}% kept out all-time, ${sessionPct}% this session.`;
-}
-export const STATS_COLUMNS = Object.freeze(["Scope", "Produced", "Returned", "Saved", "Reduction %"] as const);
 // D-1437-STATS-ROW-1: the subagent type stored when a subagent call names none (ADR-0016: agent_id alone marks it).
 export const SUBAGENT_NO_TYPE = "subagent";
-export const STATS_NO_DATA = "no data — no tool calls recorded yet"; // step 4, PRD §12
-// D-STATS-REPORT-1: the detailed report, in a ```text block above the table. Plain text, at most
-// STATS_WIDTH columns per line, same journal -> same bytes. Positive labels only.
-export const STATS_WIDTH = 80;
-export const STATS_BYTES_PER_TOKEN = 4; // a rough estimate, labelled "about" in the report
-export const STATS_MAX_TOOL_ROWS = 12;
-// Report layout (columns) and units; stats.ts holds no number literal but 0 and 1 (M4 lint).
-export const STATS_LABEL_W = 21; // label column, two spaces of indent before it
-export const STATS_LABEL_MAX = 20; // longest label text; a longer one ends in "…"
-export const STATS_CALLS_W = 7;
-export const STATS_NUM_W = 11;
-export const STATS_PCT_W = 8;
-export const STATS_KIND_W = 9;
-export const STATS_HEAD_BAR = 40;
-export const STATS_ROW_BAR = 8;
-export const STATS_KIND_BAR = 20;
-export const STATS_KIB = 1024;
-export const STATS_MILLION = 1_000_000;
-export const STATS_MS_PER_MINUTE = 60_000;
-export const STATS_MINUTES_PER_HOUR = 60;
-export const STATS_HOURS_PER_DAY = 24;
-export const STATS_CLOCK_DIGITS = 2;
-export const STATS_REPORT_TITLE = "context-mode stats";
-export const STATS_EMPTY_LINES = Object.freeze([
-  "Ready. Your savings show up here after the first tool call.",
-  "Large outputs from ctx_execute, ctx_batch and ctx_index stay in the",
-  "sandbox, and only the short answer goes to the chat.",
-] as const);
-// Journal kinds in report order (schema.ts events.kind; `cost` rows are usage events, not shown).
-export const STATS_KIND_LABELS = Object.freeze([
-  // D-STATS-FIX-1 (8): the first five rows are call kinds, so they add up to the calls of the scope line.
-  ["index", "Content indexed"], ["edit", "File edits"], ["toolerr", "Issues kept"],
-  ["decision", "Your decisions"], ["cmd", "Other tool calls"], ["prompt", "Your prompts"],
-] as const);
-export const STATS_JOURNAL_HINTS = Object.freeze([
-  "ctx_resume brings back your last task, files changed and open issues",
-  "after a compact or a restart; ctx_search finds indexed content by words.",
-] as const);
-
-// D-STATS-VALUE-1: the business-value lines of the report (context window, hook work, largest outputs,
-// index and search, last 7 days, footer). Same rules: plain text, STATS_WIDTH columns, no clock.
-export const STATS_WINDOW_TOKENS = 200_000; // Claude context window size (Anthropic models overview), labelled "about"
-export const STATS_THOUSAND = 1000; // K, M, B, T steps of a token count
-export const STATS_WHOLE_FROM = 10; // at or past this, a whole number (token steps, windows); below it one decimal
-export const STATS_DAYS = 7; // UTC days in "Last 7 days", ending on the day of the latest row
-export const STATS_TOP_OUTPUTS = 3;
-export const STATS_CARD_W = 19; // one card column: 4 cards = 76 columns with the indent
-export const STATS_DAY_BAR = 48; // the largest day of the "Last 7 days of use" chart
-// D-STATS-FIX-1 (3): the two assumptions of the token line, named on the line below it.
-export const STATS_TOKEN_NOTE = "  (at 4 bytes per token; a Claude context window is 200K tokens)";
-// The plugin's own ways of saving, in bar order: [key, bar character, legend name].
-export const STATS_WAYS = Object.freeze([
-  ["sandbox", "█", "sandbox run"], ["index", "▓", "index + search"],
-  ["redirect", "▒", "hook sent to sandbox"], ["replace", "░", "hook cut down"],
-] as const);
-export const STATS_INDEX_TOOLS: readonly string[] = Object.freeze(["ctx_index", "ctx_search"]);
-// D-STATS-FIX-1 (11): the funnel link carries UTM; the repo line reads ISSUE_REPO_SLUG (one place for the org move).
-export const STATS_FOOTER_URL = "https://contextmode.ai/?utm_source=ctx_stats&utm_medium=stats&utm_content=footer";
 
 // ctx_purge (impl/06 §6)
 export const PURGE_SCOPES = Object.freeze(["session", "source", "project"] as const);

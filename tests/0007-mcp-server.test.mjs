@@ -18,7 +18,6 @@ import * as C from "../src/core/contracts/constants.ts";
 import { ERROR_TEXT } from "../src/core/contracts/errors.ts";
 import { DESCRIPTION_CAP, SURFACE_CAP } from "../src/core/contracts/constants.ts";
 import { ctxResume } from "../src/core/tools/resume.ts";
-import { ctxStats } from "../src/core/tools/stats.ts";
 import { ctxPurge } from "../src/core/tools/purge.ts";
 import { ctxDoctor } from "../src/core/tools/doctor.ts";
 import { ctxUpgrade } from "../src/core/tools/upgrade.ts";
@@ -30,20 +29,20 @@ import * as opencodePlugin from "../src/entries/opencode.ts";
 import { spawnBundle } from "../e2e/harness/mcp-client.mjs";
 
 describe("ADR-0005 tool registry", { concurrency: CONC }, () => {
-  // Unit tests for src/core/tools/registry.ts (impl/11 §1). TOOLS holds the eight TypeScript handlers;
-  // ctx_index is served by the Blood binary and its schema lives in blood/hook/tools.json -> TOOL_SURFACE.
+  // Unit tests for src/core/tools/registry.ts (impl/11 §1). TOOLS holds the seven TypeScript handlers;
+  // ctx_index and ctx_stats are served by the Blood binary and their schemas live in blood/hook/tools.json -> TOOL_SURFACE.
 
-  test("TOOLS has exactly the 8 built tools in TOOL_ORDER order (ctx_index is served by Blood)", () => {
-    assert.deepEqual(TOOLS.map((t) => t.name), C.TOOL_ORDER.filter((name) => name !== "ctx_index"));
+  test("TOOLS has exactly the 7 built tools in TOOL_ORDER order (ctx_index and ctx_stats are served by Blood)", () => {
+    assert.deepEqual(TOOLS.map((t) => t.name), C.TOOL_ORDER.filter((name) => name !== "ctx_index" && name !== "ctx_stats"));
   });
 
   test("TOOLS is frozen", () => {
     assert.ok(Object.isFrozen(TOOLS));
   });
 
-  test("readOnly is true only for ctx_search, ctx_resume, ctx_stats", () => {
+  test("readOnly is true only for ctx_search, ctx_resume", () => {
     const readOnlyNames = TOOLS.filter((t) => t.readOnly).map((t) => t.name).sort();
-    assert.deepEqual(readOnlyNames, ["ctx_resume", "ctx_search", "ctx_stats"]);
+    assert.deepEqual(readOnlyNames, ["ctx_resume", "ctx_search"]);
   });
 
   test("alwaysLoad is true only for ctx_execute", () => {
@@ -66,7 +65,7 @@ describe("ADR-0005 tool registry", { concurrency: CONC }, () => {
 
   // impl/11 §1 step 1, D-M4-arch-3: from M4 the session tools are the real modules, not the not-built stub.
 
-  for (const [name, mod] of [["ctx_resume", ctxResume], ["ctx_stats", ctxStats], ["ctx_purge", ctxPurge]]) {
+  for (const [name, mod] of [["ctx_resume", ctxResume], ["ctx_purge", ctxPurge]]) {
     test(name + " uses the real module's handler and schema (M4 stub dropped)", () => {
       const t = TOOLS.find((x) => x.name === name);
       assert.equal(t.handler, mod.handler);

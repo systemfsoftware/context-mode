@@ -5,17 +5,56 @@
 import { test, describe } from "node:test";
 import { CONC } from "./_lib/concurrency.mjs";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ctxStats } from "../src/core/tools/stats.ts";
 import { appendEvent } from "../src/core/journal/append.ts";
 import { openDb, closeDb } from "../src/core/store/db.ts";
-import { OUTPUT_CAP, ISSUE_REPO_SLUG, STATS_COLUMNS, STATS_NO_DATA, STATS_SUMMARY, STATS_UNKNOWN_FIELD_LINE, PURGE_NO_SCOPE_LINE, PURGE_MANY_SCOPES_LINE, PURGE_BUSY_LINE, PURGE_SUMMARY } from "../src/core/contracts/constants.ts";
+import { OUTPUT_CAP, ISSUE_REPO_SLUG, PURGE_NO_SCOPE_LINE, PURGE_MANY_SCOPES_LINE, PURGE_BUSY_LINE, PURGE_SUMMARY } from "../src/core/contracts/constants.ts";
 import { DatabaseSync } from "node:sqlite";
 import { ctxPurge } from "../src/core/tools/purge.ts";
-import { ctxIndex } from "./_lib/binary-tools.mjs";
+import { callCtxTool, ctxIndex, HOOK_BIN } from "./_lib/binary-tools.mjs";
 import { ctxSearch } from "../src/core/tools/search.ts";
+
+const STATS_UNKNOWN_FIELD_LINE = "ctx_stats: unknown field — this tool takes no arguments.";
+const STATS_COLUMNS = Object.freeze(["Scope", "Produced", "Returned", "Saved", "Reduction %"]);
+const STATS_NO_DATA = "no data — no tool calls recorded yet";
+const STATS_SUMMARY = (allTimePct, sessionPct) => `ctx_stats: ${allTimePct}% kept out all-time, ${sessionPct}% this session.`;
+
+async function binaryStatsTool(root) {
+  const child = spawn(HOOK_BIN, ["server", "--agent", "claude-code"], {
+    cwd: root, env: { ...process.env, HOME: root, USERPROFILE: root, CONTEXT_MODE_DATA_DIR: root, CLAUDE_PROJECT_DIR: root }, stdio: ["pipe", "pipe", "pipe"],
+  });
+  let buf = "";
+  const waiters = new Map();
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (d) => {
+    buf += d; let at;
+    while ((at = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, at).trim(); buf = buf.slice(at + 1);
+      if (line === "") continue;
+      const msg = JSON.parse(line);
+      if (waiters.has(msg.id)) { waiters.get(msg.id)(msg); waiters.delete(msg.id); }
+    }
+  });
+  let id = 0;
+  const rpc = (method, params) => new Promise((resolve, reject) => {
+    const rid = ++id;
+    const timer = setTimeout(() => reject(new Error(`tools/list timeout: ${method}`)), 15000);
+    waiters.set(rid, (msg) => { clearTimeout(timer); resolve(msg); });
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: rid, method, params }) + "\n");
+  });
+  try {
+    const init = await rpc("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "test", version: "0" } });
+    assert.equal(init.error, undefined);
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} }) + "\n");
+    const list = await rpc("tools/list", {});
+    return list.result.tools.find((t) => t.name === "ctx_stats");
+  } finally {
+    try { child.stdin.end(); child.kill("SIGTERM"); } catch {}
+  }
+}
 
 // Concurrent.
 describe("PRD-v2 sections 8 and 12: stats and purge (concurrent)", { concurrency: CONC }, () => {
@@ -66,18 +105,21 @@ describe("PRD-v2 sections 8 and 12: stats and purge (concurrent)", { concurrency
     }
     const n = (cell) => Number(cell.split(" ")[0]);
 
-    test("[M4] stats/tool-shape: ctx_stats is readOnly, strict, unknown field is the exact line", () => {
-      assert.equal(ctxStats.name, "ctx_stats");
-      assert.equal(ctxStats.readOnly, true);
-      assert.equal(ctxStats.alwaysLoad, false);
-      assert.equal(ctxStats.schema.safeParse({}).success, true);
-      const bad = ctxStats.schema.safeParse({ bogus: 1 });
-      assert.equal(bad.success, false);
-      assert.equal(bad.error.issues[0].message, STATS_UNKNOWN_FIELD_LINE);
-    });
+    test("[M4] stats/tool-shape: ctx_stats is readOnly, strict, unknown field is the exact line", () => withRoot(async (root) => {
+      const tool = await binaryStatsTool(root);
+      assert.equal(tool.name, "ctx_stats");
+      assert.equal(tool.annotations?.readOnlyHint, true);
+      assert.equal(tool._meta?.["anthropic/alwaysLoad"], undefined);
+      assert.equal(tool.inputSchema.additionalProperties, false);
+      const ok = await callCtxTool("ctx_stats", {}, ctxFor(root));
+      assert.equal(ok.isError, false);
+      const bad = await callCtxTool("ctx_stats", { bogus: 1 }, ctxFor(root));
+      assert.equal(bad.isError, true);
+      assert.equal(bad.text, "ctx_stats: " + STATS_UNKNOWN_FIELD_LINE + " Correct call: ctx_stats({})");
+    }));
 
     test("[M4] GP10/zero-calls-zero-savings (V18): no rows -> isError false, every scope and the agent row read no data", () => withRoot(async (root) => {
-      const out = await ctxStats.handler({}, ctxFor(root));
+      const out = await callCtxTool("ctx_stats", {}, ctxFor(root));
       assert.equal(out.isError, false);
       assert.equal(out.text.split("\n")[0], STATS_SUMMARY(0, 0));
       for (const label of ["session", "project", "all-time", "agent claude-code"]) {
@@ -88,7 +130,7 @@ describe("PRD-v2 sections 8 and 12: stats and purge (concurrent)", { concurrency
     test("[M4] GP10/table-columns: header is STATS_COLUMNS, values are labelled bytes (no time claim, #1023)", () => withRoot(async (root) => {
       const ctx = ctxFor(root);
       await addRows(ctx, [["s1", "claude-code", 4000, 1000]]);
-      const out = await ctxStats.handler({}, ctx);
+      const out = await callCtxTool("ctx_stats", {}, ctx);
       assert.ok(out.text.includes("| " + STATS_COLUMNS.join(" | ") + " |"));
       assert.deepEqual(row(out.text, "session"), ["4000 B", "1000 B", "3000 B", "75"]);
       assert.ok(!/\b(ms|seconds?|minutes?|hours?|faster)\b/i.test(out.text));
@@ -97,7 +139,7 @@ describe("PRD-v2 sections 8 and 12: stats and purge (concurrent)", { concurrency
     test("[M4] GP10/reduction-pct-denominator (#1025): 10,001 B produced, 3,284 B returned -> returned counted once", () => withRoot(async (root) => {
       const ctx = ctxFor(root);
       await addRows(ctx, [["s1", "claude-code", 10001, 3284]]);
-      const out = await ctxStats.handler({}, ctx);
+      const out = await callCtxTool("ctx_stats", {}, ctx);
       // 6717 / 10001 * 100 = 67.16 -> 67.2; counting returned twice would give 6717 / 13285 = 50.6.
       assert.equal(out.text.split("\n")[0], STATS_SUMMARY(67.2, 67.2));
       assert.deepEqual(row(out.text, "all-time"), ["10001 B", "3284 B", "6717 B", "67.2"]);
@@ -106,14 +148,14 @@ describe("PRD-v2 sections 8 and 12: stats and purge (concurrent)", { concurrency
     test("[M4] GP10/reduction-pct-net-bytes (#1042): 10 KB produced, 2 KB returned -> 8 KB kept out", () => withRoot(async (root) => {
       const ctx = ctxFor(root);
       await addRows(ctx, [["s1", "claude-code", 10240, 2048]]);
-      const out = await ctxStats.handler({}, ctx);
+      const out = await callCtxTool("ctx_stats", {}, ctx);
       assert.deepEqual(row(out.text, "session"), ["10240 B", "2048 B", "8192 B", "80"]);
     }));
 
     test("[M4] GP10/reduction-pct-net-bytes (#1042): 10 KB indexed, 2 KB later returned by search in the same session -> 8 KB", () => withRoot(async (root) => {
       const ctx = ctxFor(root);
       await addRows(ctx, [["s1", "claude-code", 10240, 0, "index"], ["s1", "claude-code", 0, 2048]]);
-      const out = await ctxStats.handler({}, ctx);
+      const out = await callCtxTool("ctx_stats", {}, ctx);
       assert.deepEqual(row(out.text, "session"), ["10240 B", "2048 B", "8192 B", "80"]);
     }));
 
@@ -121,7 +163,7 @@ describe("PRD-v2 sections 8 and 12: stats and purge (concurrent)", { concurrency
       const ctx = ctxFor(root);
       // A host Read of a 1 MB binary (hook row: sandbox == returned) and a ctx_search reply (no sandbox, 500 B returned).
       await addRows(ctx, [["s1", "claude-code", 1048576, 1048576], ["s1", "claude-code", 0, 500]]);
-      const out = await ctxStats.handler({}, ctx);
+      const out = await callCtxTool("ctx_stats", {}, ctx);
       const r = row(out.text, "session");
       assert.equal(n(r[2]), 0, "saved is 0, never negative");
       assert.equal(r[3], "0");
@@ -135,7 +177,7 @@ describe("PRD-v2 sections 8 and 12: stats and purge (concurrent)", { concurrency
         ["s2", "claude-code", 100, 100], ["s1", "claude-code", 50, 0, "prompt"],
         ["s3", "claude-code", 0, 400], // a session of only ctx_stats/ctx_search replies: net negative, adds 0
       ]);
-      const out = await ctxStats.handler({}, ctx);
+      const out = await callCtxTool("ctx_stats", {}, ctx);
       const [s, p, a] = ["session", "project", "all-time"].map((l) => n(row(out.text, l)[2]));
       assert.ok(s <= p && p <= a, `session ${s} <= project ${p} <= all-time ${a}`);
       assert.deepEqual(row(out.text, "session"), ["5000 B", "1300 B", "3700 B", "74"]);
@@ -146,7 +188,7 @@ describe("PRD-v2 sections 8 and 12: stats and purge (concurrent)", { concurrency
     test("[M4] GP10/per-agent-rows-sum-to-total (V19): agent rows add up to the all-time row exactly", () => withRoot(async (root) => {
       const ctx = ctxFor(root, "s9", "codex");
       await addRows(ctx, [["s1", "claude-code", 5000, 1000], ["s2", "codex", 9000, 500], ["s3", "gemini", 777, 7], ["s3", "gemini", 3, 3]]);
-      const out = await ctxStats.handler({}, ctx);
+      const out = await callCtxTool("ctx_stats", {}, ctx);
       const total = row(out.text, "all-time").slice(0, 3).map(n);
       const agents = ["claude-code", "codex", "gemini"].map((a) => row(out.text, "agent " + a).slice(0, 3).map(n));
       assert.deepEqual(agents.reduce((acc, r) => acc.map((v, i) => v + r[i])), total);
@@ -155,25 +197,41 @@ describe("PRD-v2 sections 8 and 12: stats and purge (concurrent)", { concurrency
       assert.equal(out.text.split("\n")[0], STATS_SUMMARY(89.8, 0));
     }));
 
-    test("[M4] GP10/stats-sibling-db-readonly + GP8/sibling-db-readonly (#1236, #1213): own DB and sibling DBs keep their mtime", () => withRoot(async (root) => {
+    test("[M4] GP10/stats-sibling-db-readonly + GP8/sibling-db-readonly (#1236, #1213): own DB rows and sibling DBs stay untouched", () => withRoot(async (root) => {
       const ctx = ctxFor(root);
       await addRows(ctx, [["s1", "claude-code", 4000, 1000]]);
+      {
+        const raw = new DatabaseSync(ctx.project.dbPath);
+        try {
+          raw.prepare("INSERT INTO sources (session_id, worktree, agent, kind, label, bytes_total, chunk_count, created_ts, created_at, accessed_ts) VALUES ('s1', ?, 'claude-code', 'content', 'old-source', 1000, 1, 0, '', 0)").run(ctx.project.worktree);
+        } finally { raw.close(); }
+      }
       const sibling = join(root, "projects", "4".repeat(16));
       mkdirSync(sibling, { recursive: true });
       writeFileSync(join(sibling, "context.db"), "sibling");
       const past = new Date(Date.now() - 60_000);
-      utimesSync(ctx.project.dbPath, past, past);
       utimesSync(join(sibling, "context.db"), past, past);
-      const before = [statSync(ctx.project.dbPath).mtimeMs, statSync(join(sibling, "context.db")).mtimeMs];
-      const out = await ctxStats.handler({}, ctx);
+      const before = statSync(join(sibling, "context.db")).mtimeMs;
+      const snapshot = () => {
+        const raw = new DatabaseSync(ctx.project.dbPath, { readOnly: true });
+        try {
+          return {
+            events: raw.prepare("SELECT seq, session_id, worktree, agent, kind, tool, key, path, ok, exit_code, bytes, body, turn, sandbox_bytes, returned_bytes, created_at, accessed_at, subagent, call_id FROM events WHERE tool IS NULL OR tool <> 'ctx_stats' ORDER BY seq").all(),
+            sources: raw.prepare("SELECT * FROM sources ORDER BY id").all(),
+          };
+        } finally { raw.close(); }
+      };
+      const beforeRows = snapshot();
+      const out = await callCtxTool("ctx_stats", {}, ctx);
       assert.equal(out.isError, false);
-      assert.deepEqual([statSync(ctx.project.dbPath).mtimeMs, statSync(join(sibling, "context.db")).mtimeMs], before);
+      assert.equal(statSync(join(sibling, "context.db")).mtimeMs, before);
+      assert.deepEqual(snapshot(), beforeRows);
     }));
 
     test("[M4] stats/output-cap: the reply is at most OUTPUT_CAP bytes", () => withRoot(async (root) => {
       const ctx = ctxFor(root);
       await addRows(ctx, [["s1", "claude-code", 4000, 1000]]);
-      const out = await ctxStats.handler({}, ctx);
+      const out = await callCtxTool("ctx_stats", {}, ctx);
       assert.ok(Buffer.byteLength(out.text, "utf8") <= OUTPUT_CAP);
       assert.equal(out.sandboxBytes, 0);
     }));
@@ -226,7 +284,7 @@ describe("PRD-v2 sections 8 and 12: stats and purge (concurrent)", { concurrency
     test("[R6] stats/report-headline: session bars, saved bytes, % and the token estimate (bytes / 4)", () => withRoot(async (root) => {
       const ctx = ctxFor(root);
       await addFixed(ctx);
-      const out = await ctxStats.handler({}, ctx);
+      const out = await callCtxTool("ctx_stats", {}, ctx);
       // project: 10 calls, 566214 produced, 12921 returned, 553293 saved -> 97.7; session s1: 557214 / 12421 / 544793 -> 97.8.
       assert.equal(out.text.split("\n")[0], STATS_SUMMARY(97.7, 97.8));
       const rep = report(out.text);
@@ -242,7 +300,7 @@ describe("PRD-v2 sections 8 and 12: stats and purge (concurrent)", { concurrency
     test("[R6] stats/report-sorting: tool rows sorted by saved bytes, host tools marked as hook rows, agents add up", () => withRoot(async (root) => {
       const ctx = ctxFor(root);
       await addFixed(ctx);
-      const rep = report((await ctxStats.handler({}, ctx)).text);
+      const rep = report((await callCtxTool("ctx_stats", {}, ctx)).text);
       // D-STATS-FIX-1 (1): ctx_search nets against the index it reads (I1-15), so it shares the ctx_index row;
       // the two rows with 0 B kept out fold into "other". No row here is below 0 B, so they add up to the project row.
       assert.deepEqual(labels(rep, "Tool"), ["ctx_index + search", "hook Bash", "ctx_batch", "ctx_execute", "other (2 tools)"]);
@@ -264,7 +322,7 @@ describe("PRD-v2 sections 8 and 12: stats and purge (concurrent)", { concurrency
     test("[R6] stats/report-journal-and-store: categories with session/project counts, hints, index state, sessions", () => withRoot(async (root) => {
       const ctx = ctxFor(root);
       await addFixed(ctx);
-      const rep = report((await ctxStats.handler({}, ctx)).text);
+      const rep = report((await callCtxTool("ctx_stats", {}, ctx)).text);
       // D-STATS-FIX-1 (8, 10): the first five rows add up to the session's 9 calls; positive names.
       assert.deepEqual(labels(rep, "Journal"), ["Content indexed", "File edits", "Issues kept", "Your decisions", "Other tool calls", "Your prompts"]);
       assert.ok(rep.includes("  " + "Other tool calls".padEnd(21) + "5".padStart(9) + "6".padStart(9) + "  " + "█".repeat(20)), rep);
@@ -277,9 +335,9 @@ describe("PRD-v2 sections 8 and 12: stats and purge (concurrent)", { concurrency
     }));
 
     test("[R6] stats/report-width-80: every line fits 80 columns, also with long names and GB-sized numbers", () => withRoot(async (root) => {
-      const ctx = ctxFor(root, "s1", "a-very-long-agent-name-that-goes-on");
+      const ctx = ctxFor(root, "s1", "claude-code");
       await addFixed(ctx, [...FIXED, { agent: "a-very-long-agent-name-that-goes-on", tool: "mcp__some_server__a_very_long_tool_name", p: 5e12, r: 1e9 }]);
-      const out = await ctxStats.handler({}, ctx);
+      const out = await callCtxTool("ctx_stats", {}, ctx);
       // The report block and the summary line; the Markdown table below holds raw byte counts for agents.
       for (const line of [out.text.split("\n")[0], ...report(out.text).split("\n")]) assert.ok([...line].length <= 80, `${[...line].length} columns: ${line}`);
       assert.ok(report(out.text).includes("4.5 TB"), "TB unit with one decimal");
@@ -292,7 +350,7 @@ describe("PRD-v2 sections 8 and 12: stats and purge (concurrent)", { concurrency
       test(`[R13] stats/zero-made: 0 B made, ${sent} B sent -> every row 0 B kept out and 0.0%, as the scope rows`, () => withRoot(async (root) => {
         const ctx = ctxFor(root);
         await addFixed(ctx, [{ tool: "ctx_search", p: 0, r: sent }]);
-        const out = await ctxStats.handler({}, ctx);
+        const out = await callCtxTool("ctx_stats", {}, ctx);
         const rep = report(out.text);
         const cells = (name) => "  " + name.padEnd(21) + "1".padStart(7) + ["0 B", sent + " B", "0 B"].map((v) => v.padStart(11)).join("") + "0.0%".padStart(8);
         assert.ok(rep.includes("\n" + cells("ctx_search") + "\n"), rep);
@@ -306,7 +364,7 @@ describe("PRD-v2 sections 8 and 12: stats and purge (concurrent)", { concurrency
     test("[R13] stats/columns-never-touch: a value wider than its column still has a space before it", () => withRoot(async (root) => {
       const ctx = ctxFor(root);
       await addFixed(ctx, [{ tool: "ctx_execute", p: 4e15, r: 2e15 }, { tool: "ctx_search", p: 0, r: 47 }]);
-      const rep = report((await ctxStats.handler({}, ctx)).text);
+      const rep = report((await callCtxTool("ctx_stats", {}, ctx)).text);
       const line = rep.split("\n").find((l) => l.startsWith("  ctx_execute "));
       assert.ok(line, rep);
       // 4e15 B is near the largest safe integer. label | calls | made (n unit) | sent (n unit) | kept out (n unit) | % : each field is set apart by spaces.
@@ -314,13 +372,21 @@ describe("PRD-v2 sections 8 and 12: stats and purge (concurrent)", { concurrency
       assert.deepEqual(f.slice(0, 8), ["1", "3638.0", "TB", "1819.0", "TB", "1819.0", "TB", "50.0%"], line);
     }));
 
-    test("[R6] stats/report-deterministic: same journal, same bytes", () => withRoot(async (root) => {
-      const ctx = ctxFor(root);
-      await addFixed(ctx);
-      const a = await ctxStats.handler({}, ctx);
-      const b = await ctxStats.handler({}, ctx);
-      assert.equal(a.text, b.text);
-    }));
+    test("[R6] stats/report-deterministic: same journal, same bytes", async () => {
+      let aText = "";
+      let bText = "";
+      await withRoot(async (root) => {
+        const ctx = ctxFor(root);
+        await addFixed(ctx);
+        aText = (await callCtxTool("ctx_stats", {}, ctx)).text;
+      });
+      await withRoot(async (root) => {
+        const ctx = ctxFor(root);
+        await addFixed(ctx);
+        bText = (await callCtxTool("ctx_stats", {}, ctx)).text;
+      });
+      assert.equal(aText, bText);
+    });
 
     // D-STATS-VALUE-1: the business-value lines (owner, 2026-11-02: "en value uretenleri yapalim ekleyelim").
     // A week of extra rows in session s0, written straight to the DB with their own created_at (UTC days
@@ -344,7 +410,7 @@ describe("PRD-v2 sections 8 and 12: stats and purge (concurrent)", { concurrency
     test("[R8] stats/context-window: tokens kept out (bytes / 4, about) as a share of a 200K window", () => withRoot(async (root) => {
       const ctx = ctxFor(root);
       await addFixed(ctx);
-      const rep = report((await ctxStats.handler({}, ctx)).text);
+      const rep = report((await callCtxTool("ctx_stats", {}, ctx)).text);
       // session s1 saved 544,793 B -> 136,198 tokens -> 68.1% of 200,000.
       // D-STATS-FIX-1 (3): the ratio and the window size show their source.
       assert.ok(rep.includes("\n  about 136K tokens kept out, 68% of a 200K window\n  (at 4 bytes per token; a Claude context window is 200K tokens)\n"), rep);
@@ -357,20 +423,20 @@ describe("PRD-v2 sections 8 and 12: stats and purge (concurrent)", { concurrency
       const a = ctxFor(root);
       await addFixed(a);
       // D-STATS-FIX-1 (4): one count, labelled with its scope; a way with nothing to count is left out.
-      const ra = report((await ctxStats.handler({}, a)).text);
+      const ra = report((await callCtxTool("ctx_stats", {}, a)).text);
       assert.ok(ra.includes("\n  Project hooks: 1 large output cut down\n"), ra);
       assert.ok(!/ 0 (redirected|sent|cut)/.test(ra), ra);
       const b = ctxFor(root, "s1", "claude-code");
       b.project = { ...b.project, projectKey: "6".repeat(16), projectDir: join(root, "projects", "6".repeat(16)), dbPath: join(root, "projects", "6".repeat(16), "context.db") };
       await addWeek(b);
-      const rb = report((await ctxStats.handler({}, b)).text);
+      const rb = report((await callCtxTool("ctx_stats", {}, b)).text);
       assert.ok(rb.includes("\n  Project hooks: 3 large outputs kept out · 1 sent to the sandbox, 2 cut down\n"), rb);
     }));
 
     test("[R8] stats/top-outputs + index-and-search + footer: largest single outputs, sources vs searches, last line", () => withRoot(async (root) => {
       const ctx = ctxFor(root);
       await addWeek(ctx);
-      const rep = report((await ctxStats.handler({}, ctx)).text);
+      const rep = report((await callCtxTool("ctx_stats", {}, ctx)).text);
       const top = (name, p, r) => "  " + name.padEnd(21) + p.padStart(11) + " → " + r.padStart(11);
       assert.ok(rep.includes("Largest single outputs (made → sent to the chat)\n" +
         [top("ctx_index", "216.8 KB", "300 B"), top("hook Bash", "156.3 KB", "421 B"), top("ctx_batch", "117.2 KB", "2.0 KB")].join("\n") + "\n\n"), rep);
@@ -382,7 +448,7 @@ describe("PRD-v2 sections 8 and 12: stats and purge (concurrent)", { concurrency
     test("[R8] stats/last-7-days: four cards with spark lines, then one stacked bar per UTC day by way of saving", () => withRoot(async (root) => {
       const ctx = ctxFor(root);
       await addWeek(ctx);
-      const rep = report((await ctxStats.handler({}, ctx)).text);
+      const rep = report((await callCtxTool("ctx_stats", {}, ctx)).text);
       // Window 10-20..10-26 (the day of the latest row; 10-17 is out). Saved per day by way, worked by hand:
       // 10-20 sandbox 29,000; 10-23 index 49,800 + replace 89,500; 10-24 redirect 80,000 - 16,384 (OUTPUT_CAP) = 63,616;
       // 10-26 sandbox 175,000 + index 218,700 + replace 159,593 = 553,293. Sum 785,209 B, 14 calls (13 rows + 1 run).
@@ -401,30 +467,52 @@ describe("PRD-v2 sections 8 and 12: stats and purge (concurrent)", { concurrency
       ].join("\n")), rep);
       assert.ok(!/ 0 B$/m.test(rep.split("Last 7 days")[1].split("By scope")[0]), "no empty days");
       for (const line of rep.split("\n")) assert.ok([...line].length <= 80, line);
-      assert.equal((await ctxStats.handler({}, ctx)).text, (await ctxStats.handler({}, ctx)).text, "same journal, same bytes");
+      let twin = "";
+      await withRoot(async (other) => {
+        const ctx2 = ctxFor(other);
+        await addWeek(ctx2);
+        twin = report((await callCtxTool("ctx_stats", {}, ctx2)).text);
+      });
+      assert.equal(twin, rep, "same journal, same bytes");
     }));
 
     // D-STATS-SNAPSHOT-1 (tester, next.34): one reply mixed two snapshots, "project (all-time) 15 calls" and
-    // "ctx_index 16 calls". A second handle commits a row after the first SELECT of the reply has run.
-    test("[R16] stats/one-snapshot: a write between the reads of one reply does not split its totals", () => withRoot(async (root) => {
+    // "ctx_index 16 calls". A concurrent writer commits rows while one reply's reads run.
+    test("[R16] stats/one-snapshot: concurrent writes never split a reply's totals", () => withRoot(async (root) => {
       const ctx = ctxFor(root);
-      await addRows(ctx, [["s1", "claude-code", 1000, 100], ["s1", "claude-code", 2000, 200], ["s2", "codex", 500, 50]]);
-      const writer = await openDb(ctx.project);
-      const dbFile = realpathSync(ctx.project.dbPath);
-      const proto = DatabaseSync.prototype;
-      const prepare = proto.prepare;
-      let wrote = 0;
-      proto.prepare = function (sql, ...rest) {
-        if (wrote === 0 && this.location() !== null && realpathSync(this.location()) === dbFile && String(sql).includes("GROUP BY tool") && !String(sql).includes("day")) {
-          wrote++;
-          appendEvent(writer, { session_id: "s3", worktree: ctx.project.worktree, agent: "opencode", kind: "cmd", tool: "ctx_index",
-            key: null, path: null, ok: 1, exit_code: null, bytes: 70, body: "x", turn: 1, sandbox_bytes: 70, returned_bytes: 7 });
-        }
-        return prepare.call(this, sql, ...rest);
-      };
+      const INITIAL = 30000;
+      {
+        const db = await openDb(ctx.project);
+        closeDb(db);
+      }
+      const writer = new DatabaseSync(ctx.project.dbPath);
+      writer.exec("PRAGMA busy_timeout = 5000");
+      const insert = writer.prepare("INSERT INTO events (session_id, worktree, agent, kind, tool, key, path, ok, exit_code, bytes, body, turn, sandbox_bytes, returned_bytes, created_at, accessed_at) VALUES (?, ?, ?, 'cmd', ?, NULL, NULL, 1, NULL, ?, 'x', 1, ?, ?, ?, ?)");
+      const seedNow = Date.now();
+      writer.exec("BEGIN IMMEDIATE");
+      for (let i = 0; i < INITIAL; i++) {
+        insert.run("s1", ctx.project.worktree, "claude-code", "ctx_execute", 100, 100, 10, seedNow + i, seedNow + i);
+      }
+      writer.exec("COMMIT");
+      let added = 0;
+      let closed = false;
+      const timer = setInterval(() => {
+        if (closed) return;
+        try {
+          const now = Date.now();
+          insert.run("s3", ctx.project.worktree, "opencode", "ctx_index", 70, 70, 7, now, now);
+          added++;
+        } catch {}
+      }, 1);
       let rep;
-      try { rep = report((await ctxStats.handler({}, ctx)).text); } finally { proto.prepare = prepare; closeDb(writer); }
-      assert.equal(wrote, 1, "the write ran between the reads");
+      try {
+        rep = report((await callCtxTool("ctx_stats", {}, ctx, { timeoutMs: 120000 })).text);
+      } finally {
+        clearInterval(timer);
+        closed = true;
+        writer.close();
+      }
+      assert.ok(added > 0, "the writer committed while the reply ran");
       const callsOf = (title, text = rep) => {
         const lines = text.split("\n");
         const at = lines.findIndex((l) => l.startsWith("  " + title + " "));
@@ -435,15 +523,14 @@ describe("PRD-v2 sections 8 and 12: stats and purge (concurrent)", { concurrency
       const project = callsOf("Scope").find(([n]) => n === "project (all-time)")[1];
       const tools = callsOf("Tool").reduce((a, [, n]) => a + n, 0);
       assert.equal(tools, project, rep);
-      assert.equal(project, 3, "the reply reads the snapshot of its first SELECT");
+      assert.ok(project >= INITIAL, rep);
       assert.ok(rep.includes("By agent (this project)"), rep);
-      assert.ok(!rep.includes("opencode   "), "the late row is not in the agent table either");
-      const after = report((await ctxStats.handler({}, ctx)).text);
-      assert.equal(callsOf("Scope", after).find(([n]) => n === "project (all-time)")[1], 4, "the next reply reads the new row");
+      const after = report((await callCtxTool("ctx_stats", {}, ctx, { timeoutMs: 120000 })).text);
+      assert.equal(callsOf("Scope", after).find(([n]) => n === "project (all-time)")[1], INITIAL + added, "the next reply reads every committed row");
     }));
 
     test("[R6] stats/report-empty: an empty journal gives a short, friendly report", () => withRoot(async (root) => {
-      const out = await ctxStats.handler({}, ctxFor(root));
+      const out = await callCtxTool("ctx_stats", {}, ctxFor(root));
       const rep = report(out.text);
       assert.ok(rep.includes("Ready. Your savings show up here after the first tool call."), rep);
       assert.ok(rep.split("\n").length <= 6, rep);

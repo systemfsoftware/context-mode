@@ -1168,7 +1168,8 @@ fn worker_store_handle(
     mut stores: Vec<StoreEntry>,
     project_res: IdxProjectResult,
     config_dir: str,
-    server_id: str
+    server_id: str,
+    clean: bool
 ) -> Result<u64, StoreError> needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ShimSafe } {
     if !project_res.ok {
         return .Ok(0u64)
@@ -1185,12 +1186,14 @@ fn worker_store_handle(
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
-    match store_cleanup_project(db, config_dir.clone(), project.project_key.clone()) {
-        .Ok(_) => {}
-        .Err(e) => {
-            close_store(db)
-            return .Err(e)
-        },
+    if clean {
+        match store_cleanup_project(db, config_dir.clone(), project.project_key.clone()) {
+            .Ok(_) => {}
+            .Err(e) => {
+                close_store(db)
+                return .Err(e)
+            },
+        }
     }
     if !idx_write_owner(config_dir.clone(), project.project_key.clone(), server_id) {
         close_store(db)
@@ -1296,7 +1299,7 @@ priv fn idx_worker_handle_msg(
                 },
                 .None => {
                     let project_res = idx_parse_project_result(project_raw)
-                    let db = match worker_store_handle(mut stores, project_res.clone(), config_dir.clone(), server_id.clone()) {
+                    let db = match worker_store_handle(mut stores, project_res.clone(), config_dir.clone(), server_id.clone(), true) {
                         .Ok(v) => v,
                         .Err(e) => {
                             let reply = idx_error_reply(idx_store_error_line(e))
@@ -1312,7 +1315,7 @@ priv fn idx_worker_handle_msg(
         },
         .None => {
             let project_res = idx_parse_project_result(project_raw)
-            let db = match worker_store_handle(mut stores, project_res.clone(), config_dir.clone(), server_id.clone()) {
+            let db = match worker_store_handle(mut stores, project_res.clone(), config_dir.clone(), server_id.clone(), tool_name != "ctx_stats") {
                 .Ok(v) => v,
                 .Err(e) => {
                     let reply = idx_error_reply(idx_store_error_line(e))
@@ -1445,7 +1448,7 @@ priv fn idx_worker_run(rx: std.sync.Receiver<str>, lock: Shared<Mutex<u64>>, ctl
                     let project_raw = match raw_field(jc, "project") { .Some(v) => v, .None => "{}".clone() }
                     let tool_name = match str_field(jc, "tool") { .Some(v) => v, .None => "ctx_index".clone() }
                     let project_res = idx_parse_project_result(project_raw)
-                    let db = match worker_store_handle(mut stores, project_res.clone(), config_dir.clone(), server_id.clone()) {
+                    let db = match worker_store_handle(mut stores, project_res.clone(), config_dir.clone(), server_id.clone(), true) {
                         .Ok(v) => v,
                         .Err(e) => {
                             let reply = idx_error_reply(idx_store_error_line(e))
