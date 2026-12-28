@@ -225,6 +225,62 @@ fn io_error(message: str) -> StoreError {
     StoreError { kind: .Io, code: 0i64, message: message.clone(), found: 0i64 }
 }
 
+fn store_io_label(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "ENOENT".clone(),
+        .Denied => "EACCES".clone(),
+        .NotPermitted => "EPERM".clone(),
+        .Exists => "EEXIST".clone(),
+        .NotDir => "ENOTDIR".clone(),
+        .IsDir => "EISDIR".clone(),
+        .Invalid => "EINVAL".clone(),
+        .NotEmpty => "ENOTEMPTY".clone(),
+        .TimedOut => "ETIMEDOUT".clone(),
+        .BrokenPipe => "EPIPE".clone(),
+        .WouldBlock => "EAGAIN".clone(),
+        .UnexpectedEof => "EIO".clone(),
+        .Other { code } => {
+            if code == 28i32 { "ENOSPC".clone() }
+            else if code == 30i32 { "EROFS".clone() }
+            else if code == 36i32 { "ENAMETOOLONG".clone() }
+            else if code == 24i32 { "EMFILE".clone() }
+            else if code == 23i32 { "ENFILE".clone() }
+            else { "EIO".clone() }
+        },
+    }
+}
+
+fn store_io_desc(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "no such file or directory".clone(),
+        .Denied => "permission denied".clone(),
+        .NotPermitted => "operation not permitted".clone(),
+        .Exists => "file already exists".clone(),
+        .NotDir => "not a directory".clone(),
+        .IsDir => "is a directory".clone(),
+        .Invalid => "invalid argument".clone(),
+        .NotEmpty => "directory not empty".clone(),
+        .TimedOut => "timed out".clone(),
+        .BrokenPipe => "broken pipe".clone(),
+        .WouldBlock => "resource temporarily unavailable".clone(),
+        .UnexpectedEof => "input/output error".clone(),
+        .Other { code } => {
+            if code == 28i32 { "no space left on device".clone() }
+            else if code == 30i32 { "read-only file system".clone() }
+            else if code == 36i32 { "file name too long".clone() }
+            else if code == 24i32 { "too many open files".clone() }
+            else if code == 23i32 { "too many open files in system".clone() }
+            else { "input/output error".clone() }
+        },
+    }
+}
+
+fn fs_io_error(kind: std.sys.IoKind, op: str, path: str) -> StoreError {
+    let label = store_io_label(kind)
+    let detail = store_io_desc(kind)
+    StoreError { kind: .Io, code: 0i64, message: "${label}: ${detail}, ${op} '${path}'", found: 0i64 }
+}
+
 fn db_exec(db: u64, sql: str) -> Result<(), StoreError> needs { Sqlite } {
     let bytes = std.bytes.of_str(sql)
     let rc = Sqlite.exec(db, bytes.view_of())
@@ -350,9 +406,7 @@ fn ensure_dir(dir: str) -> Result<(), StoreError> needs { std.sys.Fs } {
         .Ok(_) => .Ok(()),
         .Err(e) => match e.kind {
             .Exists => .Ok(()),
-            .NotPermitted => .Err(io_error("create project directory: permission denied")),
-            .Denied => .Err(io_error("create project directory: permission denied")),
-            _ => .Err(io_error("create project directory failed")),
+            _ => .Err(fs_io_error(e.kind, "mkdir", dir.clone())),
         },
     }
 }
@@ -422,7 +476,7 @@ fn create_atomically(path: str) -> Result<(), StoreError> needs { Sqlite, std.sy
     let db = Sqlite.open(tmp_bytes.view_of(), mut ebuf.items.slice_mut(0u64, 512u64))
     if db == 0u64 {
         cleanup_temp(tmp)
-        return .Err(io_error(err_buffer_text(ebuf)))
+        return .Err(StoreError { kind: .Sqlite, code: 0i64, message: err_buffer_text(ebuf), found: 0i64 })
     }
     let _ = Sqlite.busy_timeout(db, DB_TIMEOUT_MS)
     let migrated = apply_migrations(db, 0i64)
@@ -489,7 +543,7 @@ pub fn open_store(path: str) -> Result<u64, StoreError>
     let ebuf: Vec<u8> = Vec.filled<u8>(512u64, 0u8)
     let db = Sqlite.open(path_bytes.view_of(), mut ebuf.items.slice_mut(0u64, 512u64))
     if db == 0u64 {
-        return .Err(io_error(err_buffer_text(ebuf)))
+        return .Err(StoreError { kind: .Sqlite, code: 0i64, message: err_buffer_text(ebuf), found: 0i64 })
     }
     let _ = Sqlite.busy_timeout(db, DB_TIMEOUT_MS)
     let version = match read_user_version(db) {

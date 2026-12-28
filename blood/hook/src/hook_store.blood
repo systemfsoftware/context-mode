@@ -31,6 +31,7 @@ pub struct HookStoreRef {
     pub project_key: str
     pub project_dir: str
     pub db_path: str
+    pub worktree: str
 }
 
 fn hook_source_kind(agent: str) -> str {
@@ -40,22 +41,104 @@ fn hook_source_kind(agent: str) -> str {
     "spawn-cwd".clone()
 }
 
-pub fn hook_resolve_project(agent: str, session_id: str, ev_cwd: str) -> HookProjectResult needs { std.sys.Env, std.sys.Fs } {
+fn hs_first_line(file: str) -> Option<str> needs { std.sys.Fs } {
+    match pt_read_text_lossy(file) {
+        .None => .None,
+        .Some(text) => {
+            let nl = match pt_find_opt(text, "\n") {
+                .Some(v) => v,
+                .None => text.len(),
+            }
+            let line = pt_str_slice(text, 0u64, nl).trim()
+            if line == "" { .None } else { .Some(line) }
+        },
+    }
+}
+
+fn hs_git_dir_at(dot_git: str) -> Option<str> needs { std.sys.Fs } {
+    let git_dir: str = match stat_follow(dot_git) {
+        .None => return .None,
+        .Some(st) => if st.kind is .Dir {
+            dot_git.clone()
+        } else {
+            match hs_first_line(dot_git) {
+                .Some(line) => if line.starts_with("gitdir: ") {
+                    let rest = pt_str_slice(line, 8u64, line.len())
+                    let d0 = pt_dirname(dot_git)
+                    pt_path_resolve(d0.clone(), rest)
+                } else {
+                    return .None
+                },
+                .None => return .None,
+            }
+        },
+    }
+    if pt_exists(std.path.join(git_dir.clone(), "HEAD")) {
+        .Some(git_dir)
+    } else {
+        .None
+    }
+}
+
+pub fn hook_resolve_project(agent: str, session_id: str, ev_cwd: str) -> HookProjectResult needs { std.sys.Fs } {
     let source = hook_source_kind(agent.clone())
     if ev_cwd == "" {
         return .NoProject { kind: source }
     }
-    match resolve_project(agent.clone(), ev_cwd.clone()) {
-        .Ok(p) => .Ok(HookProject {
-            agent: agent.clone(),
-            session_id: session_id.clone(),
-            worktree: p.worktree.clone(),
-            common_dir: p.common_dir,
-            source_kind: source,
-        }),
-        .NoProject => .NoProject { kind: source },
-        .NoGitDir => .NoGitDir { path: ev_cwd.clone() },
-        .Error => .Error { label: "Error".clone(), message: "project resolution failed".clone() },
+    let walk = pt_is_abs(ev_cwd)
+    let d = if walk { std.path.normalize(ev_cwd.clone()) } else { ev_cwd.clone() }
+    let mut_cur = d
+    let start = loop {
+        let cur = mut_cur.clone()
+        if pt_exists(cur) {
+            match pt_real_resolve(cur) {
+                .Some(r) => break r,
+                .None => {},
+            }
+        }
+        if !walk {
+            return .NoGitDir { path: ev_cwd.clone() }
+        }
+        let up = pt_dirname(cur).clone()
+        if up == cur {
+            return .NoGitDir { path: ev_cwd.clone() }
+        }
+        mut_cur = up
+    }
+    let mut_c = start.clone()
+    loop {
+        let cur = mut_c.clone()
+        match hs_git_dir_at(std.path.join(cur.clone(), ".git")) {
+            .Some(git_dir) => {
+                let common = match hs_first_line(std.path.join(git_dir.clone(), "commondir")) {
+                    .Some(line) => pt_path_resolve(git_dir.clone(), line),
+                    .None => git_dir.clone(),
+                }
+                let common_real = match pt_real_existing(common) {
+                    .Some(r) => r,
+                    .None => return .Error { label: "Error".clone(), message: "project resolution failed".clone() },
+                }
+                return .Ok(HookProject {
+                    agent: agent.clone(),
+                    session_id: session_id.clone(),
+                    worktree: cur.clone(),
+                    common_dir: .Some(common_real),
+                    source_kind: source.clone(),
+                })
+            },
+            .None => {}
+        }
+        let up = pt_dirname(cur).clone()
+        if up == cur {
+            return .Ok(HookProject {
+                agent: agent.clone(),
+                session_id: session_id.clone(),
+                worktree: start.clone(),
+                common_dir: .None,
+                source_kind: source.clone(),
+            })
+        }
+        mut_c = up
     }
 }
 
@@ -188,8 +271,7 @@ pub fn hook_config_dir() -> Result<str, HookStoreError> needs { std.sys.Env, std
     }
 }
 
-pub fn hook_store_ref(project: HookProject) -> Result<HookStoreRef, HookStoreError> needs { std.sys.Env, std.sys.Fs } {
-    let config_dir = hook_config_dir()?
+pub fn hook_store_ref_at(config_dir: str, project: HookProject) -> HookStoreRef {
     let common = match project.common_dir {
         .Some(c) => c.clone(),
         .None => project.worktree.clone(),
@@ -197,12 +279,39 @@ pub fn hook_store_ref(project: HookProject) -> Result<HookStoreRef, HookStoreErr
     let key = idx_sha256_prefix16(common)
     let project_dir = std.path.join(std.path.join(config_dir.clone(), "projects"), key.clone())
     let db_path = std.path.join(project_dir.clone(), "context.db")
-    .Ok(HookStoreRef {
-        config_dir,
+    HookStoreRef {
+        config_dir: config_dir.clone(),
         project_key: key,
         project_dir,
         db_path,
-    })
+        worktree: project.worktree.clone(),
+    }
+}
+
+pub fn hook_store_ref(project: HookProject) -> Result<HookStoreRef, HookStoreError> needs { std.sys.Env, std.sys.Fs } {
+    let config_dir = hook_config_dir()?
+    .Ok(hook_store_ref_at(config_dir, project))
+}
+
+fn hook_store_label_from_message(message: str) -> str {
+    let i: u64 = 0u64
+    let limit = if message.len < 64u64 { message.len } else { 64u64 }
+    let label = std.bytes.Bytes.new()
+    while i < limit {
+        let b = message.byte(i)
+        if b == 58u8 {
+            if i > 0u64 {
+                return label.to_str() ?? "Error".clone()
+            }
+            return "Error".clone()
+        }
+        if b == 32u8 {
+            return "Error".clone()
+        }
+        label.push_byte(b)
+        i = i + 1u64
+    }
+    "Error".clone()
 }
 
 pub fn hook_store_error(e: StoreError) -> HookStoreError {
@@ -223,12 +332,12 @@ pub fn hook_store_error(e: StoreError) -> HookStoreError {
             busy: false,
         },
         .Sqlite => HookStoreError {
-            label: "Error".clone(),
+            label: "ERR_SQLITE_ERROR".clone(),
             message: e.message.clone(),
             busy: e.code == 5i64,
         },
-        _ => HookStoreError {
-            label: "Error".clone(),
+        .Io => HookStoreError {
+            label: hook_store_label_from_message(e.message.clone()),
             message: e.message.clone(),
             busy: false,
         },
@@ -436,18 +545,62 @@ pub fn hook_decode_event(agent: str, root: std.json.Cursor) -> Option<HookEvent>
 
 // ---------- fault reporting and answers ----------
 
-fn hook_log(agent: str, stage: str, label: str, message: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    log_hook_error(HookLog { agent: agent.clone(), stage: stage.clone(), label: label.clone(), message: message.clone() })
+fn hook_log_write(root: str, agent: str, stage: str, label: str, message: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if root == "" {
+        return false
+    }
+    let file = std.path.join(root.clone(), HOOK_ERROR_LOG_FILE)
+    let ns = std.time.wall_ns()
+    let sec = ns / 1_000_000_000i64
+    let ms = (ns / 1_000_000i64) % 1000i64
+    let whole = std.time.format_rfc3339(std.time.Timestamp { ns: sec * 1_000_000_000i64 })
+    let end = if whole.ends_with("Z") { whole.len() - 1u64 } else { whole.len() }
+    let prefix = whole[0u64..end]
+    let ms_text = if ms < 10i64 { "00${ms}" } else if ms < 100i64 { "0${ms}" } else { "${ms}" }
+    let ts = "${prefix}.${ms_text}Z"
+    let line = "{\"ts\":${std.json.encode<str>(ts)},\"agent\":${std.json.encode<str>(agent.clone())},\"stage\":${std.json.encode<str>(stage.clone())},\"label\":${std.json.encode<str>(label.clone())},\"message\":${std.json.encode<str>(message.clone())},\"stack\":\"\"}\n"
+    try {
+        std.sys.Fs.make_dir_all(root)?
+        let fd: std.os.Fd = std.sys.Fs.open(file, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, line)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
 }
 
-fn hook_project_fault(agent: str, label: str, message: str) -> Answer needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+fn hook_log(agent: str, stage: str, label: str, message: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match data_root() {
+        .Some(root) => hook_log_write(root, agent, stage, label, message),
+        .None => false,
+    }
+}
+
+pub fn hook_project_fault(agent: str, label: str, message: str) -> Answer needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let _ = hook_log(agent.clone(), "project".clone(), label.clone(), message.clone())
     std.sys.Stdio.eprintln("hooks: no project: ${label} ${message}")
     allow_answer()
 }
 
-fn hook_store_fault(agent: str, e: HookStoreError) -> Answer needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+pub fn hook_store_fault(agent: str, e: HookStoreError) -> Answer needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let _ = hook_log(agent.clone(), "store".clone(), e.label.clone(), e.message.clone())
+    std.sys.Stdio.eprintln("hooks: store failed: ${e.message}")
+    allow_answer()
+}
+
+fn hook_log_at(config_dir: str, agent: str, stage: str, label: str, message: str) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = hook_log_write(config_dir, agent, stage, label, message)
+}
+
+pub fn hook_project_fault_at(agent: str, config_dir: str, label: str, message: str) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    hook_log_at(config_dir, agent, "project".clone(), label.clone(), message.clone())
+    std.sys.Stdio.eprintln("hooks: no project: ${label} ${message}")
+    allow_answer()
+}
+
+pub fn hook_store_fault_at(agent: str, config_dir: str, e: HookStoreError) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    hook_log_at(config_dir, agent, "store".clone(), e.label.clone(), e.message.clone())
     std.sys.Stdio.eprintln("hooks: store failed: ${e.message}")
     allow_answer()
 }
@@ -483,6 +636,13 @@ pub fn hook_precompact_write(db: u64, agent: str, session_id: str) -> Result<(),
     .Ok(())
 }
 
+pub fn hook_precompact_with_store(agent: str, db: u64, session_id: str) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, Sqlite } {
+    match hook_precompact_write(db, agent.clone(), session_id) {
+        .Ok(_) => allow_answer(),
+        .Err(e) => hook_store_fault(agent, hook_store_error(e)),
+    }
+}
+
 pub fn hook_precompact_answer(agent: str, session_id: str, cwd: str) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, ShimSafe, Sqlite } {
     let project = match hook_project_of(agent.clone(), session_id.clone(), cwd) {
         .Ok(p) => p,
@@ -502,10 +662,10 @@ pub fn hook_precompact_answer(agent: str, session_id: str, cwd: str) -> Answer n
 
 // ---------- Usage ----------
 
-fn hook_usage_row(agent: str, project: HookProject, session_id: str, turn: f64) -> HookRow {
+fn hook_usage_row(agent: str, worktree: str, session_id: str, turn: f64) -> HookRow {
     HookRow {
         session_id: session_id.clone(),
-        worktree: project.worktree.clone(),
+        worktree: worktree.clone(),
         agent: agent.clone(),
         kind: "cost".clone(),
         tool: .None,
@@ -523,9 +683,30 @@ fn hook_usage_row(agent: str, project: HookProject, session_id: str, turn: f64) 
     }
 }
 
-fn hook_journal_fault(message: str) -> Answer needs { std.sys.Stdio } {
+pub fn hook_journal_fault(message: str) -> Answer needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("hooks: journal write failed: ${message}")
     allow_answer()
+}
+
+pub fn hook_store_error_answer(agent: str, is_usage: bool, e: HookStoreError) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if is_usage {
+        return hook_journal_fault(e.message)
+    }
+    hook_store_fault(agent, e)
+}
+
+pub fn hook_store_error_answer_at(agent: str, config_dir: str, is_usage: bool, e: HookStoreError) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    if is_usage {
+        return hook_journal_fault(e.message)
+    }
+    hook_store_fault_at(agent, config_dir, e)
+}
+
+pub fn hook_precompact_with_store_at(config_dir: str, agent: str, db: u64, session_id: str) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, Sqlite } {
+    match hook_precompact_write(db, agent.clone(), session_id) {
+        .Ok(_) => allow_answer(),
+        .Err(e) => hook_store_fault_at(agent, config_dir, hook_store_error(e)),
+    }
 }
 
 // ---------- spool: files, compatible with src/core/hooks/spool.ts ----------
@@ -1176,6 +1357,34 @@ pub fn hook_drain(rec: HookStoreRef, db: u64) -> bool needs { std.sys.Stdio, std
     false
 }
 
+pub fn hook_usage_with_store(agent: str, rec: HookStoreRef, db: u64, session_id: str, turn: f64) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite } {
+    let at = std.time.wall_ns() / 1_000_000i64
+    let row = hook_usage_row(agent.clone(), rec.worktree.clone(), session_id, turn)
+    if hook_drain(rec.clone(), db) {
+        let sp = hook_spool_row(rec, row, at)
+        return match sp {
+            .Ok(_) => allow_answer(),
+            .Err(se) => hook_journal_fault(se.message),
+        }
+    }
+    let result = store_append_hook_row(db, row.clone(), at)
+    match result {
+        .Ok(_) => allow_answer(),
+        .Err(e) => {
+            let he = hook_store_error(e)
+            if he.busy {
+                let sp = hook_spool_row(rec, row, at)
+                match sp {
+                    .Ok(_) => allow_answer(),
+                    .Err(se) => hook_journal_fault(se.message),
+                }
+            } else {
+                hook_journal_fault(he.message)
+            }
+        },
+    }
+}
+
 pub fn hook_usage_answer(agent: str, session_id: str, cwd: str, turn: f64) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, ShimSafe, Sqlite } {
     let project = match hook_project_of(agent.clone(), session_id.clone(), cwd) {
         .Ok(p) => p,
@@ -1185,14 +1394,14 @@ pub fn hook_usage_answer(agent: str, session_id: str, cwd: str, turn: f64) -> An
         .Ok(r) => r,
         .Err(e) => return hook_journal_fault(e.message),
     }
-    let at = std.time.wall_ns() / 1_000_000i64
-    let row = hook_usage_row(agent.clone(), project, session_id, turn)
     let opened = open_store(rec.db_path.clone())
     let db = match opened {
         .Ok(v) => v,
         .Err(e) => {
             let he = hook_store_error(e)
             if he.busy {
+                let at = std.time.wall_ns() / 1_000_000i64
+                let row = hook_usage_row(agent.clone(), rec.worktree.clone(), session_id, turn)
                 let sp = hook_spool_row(rec, row, at)
                 return match sp {
                     .Ok(_) => allow_answer(),
@@ -1203,33 +1412,7 @@ pub fn hook_usage_answer(agent: str, session_id: str, cwd: str, turn: f64) -> An
         },
     }
     let _ = store_busy_timeout(db, HOOK_BUSY_MS)
-    if hook_drain(rec.clone(), db) {
-        let sp = hook_spool_row(rec, row, at)
-        close_store(db)
-        return match sp {
-            .Ok(_) => allow_answer(),
-            .Err(se) => hook_journal_fault(se.message),
-        }
-    }
-    let result = store_append_hook_row(db, row.clone(), at)
-    match result {
-        .Ok(_) => {
-            close_store(db)
-            allow_answer()
-        },
-        .Err(e) => {
-            let he = hook_store_error(e)
-            if he.busy {
-                let sp = hook_spool_row(rec, row, at)
-                close_store(db)
-                match sp {
-                    .Ok(_) => allow_answer(),
-                    .Err(se) => hook_journal_fault(se.message),
-                }
-            } else {
-                close_store(db)
-                hook_journal_fault(he.message)
-            }
-        },
-    }
+    let ans = hook_usage_with_store(agent, rec, db, session_id, turn)
+    close_store(db)
+    ans
 }
