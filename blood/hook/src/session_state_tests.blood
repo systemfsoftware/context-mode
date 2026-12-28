@@ -1,0 +1,533 @@
+namespace context_mode_hook
+
+fn ss_test_row(seq: i64, session_id: str, kind: str, body: str) -> JournalEventRow {
+    JournalEventRow {
+        seq,
+        session_id: session_id.clone(),
+        worktree: "/w".clone(),
+        agent: "claude-code".clone(),
+        kind: kind.clone(),
+        body: body.clone(),
+        turn: 1i64,
+    }
+}
+
+fn ss_test_unit(ord: i64, body: str, score: f64) -> UnitCandidate {
+    UnitCandidate {
+        source_id: 1i64,
+        ord,
+        label: "bash:cat".clone(),
+        body: body.clone(),
+        score,
+    }
+}
+
+fn ss_test_no_units() -> Vec<UnitCandidate> {
+    []
+}
+
+test "session state candidates cover sections filters counts and caps" {
+    let rows: Vec<JournalEventRow> = []
+    rows.push(ss_test_row(1i64, "s1", "prompt", "first ask\nmore text"))
+    let mut_i = ss_test_row(2i64, "s1", "index", "")
+    mut_i.tool = .Some("ctx_index".clone())
+    mut_i.key = .Some("docs-a".clone())
+    mut_i.path = .Some("docs-a".clone())
+    rows.push(mut_i)
+    let mut_e3 = ss_test_row(3i64, "s1", "edit", "")
+    mut_e3.tool = .Some("Edit".clone())
+    mut_e3.path = .Some("b.ts".clone())
+    rows.push(mut_e3)
+    let mut_e4 = ss_test_row(4i64, "s1", "edit", "")
+    mut_e4.tool = .Some("Edit".clone())
+    mut_e4.path = .Some("a.ts".clone())
+    rows.push(mut_e4)
+    let mut_e5 = ss_test_row(5i64, "s1", "edit", "")
+    mut_e5.tool = .Some("Edit".clone())
+    mut_e5.path = .Some("b.ts".clone())
+    mut_e5.turn = 2i64
+    rows.push(mut_e5)
+    let mut_c6 = ss_test_row(6i64, "s1", "cmd", "")
+    mut_c6.tool = .Some("Bash".clone())
+    mut_c6.key = .Some("Bash:npm test".clone())
+    mut_c6.ok = 0i64
+    mut_c6.turn = 2i64
+    rows.push(mut_c6)
+    let mut_p7 = ss_test_row(7i64, "s1", "prompt", "fix it\r\nnow")
+    mut_p7.turn = 2i64
+    rows.push(mut_p7)
+    rows.push(ss_test_row(8i64, "s2", "prompt", "other session"))
+
+    let set = build_candidates(rows, "s1")
+    assert set.last_request.is_some()
+    match set.last_request {
+        .Some(lr) => {
+            assert lr.seq == 7i64
+            assert lr.text == "now: fix it "
+            assert lr.pinned
+            assert lr.bytes == "now: fix it ".len().to_i64()
+        },
+        .None => assert false,
+    }
+    assert set.earlier_requests.len() == 1u64
+    assert set.earlier_requests[0u64].text == "asked #1: first ask"
+    assert set.open_errors.len() == 1u64
+    assert set.open_errors[0u64].text == "error #6 Bash: Bash:npm test"
+    assert set.open_errors[0u64].repeat_count == 1i64
+    assert set.open_errors[0u64].query == .Some("Bash:npm test".clone())
+    assert set.changed_files.len() == 2u64
+    assert set.changed_files[0u64].seq == 4i64
+    assert set.changed_files[0u64].text == "edited a.ts x1"
+    assert set.changed_files[0u64].edit_count == 1i64
+    assert set.changed_files[1u64].seq == 5i64
+    assert set.changed_files[1u64].text == "edited b.ts x2"
+    assert set.changed_files[1u64].edit_count == 2i64
+    assert set.decisions.len() == 0u64
+    assert set.indexed_sources.len() == 1u64
+    assert set.indexed_sources[0u64].text == "indexed docs-a"
+    assert set.indexed_sources[0u64].query == .Some("docs-a".clone())
+
+    let empty = build_candidates(rows, "")
+    assert empty.last_request.is_none()
+    assert empty.open_errors.len() == 0u64
+
+    // A failure resolved by a later success is not open; a newer failure afterwards is open.
+    let rows2: Vec<JournalEventRow> = []
+    let mut_a = ss_test_row(1i64, "s1", "cmd", "")
+    mut_a.key = .Some("k".clone())
+    mut_a.ok = 0i64
+    rows2.push(mut_a)
+    let mut_b = ss_test_row(2i64, "s1", "cmd", "")
+    mut_b.key = .Some("k".clone())
+    mut_b.ok = 1i64
+    rows2.push(mut_b)
+    assert build_candidates(rows2, "s1").open_errors.len() == 0u64
+    let mut_c = ss_test_row(3i64, "s1", "cmd", "")
+    mut_c.key = .Some("k".clone())
+    mut_c.ok = 0i64
+    rows2.push(mut_c)
+    let set2 = build_candidates(rows2, "s1")
+    assert set2.open_errors.len() == 1u64
+    assert set2.open_errors[0u64].seq == 3i64
+    assert set2.open_errors[0u64].repeat_count == 2i64
+
+    // Decisions: latest per key wins, key falls back to body, empty bodies are skipped.
+    let rows3: Vec<JournalEventRow> = []
+    let mut_d1 = ss_test_row(1i64, "s1", "decision", "A: yes")
+    mut_d1.key = .Some("Q".clone())
+    rows3.push(mut_d1)
+    let mut_d2 = ss_test_row(2i64, "s1", "decision", "A: no\nref: #1")
+    mut_d2.key = .Some("Q".clone())
+    rows3.push(mut_d2)
+    rows3.push(ss_test_row(3i64, "s1", "decision", "Q: R? → A: later"))
+    rows3.push(ss_test_row(4i64, "s1", "decision", ""))
+    let set3 = build_candidates(rows3, "s1")
+    assert set3.decisions.len() == 2u64
+    assert set3.decisions[0u64].seq == 2i64
+    assert set3.decisions[0u64].text == "decided #2: A: no"
+    assert set3.decisions[0u64].repeat_count == 2i64
+    assert set3.decisions[0u64].query == .Some("Q".clone())
+    assert set3.decisions[1u64].seq == 3i64
+    assert set3.decisions[1u64].text == "decided #3: Q: R? → A: later"
+    assert set3.decisions[1u64].query == .Some("Q: R? → A: later".clone())
+
+    // Leading blank lines select the first line with text; CR folds to space.
+    let rows4: Vec<JournalEventRow> = []
+    rows4.push(ss_test_row(1i64, "s1", "prompt", "\r\n\r\nfirst ask\nmore"))
+    rows4.push(ss_test_row(2i64, "s1", "decision", "\n\nA: yes\nref: #1"))
+    let mut_p3 = ss_test_row(3i64, "s1", "prompt", "\n\nrun the tests")
+    mut_p3.turn = 2i64
+    rows4.push(mut_p3)
+    let set4 = build_candidates(rows4, "s1")
+    match set4.last_request {
+        .Some(lr4) => assert lr4.text == "now: run the tests",
+        .None => assert false,
+    }
+    assert set4.earlier_requests[0u64].text == "asked #1: first ask"
+    assert set4.decisions[0u64].text == "decided #2: A: yes"
+
+    // 200 edits: section capped at 85 newest, seq ascending.
+    let many: Vec<JournalEventRow> = []
+    let i: i64 = 1i64
+    while i <= 200i64 {
+        let mut_e = ss_test_row(i, "s1", "edit", "")
+        mut_e.path = .Some("f${std.text.show(i)}.ts")
+        many.push(mut_e)
+        i += 1i64
+    }
+    let capped = build_candidates(many, "s1")
+    assert capped.changed_files.len() == 85u64
+    assert capped.changed_files[0u64].seq == 116i64
+    assert capped.changed_files[84u64].seq == 200i64
+}
+
+test "session state score matches weights decay and repeat bonus" {
+    assert score_candidate(ScoreInput { section: .Prompt, current_turn: 5i64, item_turn: 5i64, repeat_count: 1i64 }) == 500i64
+    assert score_candidate(ScoreInput { section: .Toolerr, current_turn: 9i64, item_turn: 5i64, repeat_count: 1i64 }) == 563i64
+    assert score_candidate(ScoreInput { section: .Edit, current_turn: 1i64, item_turn: 1i64, repeat_count: 4i64 }) == 1200i64
+    assert score_candidate(ScoreInput { section: .Edit, current_turn: 1i64, item_turn: 1i64, repeat_count: 5i64 }) == 1200i64
+    assert score_candidate(ScoreInput { section: .Prompt, current_turn: 5i64, item_turn: 10i64, repeat_count: 1i64 }) == 500i64
+    assert score_candidate(ScoreInput { section: .Prompt, current_turn: 1000i64, item_turn: 0i64, repeat_count: 1i64 }) == 125i64
+    assert score_candidate(ScoreInput { section: .Decision, current_turn: 1i64, item_turn: 1i64, repeat_count: 1i64 }) == 700i64
+    assert score_candidate(ScoreInput { section: .Index, current_turn: 1i64, item_turn: 1i64, repeat_count: 1i64 }) == 200i64
+
+    let mut_e = ss_test_row(1i64, "s1", "edit", "")
+    mut_e.path = .Some("a.ts".clone())
+    let erows: Vec<JournalEventRow> = [mut_e]
+    let set = build_candidates(erows, "s1")
+    let scored = score_candidates(set.changed_files, 1i64)
+    assert scored.len() == 1u64
+    assert scored[0u64].score == 400i64
+}
+
+test "session state render formats sections pointers and budget" {
+    let rows: Vec<JournalEventRow> = []
+    rows.push(ss_test_row(1i64, "s1", "prompt", "first ask\nmore text"))
+    let mut_i = ss_test_row(2i64, "s1", "index", "")
+    mut_i.key = .Some("docs-a".clone())
+    rows.push(mut_i)
+    let mut_e3 = ss_test_row(3i64, "s1", "edit", "")
+    mut_e3.path = .Some("b.ts".clone())
+    rows.push(mut_e3)
+    let mut_e4 = ss_test_row(4i64, "s1", "edit", "")
+    mut_e4.path = .Some("a.ts".clone())
+    rows.push(mut_e4)
+    let mut_e5 = ss_test_row(5i64, "s1", "edit", "")
+    mut_e5.path = .Some("b.ts".clone())
+    mut_e5.turn = 2i64
+    rows.push(mut_e5)
+    let mut_c6 = ss_test_row(6i64, "s1", "cmd", "")
+    mut_c6.tool = .Some("Bash".clone())
+    mut_c6.key = .Some("Bash:npm test".clone())
+    mut_c6.ok = 0i64
+    mut_c6.turn = 2i64
+    rows.push(mut_c6)
+    let mut_p7 = ss_test_row(7i64, "s1", "prompt", "fix it\r\nnow")
+    mut_p7.turn = 2i64
+    rows.push(mut_p7)
+
+    let expected: Vec<str> = []
+    expected.push("<context_mode_state session=\"s1\" upto=\"7\">")
+    expected.push("now: fix it ")
+    expected.push("error #6 Bash: Bash:npm test")
+    expected.push("edited a.ts x1")
+    expected.push("edited b.ts x2")
+    expected.push("asked #1: first ask")
+    expected.push("indexed docs-a")
+    expected.push("more: ctx_search(queries:[], scope:\"session\")")
+    expected.push("</context_mode_state>")
+    let out = render_state(rows, 2i64, .None, "")
+    assert out == std.text.join(expected, "\n")
+    assert render_state([], 0i64, .None, "") ==
+        "<context_mode_state session=\"\" upto=\"0\">\nmore: ctx_search(queries:[], scope:\"session\")\n</context_mode_state>"
+
+    // Decisions come after changed files; explicit prefix reaches every tool call.
+    let rows_dec: Vec<JournalEventRow> = []
+    let mut_d = ss_test_row(1i64, "s1", "decision", "Q: deploy? → A: Yes")
+    mut_d.tool = .Some("AskUserQuestion".clone())
+    mut_d.key = .Some("Q: deploy?".clone())
+    rows_dec.push(mut_d)
+    let mut_e2 = ss_test_row(2i64, "s1", "edit", "")
+    mut_e2.path = .Some("a.ts".clone())
+    rows_dec.push(mut_e2)
+    rows_dec.push(ss_test_row(3i64, "s1", "prompt", "first ask"))
+    rows_dec.push(ss_test_row(4i64, "s1", "prompt", "go"))
+    let dec_out = render_state(rows_dec, 1i64, .None, "mcp__context-mode__")
+    let dec_expected: Vec<str> = []
+    dec_expected.push("<context_mode_state session=\"s1\" upto=\"4\">")
+    dec_expected.push("now: go")
+    dec_expected.push("edited a.ts x1")
+    dec_expected.push("decided #1: Q: deploy? → A: Yes")
+    dec_expected.push("asked #3: first ask")
+    dec_expected.push("more: mcp__context-mode__ctx_search(queries:[], scope:\"session\")")
+    dec_expected.push("</context_mode_state>")
+    assert dec_out == std.text.join(dec_expected, "\n")
+
+    // Foreign session rows never appear; the session is the newest row's session.
+    let mixed: Vec<JournalEventRow> = []
+    let mut_f1 = ss_test_row(1i64, "s2", "edit", "")
+    mut_f1.path = .Some("theirs.ts".clone())
+    mixed.push(mut_f1)
+    let mut_f2 = ss_test_row(2i64, "s1", "edit", "")
+    mut_f2.path = .Some("mine.ts".clone())
+    mixed.push(mut_f2)
+    let mut_f3 = ss_test_row(3i64, "s1", "prompt", "go")
+    mut_f3.turn = 1i64
+    mixed.push(mut_f3)
+    let mix_out = render_state(mixed, 1i64, .None, "")
+    assert mix_out.contains("edited mine.ts x1")
+    assert !mix_out.contains("theirs.ts")
+
+    // Oversize lines become pointers, including a pinned last request, and stay within budget.
+    let big = std.text.repeat("y", 8192u64)
+    let big_rows: Vec<JournalEventRow> = [ss_test_row(9i64, "s1", "prompt", big)]
+    let big_out = render_state(big_rows, 1i64, .None, "")
+    assert big_out.split("\n")[1u64] == "#9 (8197 B) ctx_resume(seq:9)"
+    assert big_out.len() <= 2048u64
+
+    let body640 = std.text.repeat("x", 640u64)
+    let p_rows: Vec<JournalEventRow> = [
+        ss_test_row(1i64, "s1", "prompt", body640),
+        ss_test_row(2i64, "s1", "prompt", "short".clone()),
+    ]
+    let p_out = render_state(p_rows, 1i64, .None, "")
+    let text_bytes = "asked #1: ".len().to_i64() + 640i64
+    assert p_out.contains("#1 (${text_bytes} B) ctx_resume(seq:1)")
+
+    // 10,000 rows: fits the state budget, starts with the pinned request, reversed input is identical.
+    let big_j: Vec<JournalEventRow> = []
+    let bi: i64 = 1i64
+    while bi <= 10000i64 {
+        let turn = bi / 10i64
+        let m = bi % 5i64
+        let mut_r = if m == 0i64 {
+            ss_test_row(bi, "s1", "prompt", "request number ${std.text.show(bi)}\nsecond line")
+        } else if m == 1i64 {
+            let mut_x = ss_test_row(bi, "s1", "edit", "")
+            mut_x.tool = .Some("Edit".clone())
+            mut_x.path = .Some("src/f${std.text.show(bi % 300i64)}.ts".clone())
+            mut_x
+        } else if m == 2i64 {
+            let mut_x = ss_test_row(bi, "s1", "cmd", "")
+            mut_x.tool = .Some("Bash".clone())
+            mut_x.key = .Some("Bash:npm test ${std.text.show(bi % 40i64)}".clone())
+            mut_x.ok = if bi % 3i64 == 0i64 { 0i64 } else { 1i64 }
+            mut_x
+        } else if m == 3i64 {
+            let mut_x = ss_test_row(bi, "s1", "toolerr", "")
+            mut_x.tool = .Some("Read".clone())
+            mut_x.key = .Some("Read:{\"file_path\":\"x${std.text.show(bi % 50i64)}\"}".clone())
+            mut_x.ok = 0i64
+            mut_x
+        } else {
+            let mut_x = ss_test_row(bi, "s1", "index", "")
+            mut_x.tool = .Some("ctx_index".clone())
+            mut_x.key = .Some("doc-${std.text.show(bi % 120i64)}".clone())
+            mut_x.path = .Some("doc-${std.text.show(bi % 120i64)}".clone())
+            mut_x
+        }
+        mut_r.turn = turn
+        big_j.push(mut_r)
+        bi += 1i64
+    }
+    let b_out = render_state(big_j, 1000i64, .None, "")
+    assert b_out.len() <= 2048u64
+    assert b_out.starts_with("<context_mode_state session=\"s1\" upto=\"10000\">\n")
+    assert b_out.ends_with("\n</context_mode_state>")
+    assert b_out.split("\n")[1u64].starts_with("now: request number 10000")
+    let mut_rev: Vec<JournalEventRow> = []
+    let ri: i64 = 10000i64
+    while ri >= 1i64 {
+        let mut_x = ss_test_row(
+            big_j[(ri - 1i64).to_u64()].seq,
+            "s1",
+            big_j[(ri - 1i64).to_u64()].kind.clone(),
+            big_j[(ri - 1i64).to_u64()].body.clone(),
+        )
+        mut_x.tool = fr_opt_clone(big_j[(ri - 1i64).to_u64()].tool)
+        mut_x.key = fr_opt_clone(big_j[(ri - 1i64).to_u64()].key)
+        mut_x.path = fr_opt_clone(big_j[(ri - 1i64).to_u64()].path)
+        mut_x.ok = big_j[(ri - 1i64).to_u64()].ok
+        mut_x.turn = big_j[(ri - 1i64).to_u64()].turn
+        mut_rev.push(mut_x)
+        ri -= 1i64
+    }
+    assert render_state(mut_rev, 1000i64, .None, "") == b_out
+}
+
+test "session state render budget edges and extras" {
+    // Exact fit, one byte short, and zero remaining budget via a long session id.
+    let empty_open = "<context_mode_state session=\"\" upto=\"0\">"
+    let empty_more = "more: ctx_search(queries:[], scope:\"session\")"
+    let close = "</context_mode_state>"
+    let base_overhead = empty_open.len().to_i64() + 1i64 + empty_more.len().to_i64() + 1i64 + close.len().to_i64()
+    let budget = 2048i64 - base_overhead
+    let no_units = ss_test_no_units()
+    let exact_source = std.text.repeat("a", (budget - 1i64).to_u64())
+    let extras_exact = StateExtras { sources: [exact_source.clone()], units: no_units.clone() }
+    let exact_out = render_state([], 0i64, .Some(extras_exact), "")
+    assert exact_out.contains("\n${exact_source}\n")
+    assert exact_out.len() == 2048u64
+    let too_long = std.text.repeat("b", budget.to_u64())
+    let extras_long = StateExtras { sources: [too_long.clone()], units: no_units.clone() }
+    let long_out = render_state([], 0i64, .Some(extras_long), "")
+    assert !long_out.contains(too_long)
+    assert long_out.len().to_i64() == base_overhead
+
+    let sid = std.text.repeat("s", (2048i64 - base_overhead).to_u64())
+    let mut_one = ss_test_row(1i64, sid, "edit", "")
+    mut_one.path = .Some("p".clone())
+    let zero_out = render_state([mut_one], 1i64, .None, "")
+    let zl = zero_out.split("\n")
+    assert zl.len() == 3u64
+    assert zero_out.len() == 2048u64
+
+    // A skipped item contributes its more: query in seq order; a skipped smaller item is still tried.
+    let rows: Vec<JournalEventRow> = []
+    let mut_i: i64 = 1i64
+    while mut_i <= 4i64 {
+        let mut_x = ss_test_row(mut_i, "s1", "toolerr", "")
+        mut_x.tool = .Some("Read".clone())
+        mut_x.key = .Some("${std.text.show(mut_i)}-${std.text.repeat("k", 530u64)}".clone())
+        mut_x.ok = 0i64
+        mut_x.turn = 500i64
+        rows.push(mut_x)
+        mut_i += 1i64
+    }
+    let mut_idx = ss_test_row(5i64, "s1", "index", "")
+    mut_idx.tool = .Some("ctx_index".clone())
+    mut_idx.key = .Some(std.text.repeat("s", 190u64))
+    mut_idx.turn = 0i64
+    rows.push(mut_idx)
+    let mut_e6 = ss_test_row(6i64, "s1", "edit", "")
+    mut_e6.tool = .Some("Edit".clone())
+    mut_e6.path = .Some(std.text.repeat("p", 600u64))
+    mut_e6.turn = 0i64
+    rows.push(mut_e6)
+    let mut_e7 = ss_test_row(7i64, "s1", "edit", "")
+    mut_e7.tool = .Some("Edit".clone())
+    mut_e7.path = .Some(std.text.repeat("q", 600u64))
+    mut_e7.turn = 0i64
+    rows.push(mut_e7)
+    let skip_out = render_state(rows, 500i64, .None, "")
+    let skip_lines = skip_out.split("\n")
+    let mut_errs: u64 = 0u64
+    let mut_has_index = false
+    let mut_li: u64 = 0u64
+    while mut_li < skip_lines.len() {
+        if skip_lines[mut_li].starts_with("error #") { mut_errs += 1u64 }
+        if skip_lines[mut_li].starts_with("indexed ") { mut_has_index = true }
+        mut_li += 1u64
+    }
+    assert mut_errs == 3u64
+    assert mut_has_index
+    assert skip_out.len() <= 2048u64
+    assert skip_lines[skip_lines.len() - 2u64].starts_with("more: ctx_search(queries:[")
+    assert skip_lines[skip_lines.len() - 2u64].ends_with("], scope:\"session\")")
+}
+
+test "session state recall ranks rows skips seen and uses whole rows and units" {
+    provide { Sqlite } {
+    let filler_bodies = [
+        "rename the config loader",
+        "Exit code 0\nall 42 tests passed",
+        "update the changelog for the release",
+        "bump the version in package.json",
+        "Exit code 0\nbuild finished in 2.1 s",
+        "add a retry to the http client",
+        "write docs for the cli flags",
+        "Exit code 0\nlint clean",
+        "move the date helpers to utils",
+        "check the coverage report",
+        "split the large router file",
+        "Exit code 0\n12 files formatted",
+    ]
+    let rows: Vec<JournalEventRow> = []
+    let fi: u64 = 0u64
+    while fi < filler_bodies.len() {
+        let seq = 100i64 + fi.to_i64()
+        let is_cmd = fi % 3u64 == 1u64
+        let mut_r = ss_test_row(seq, "s1", if is_cmd { "cmd".clone() } else { "prompt".clone() }, filler_bodies[fi].clone())
+        if is_cmd { mut_r.tool = .Some("Bash".clone()) }
+        rows.push(mut_r)
+        fi += 1u64
+    }
+    rows.push(ss_test_row(1i64, "s1", "prompt", "fix the flaky login test"))
+    let mut_c2 = ss_test_row(
+        2i64,
+        "s1",
+        "cmd",
+        "Exit code 1\nFAIL tests/login.test.ts\nTimeoutError: waitForSelector #submit exceeded 3000 ms",
+    )
+    mut_c2.tool = .Some("Bash".clone())
+    mut_c2.key = .Some("npm test -- login".clone())
+    mut_c2.ok = 0i64
+    mut_c2.exit_code = .Some(1i64)
+    rows.push(mut_c2)
+    let mut_e3 = ss_test_row(3i64, "s1", "edit", "")
+    mut_e3.tool = .Some("Edit".clone())
+    mut_e3.path = .Some("src/ui/theme.css".clone())
+    rows.push(mut_e3)
+    rows.push(ss_test_row(4i64, "s1", "prompt", "add a dark mode toggle"))
+
+    let no_units = ss_test_no_units()
+    let seen = std.Set.new<i64>()
+    let seen_units = std.Set.new<str>()
+    let out = pick_recall(rows, "why did the login test time out on waitForSelector submit", seen, no_units.clone(), seen_units.clone())?
+    assert out.seqs.len() == 1u64
+    assert out.seqs[0u64] == 2i64
+    assert out.units.is_none()
+    assert out.text.starts_with("<context_mode_recall>\n")
+    assert out.text.ends_with("\n</context_mode_recall>")
+    assert out.text.contains(recall_line(rows[13u64]))
+
+    let seen2 = std.Set.new<i64>()
+    let _ = seen2.insert(2i64)
+    let again = pick_recall(rows, "why did the login test time out on waitForSelector submit", seen2, no_units.clone(), seen_units.clone())?
+    assert again.seqs.len() == 0u64
+    assert again.text == ""
+    assert again.units.is_none()
+
+    let unrelated = pick_recall(rows, "what is the weather", std.Set.new<i64>(), no_units.clone(), seen_units.clone())?
+    assert unrelated.seqs.len() == 0u64
+    assert unrelated.text == ""
+
+    // The prompt's own row is never a candidate; whitespace-only prompts add nothing.
+    let own = pick_recall([ss_test_row(9i64, "s1", "prompt", "fix the flaky login test")], "fix the flaky login test", std.Set.new<i64>(), no_units.clone(), seen_units.clone())?
+    assert own.seqs.len() == 0u64
+    let blank = pick_recall(rows, "   \t\n", std.Set.new<i64>(), no_units.clone(), seen_units.clone())?
+    assert blank.seqs.len() == 0u64
+    let cost_rows: Vec<JournalEventRow> = [ss_test_row(1i64, "s1", "cost", "")]
+    assert pick_recall(cost_rows, "cost", std.Set.new<i64>(), no_units.clone(), seen_units.clone())?.seqs.len() == 0u64
+
+    // Unit selection: whole units, seen and low scores out, MMR demotes near copies.
+    let u1 = ss_test_unit(1i64, "fatal at line 812", 12.0f64)
+    let u2 = ss_test_unit(2i64, std.text.repeat("z", 2048u64), 20.0f64)
+    let u3 = ss_test_unit(3i64, "noise", 4.0f64)
+    let u4 = ss_test_unit(3i64, "seen one", 15.0f64)
+    let units: Vec<UnitCandidate> = [u1, u2, u3, u4]
+    let seen_u = std.Set.new<str>()
+    let _ = seen_u.insert("1:3".clone())
+    let picked = pick_units(units, seen_u, 2048i64)
+    assert picked.len() == 1u64
+    assert picked[0u64].ord == 1i64
+
+    let mmr: Vec<UnitCandidate> = [
+        ss_test_unit(1i64, "replicas 0 ledger us-east-1", 10.0f64),
+        ss_test_unit(2i64, "replicas 0 ledger us-east-1 zone", 9.9f64),
+        ss_test_unit(3i64, "fatal error at req 1bec", 9.5f64),
+    ]
+    let mmr_out = pick_units(mmr, std.Set.new<str>(), 100i64)
+    assert mmr_out.len() == 2u64
+    assert mmr_out[0u64].ord == 1i64
+    assert mmr_out[1u64].ord == 3i64
+
+    // A row over the recall budget is skipped; units fill the remaining space.
+    let mut_big = ss_test_row(5i64, "s", "tool_unknown", "")
+    mut_big.worktree = "/w".clone()
+    mut_big.tool = .Some("Bash".clone())
+    mut_big.ok = 1i64
+    mut_big.exit_code = .Some(0i64)
+    mut_big.bytes = 1i64
+    mut_big.body = std.text.repeat("replicas ", 400u64)
+    mut_big.turn = 1i64
+    let u5 = ss_test_unit(4i64, "\"ledger\": {\n  \"replicas\": 0", 11.0f64)
+    let unit_fill = pick_recall([mut_big], "which service has replicas 0", std.Set.new<i64>(), [u5], std.Set.new<str>())?
+    assert unit_fill.seqs.len() == 0u64
+    assert unit_fill.units.is_some()
+    let uk = unit_fill.units ?? []
+    assert uk.len() == 1u64
+    assert uk[0u64] == "1:4"
+    assert unit_fill.text.contains("@bash:cat line 5:\n\"ledger\": {\n  \"replicas\": 0")
+    assert unit_fill.text.len() <= 2048u64
+
+    // Same rows and prompt always give the same bytes.
+    let p = "why did the login test time out on waitForSelector submit"
+    let a = pick_recall(rows, p, std.Set.new<i64>(), no_units.clone(), seen_units.clone())?.text
+    let k: u64 = 0u64
+    while k < 5u64 {
+        assert pick_recall(rows, p, std.Set.new<i64>(), no_units.clone(), seen_units.clone())?.text == a
+        k += 1u64
+    }
+    }
+}
