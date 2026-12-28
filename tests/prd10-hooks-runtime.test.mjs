@@ -8,12 +8,12 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readdirSync, existsSync,
 import { tmpdir } from "node:os";
 import path, { dirname, join, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { handleHook } from "../src/core/hooks/dispatch.ts";
-import { callBinaryHook, ctxSearch, callCtxTool } from "./_lib/binary-tools.mjs";
+import { handleHook as tsHandleHook } from "../src/core/hooks/dispatch.ts";
+import { callBinaryHook, HOOK_BIN, ctxSearch, callCtxTool } from "./_lib/binary-tools.mjs";
 import { chunkText } from "../src/core/index/chunk.ts";
-import { getAdapter, ADAPTERS, hasRecall, hasReplace } from "../src/adapters/table.ts";
-import { SEARCH_TWIN_LINE, PERSISTED_FILE_LINE, SEARCH_WRAPPER_FILE, COMPACT_POINTER_LINE, OUTPUT_CAP, REPLACE_TRIGGER_BYTES, REPLACE_RETURN_BYTES, REPLACE_CHUNK_BYTES, SYNC_INDEX_MAX_BYTES, PENDING_COMPACT_META_PREFIX, DECISION_OPTION_KEY, DECISION_SOURCE, RECALL_BUDGET_BYTES, RECALL_CLOSE_TAG, RECALL_OPEN_TAG, STATE_BUDGET, HOOK_TIMEOUT_MS,D5_LAST_HOOK_ERROR, MCP_HINT_EVERY, PARSE_ERROR_DENY_LINE, POLICY_UNREADABLE_LINE, REPLACE_HANDLE_LINE, REQUIRE_SECURITY_ENV, TOOL_ORDER, prefixToolNames } from "../src/core/contracts/constants.ts";
-import { answerDecisions, askOptionLabels, listOptionLabels, optionEchoDecision } from "../src/core/hooks/decision.ts";
+import { getAdapter, ADAPTERS, hasReplace } from "../src/adapters/table.ts";
+import { SEARCH_TWIN_LINE, PERSISTED_FILE_LINE, SEARCH_WRAPPER_FILE, COMPACT_POINTER_LINE, OUTPUT_CAP, REPLACE_TRIGGER_BYTES, REPLACE_RETURN_BYTES, REPLACE_CHUNK_BYTES, SYNC_INDEX_MAX_BYTES, PENDING_COMPACT_META_PREFIX, DECISION_OPTION_KEY, DECISION_SOURCE, RECALL_BUDGET_BYTES, RECALL_CLOSE_TAG, RECALL_OPEN_TAG, STATE_BUDGET, HOOK_TIMEOUT_MS,D5_LAST_HOOK_ERROR, PARSE_ERROR_DENY_LINE, POLICY_UNREADABLE_LINE, REPLACE_HANDLE_LINE, REQUIRE_SECURITY_ENV, TOOL_ORDER, prefixToolNames } from "../src/core/contracts/constants.ts";
+import { answerDecisions, askOptionLabels, listOptionLabels } from "../src/core/hooks/decision.ts";
 import { decode } from "../src/adapters/claude-code.ts";
 import { openDb, closeDb, withWrite, metaGet } from "../src/core/store/db.ts";
 import { readSessionEvents } from "../src/core/journal/read.ts";
@@ -26,8 +26,24 @@ import { decide } from "../src/core/policy/decide.ts";
 import { decode as copilotDecode } from "../src/adapters/copilot-cli.ts";
 import { READ_DENY_MESSAGE } from "../src/core/policy/read-deny.ts";
 import { pathToFileURL } from "node:url";
-import { shouldHint } from "../src/core/hooks/throttle.ts";
 import { renderState } from "../src/core/compaction/render.ts";
+
+// The native binary owns SessionStart and UserPromptSubmit; run their behaviour tests against it.
+function nativeOwns(agent, raw) {
+  try {
+    const ev = getAdapter(agent).decode(raw);
+    return ev.event === "SessionStart" || ev.event === "UserPromptSubmit";
+  } catch {
+    return false;
+  }
+}
+
+async function handleHook(agent, raw, env) {
+  if (!nativeOwns(agent, raw)) return tsHandleHook(agent, raw, env);
+  const r = callBinaryHook(agent, raw, { env, cwd: process.cwd() });
+  if (r.stderr !== "") process.stderr.write(r.stderr);
+  return { stdout: r.stdout, exitCode: r.exitCode };
+}
 
 // serial: sets process.env.HOME in before(); process.env is shared by every test in the file
 describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () => {
@@ -1542,15 +1558,6 @@ describe("PRD-v2 section 10: compaction delivery, recall and decision rows (GP6)
     assert.ok(text !== null && text.includes("zebraquux migration failed"), String(text));
   });
 
-  test("[M7] recall/per-agent rows follow the adapter table: recall only where UserPromptSubmit carries additionalContext", () => {
-    for (const r of ADAPTERS) {
-      const ev = { event: "UserPromptSubmit", agent: r.id, sessionId: "s", cwd: "/w", turn: 1, prompt: "p" };
-      const out = r.encode(ev, { kind: "hint", text: "RECALL-PROBE", onceKey: "recall" });
-      assert.equal(hasRecall(r), JSON.stringify(out).includes("RECALL-PROBE"), r.id);
-    }
-    assert.deepEqual(ADAPTERS.filter((r) => !hasRecall(r)).map((r) => r.id), ["pi", "opencode", "omp"]); // D-R33-KIRO-RECALL-1; omp keeps the Pi compact path
-  });
-
   // ---------- decision rows (ADR-0009 §8.2) ----------
 
   function ask(s, response, input = {}) {
@@ -1695,30 +1702,9 @@ describe("PRD-v2 section 10: decision rows from AskUserQuestion and option echo"
     assert.deepEqual(listOptionLabels(text), []);
   });
 
-  // ---- rule 2: option echo ----
-
-  test("rule 2: trimmed, case-folded prompt equal to a label -> A/ref body, key = option", () => {
-    const d = optionEchoDecision("  ship IT \n", ["Ship it", "Wait"], 12);
-    assert.deepEqual(d, { key: DECISION_OPTION_KEY, body: "A: Ship it\nref: #12" });
-  });
-
-  test("rule 2: non-ASCII labels compare case-folded too", () => {
-    assert.deepEqual(optionEchoDecision("ДА", ["да", "нет"], 3), { key: "option", body: "A: да\nref: #3" });
-    assert.deepEqual(optionEchoDecision("été", ["ÉTÉ"], 4), { key: "option", body: "A: ÉTÉ\nref: #4" });
-  });
-
-  test("rule 2: partial, longer or marker-only prompts write no row", () => {
-    for (const p of ["Ship", "Ship it now", "1", "1. Ship it", ""]) {
-      assert.equal(optionEchoDecision(p, ["Ship it", "Wait"], 1), null, p);
-    }
-    assert.equal(optionEchoDecision("Ship it", [], 1), null);
-  });
-
   // GP6/decision-prose-no-row (ADR-0009 §8.2: no marker-word list, no shape classifier).
   test("prose with marker words writes no decision row", () => {
     const prose = "let's go with the blue button, decision made";
-    assert.equal(optionEchoDecision(prose, listOptionLabels("1. Red button\n2. Blue button"), 1), null);
-    assert.equal(optionEchoDecision(prose, [], 1), null);
     assert.deepEqual(answerDecisions(prose), []);
     assert.deepEqual(answerDecisions(JSON.stringify(prose)), []);
   });
@@ -2157,16 +2143,21 @@ describe("PRD-v2 section 10: hook entry argv and stdin handling (GP7)", () => {
     assert.equal(JSON.parse(r.stdout).hookSpecificOutput.permissionDecision, "deny");
   });
 
+  function runNative(agent, payload, env = { PATH: process.env.PATH, HOME: root, USERPROFILE: root, CLAUDE_PROJECT_DIR: repo }) {
+    const r = spawnSync(HOOK_BIN, ["--agent", agent], { input: JSON.stringify(payload), cwd: repo, env, encoding: "utf8", timeout: HOOK_TIMEOUT_MS * 3 });
+    return { status: r.status, stdout: r.stdout, stderr: r.stderr };
+  }
+
   test("kiro UserPromptSubmit: stdout is empty (adapter rule A28)", () => {
     const p = { session_id: "k1", cwd: repo, hook_event_name: "userPromptSubmit" };
-    const r = run(["--agent", "kiro"], JSON.stringify(p));
+    const r = runNative("kiro", p);
     assert.equal(r.status, 0);
     assert.equal(r.stdout, "");
   });
 
   test("kiro UserPromptSubmit trigger from hooks/kiro.json is decoded, not dropped (D-FU-RM-KIRO-2)", () => {
     const p = { session_id: "k2", cwd: repo, hook_event_name: "UserPromptSubmit" };
-    const r = run(["--agent", "kiro"], JSON.stringify(p));
+    const r = runNative("kiro", p);
     assert.equal(r.status, 0);
     assert.equal(r.stdout, "");
     assert.doesNotMatch(r.stderr, /decode failed|unknown hook event/);
@@ -2179,7 +2170,7 @@ describe("PRD-v2 section 10: hook entry argv and stdin handling (GP7)", () => {
 
   test("kiro SessionStart: first call of a session prints the resume line with the kiro tool prefix, exit 0", () => {
     const p = { hook_event_name: "SessionStart", cwd: repo, session_id: "kiro-ss-1" };
-    const r = run(["--agent", "kiro"], JSON.stringify(p));
+    const r = runNative("kiro", p);
     assert.equal(r.status, 0);
     assert.equal(r.stdout, KIRO_RESUME);
     assert.equal(r.stderr, "");
@@ -2187,26 +2178,26 @@ describe("PRD-v2 section 10: hook entry argv and stdin handling (GP7)", () => {
 
   test("kiro SessionStart: same session id again prints nothing (once per session, not a failure)", () => {
     const p = { hook_event_name: "SessionStart", cwd: repo, session_id: "kiro-ss-2" };
-    assert.equal(run(["--agent", "kiro"], JSON.stringify(p)).stdout, KIRO_RESUME);
-    const again = run(["--agent", "kiro"], JSON.stringify(p));
+    assert.equal(runNative("kiro", p).stdout, KIRO_RESUME);
+    const again = runNative("kiro", p);
     assert.equal(again.status, 0);
     assert.equal(again.stdout, "");
     assert.equal(again.stderr, "");
-    const other = run(["--agent", "kiro"], JSON.stringify({ ...p, session_id: "kiro-ss-3" }));
+    const other = runNative("kiro", { ...p, session_id: "kiro-ss-3" });
     assert.equal(other.stdout, KIRO_RESUME);
   });
 
   test("kiro SessionStart: legacy agentSpawn prints the same line; no session_id prints nothing (E5)", () => {
     const spawn = { hook_event_name: "agentSpawn", cwd: repo, session_id: "kiro-ss-4" };
-    assert.equal(run(["--agent", "kiro"], JSON.stringify(spawn)).stdout, KIRO_RESUME);
-    const none = run(["--agent", "kiro"], JSON.stringify({ hook_event_name: "SessionStart", cwd: repo }));
+    assert.equal(runNative("kiro", spawn).stdout, KIRO_RESUME);
+    const none = runNative("kiro", { hook_event_name: "SessionStart", cwd: repo });
     assert.equal(none.status, 0);
     assert.equal(none.stdout, "");
   });
 
   test("detached journal write lands before the process ends (D-M3-H2-8)", () => {
     const p = { session_id: "e2", cwd: repo, hook_event_name: "UserPromptSubmit", prompt: "hello entry" };
-    const r = run(["--agent", "claude-code"], JSON.stringify(p));
+    const r = runNative("claude-code", p);
     assert.equal(r.status, 0);
     assert.equal(r.stdout, "");
     const projects = join(root, ".context-mode", "projects");
@@ -2248,7 +2239,7 @@ describe("PRD-v2 section 10: hook entry argv and stdin handling (GP7)", () => {
   function timedRun(input) {
     const env = { PATH: process.env.PATH, HOME: root, USERPROFILE: root, CLAUDE_PROJECT_DIR: repo };
     const t0 = Date.now();
-    const r = spawnSync(process.execPath, [ENTRY, "--agent", "claude-code"], { input, cwd: repo, env, encoding: "utf8", timeout: HOOK_TIMEOUT_MS * 3 });
+    const r = spawnSync(HOOK_BIN, ["--agent", "claude-code"], { input, cwd: repo, env, encoding: "utf8", timeout: HOOK_TIMEOUT_MS * 3 });
     return { ...r, ms: Date.now() - t0 };
   }
 
@@ -2368,7 +2359,7 @@ describe("PRD-v2 section 10: hook entry argv and stdin handling (GP7)", () => {
     const env = { PATH: process.env.PATH, HOME: root, USERPROFILE: root };
     for (const [sid, dir] of [["cx-a", x], ["cx-b", y]]) {
       const p = { session_id: sid, cwd: dir, hook_event_name: "UserPromptSubmit", prompt: sid };
-      const r = spawnSync(process.execPath, [ENTRY, "--agent", "codex"], { input: JSON.stringify(p), cwd: root, env, encoding: "utf8" });
+      const r = spawnSync(HOOK_BIN, ["--agent", "codex"], { input: JSON.stringify(p), cwd: root, env, encoding: "utf8" });
       assert.equal(r.status, 0);
     }
     const projects = join(root, ".context-mode", "projects");
@@ -3236,151 +3227,6 @@ process.stdout.write(s);`;
   });
 });
 
-describe("PRD-v2 section 10: hint throttle", { concurrency: CONC }, () => {
-  // Unit tests for src/core/hooks/throttle.ts (impl/09 §2, A20, A24; DECISIONS-r9 E5; impl/08 §6.1 step 8).
-  // shouldHint(db, sessionId, onceKey, everyN?): boolean. Marker lives in meta under
-  // "hint:" + sessionId + ":" + onceKey. Keyed by session id only: no ppid, no "latest session" guess.
-  function fakeProject(root, projectKey) {
-    return {
-      projectKey,
-      projectDir: join(root, "projects", projectKey),
-      dbPath: join(root, "projects", projectKey, "context.db"),
-      worktree: root,
-      containmentRoot: root,
-      agent: "claude-code",
-      source: "env:CLAUDE_PROJECT_DIR",
-    };
-  }
-
-  async function withDb(fn) {
-    const root = mkdtempSync(join(tmpdir(), "cm-throttle-"));
-    const db = await openDb(fakeProject(root, "a".repeat(16)));
-    try {
-      await fn(db, root);
-    } finally {
-      closeDb(db);
-      rmSync(root, { recursive: true, force: true });
-    }
-  }
-
-  test("once key: fires on the first call only, then never again in the same session", async () => {
-    await withDb(async (db) => {
-      assert.equal(shouldHint(db, "s1", "grep:s1"), true);
-      assert.equal(shouldHint(db, "s1", "grep:s1"), false);
-      assert.equal(shouldHint(db, "s1", "grep:s1"), false);
-      assert.equal(metaGet(db, "hint:s1:grep:s1"), "1");
-    });
-  });
-
-  test("GP3/hint-once-per-session (throttle slice): same session id, 3 Reads -> one hint, no tmp dirs made", async () => {
-    await withDb(async (db, root) => {
-      const fired = [1, 2, 3].map(() => shouldHint(db, "sess-read", "read:sess-read"));
-      assert.deepEqual(fired, [true, false, false]);
-      // The marker is a meta row, not a file or dir: the project dir holds only the DB files.
-      assert.deepEqual(
-        readdirSync(join(root, "projects", "a".repeat(16))).filter((f) => !f.startsWith("context.db")),
-        [],
-      );
-    });
-  });
-
-  test("different session ids get their own marker", async () => {
-    await withDb(async (db) => {
-      assert.equal(shouldHint(db, "s1", "bash"), true);
-      assert.equal(shouldHint(db, "s2", "bash"), true);
-      assert.equal(shouldHint(db, "s1", "bash"), false);
-      assert.equal(shouldHint(db, "s2", "bash"), false);
-    });
-  });
-
-  test("different once keys in one session are independent", async () => {
-    await withDb(async (db) => {
-      assert.equal(shouldHint(db, "s1", "read:s1"), true);
-      assert.equal(shouldHint(db, "s1", "grep:s1"), true);
-      assert.equal(shouldHint(db, "s1", "read:s1"), false);
-    });
-  });
-
-  test("E5: same session id from two processes (two ppids) shares one marker -> one hint", async () => {
-    const root = mkdtempSync(join(tmpdir(), "cm-throttle-"));
-    const project = fakeProject(root, "b".repeat(16));
-    const a = await openDb(project);
-    const b = await openDb(project);
-    try {
-      assert.equal(shouldHint(a, "shared", "bash"), true);
-      assert.equal(shouldHint(b, "shared", "bash"), false);
-    } finally {
-      closeDb(a);
-      closeDb(b);
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  test("E5: empty session id -> zero hints and no marker written", async () => {
-    await withDb(async (db) => {
-      assert.equal(shouldHint(db, "", "bash"), false);
-      assert.equal(shouldHint(db, "", "bash"), false);
-      assert.equal(shouldHint(db, "", "mcp", 3), false);
-      const n = db.raw.prepare("SELECT COUNT(*) AS n FROM meta").get().n;
-      assert.equal(n, 0);
-    });
-  });
-
-  test("everyN: fires on calls 1, 1+N, 1+2N (N=3)", async () => {
-    await withDb(async (db) => {
-      const fired = [];
-      for (let i = 1; i <= 8; i++) fired.push(shouldHint(db, "s1", "mcp:s1", 3));
-      assert.deepEqual(fired, [true, false, false, true, false, false, true, false]);
-      assert.equal(metaGet(db, "hint:s1:mcp:s1"), "8");
-    });
-  });
-
-  test("everyN = MCP_HINT_EVERY: fires on the 1st and (1+MCP_HINT_EVERY)th call", async () => {
-    await withDb(async (db) => {
-      const fired = [];
-      for (let i = 1; i <= MCP_HINT_EVERY + 1; i++) fired.push(shouldHint(db, "s1", "mcp:s1", MCP_HINT_EVERY));
-      assert.equal(fired[0], true);
-      assert.equal(fired.slice(1, MCP_HINT_EVERY).every((f) => f === false), true);
-      assert.equal(fired[MCP_HINT_EVERY], true);
-    });
-  });
-
-  test("everyN = 1 fires on every call", async () => {
-    await withDb(async (db) => {
-      assert.deepEqual([1, 2, 3].map(() => shouldHint(db, "s1", "mcp", 1)), [true, true, true]);
-    });
-  });
-
-  test("joins the caller's open write transaction (§2.2 step 4): rollback undoes the marker", async () => {
-    await withDb(async (db) => {
-      assert.throws(() =>
-        withWrite(db, (h) => {
-          assert.equal(shouldHint(h, "s1", "bash"), true);
-          throw new Error("crash after decide");
-        }),
-      );
-      assert.equal(metaGet(db, "hint:s1:bash"), null);
-      // After the rollback the hint is still owed exactly once.
-      assert.equal(shouldHint(db, "s1", "bash"), true);
-      assert.equal(shouldHint(db, "s1", "bash"), false);
-    });
-  });
-
-  test("inside a caller transaction the marker commits with the journal row", async () => {
-    await withDb(async (db) => {
-      withWrite(db, (h) => {
-        h.raw.prepare(
-          "INSERT INTO events(session_id, worktree, agent, kind, tool, key, path, ok, exit_code, bytes, body, turn," +
-            " sandbox_bytes, returned_bytes, created_at, accessed_at) VALUES ('s1','/w','claude-code','cmd','Bash',NULL,NULL,1,0,1,'x',0,0,0,0,0)",
-        ).run();
-        assert.equal(shouldHint(h, "s1", "bash"), true);
-      });
-      assert.equal(metaGet(db, "hint:s1:bash"), "1");
-      assert.equal(db.raw.prepare("SELECT COUNT(*) AS n FROM events").get().n, 1);
-    });
-  });
-});
-
 // serial: tests set process.env.HOME and REQUIRE_SECURITY_ENV
 describe("PRD-v2 section 10: host tool names in hook output", () => {
   // Hook texts name tools the way the host calls them: row.toolNamePrefix + ctx_*. A bare ctx_search on Gemini
@@ -3611,5 +3457,72 @@ describe("PRD-v2 section 10: usage rows", () => {
     assert.notEqual(first.stdout, "");
     const second = await ctx(); // marker taken: no compact state a second time
     assert.notEqual(second.stdout, first.stdout);
+  });
+});
+
+// serial: both server paths use temp HOME dirs and delete them mid-run
+describe("PRD-v2 section 10: server shutdown leaves a deleted home deleted", { concurrency: CONC }, () => {
+  const ROOT = join(import.meta.dirname, "..");
+  const SERVER = join(ROOT, "release-out", "server.mjs");
+
+  async function exercise(name, argv, prepare) {
+    const root = mkdtempSync(join(tmpdir(), "cm-server-home-"));
+    const home = join(root, "home");
+    const repo = join(root, "repo");
+    mkdirSync(home);
+    mkdirSync(repo);
+    execFileSync("git", ["init", "-q", repo]);
+    const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, TMPDIR: home, CLAUDE_PROJECT_DIR: repo };
+    const child = spawn(argv[0], argv.slice(1), { cwd: repo, env, stdio: ["pipe", "pipe", "pipe"] });
+    child.stderr.resume();
+    const lines = [];
+    let buf = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (d) => {
+      buf += d;
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) { lines.push(buf.slice(0, nl)); buf = buf.slice(nl + 1); }
+    });
+    const send = (msg) => child.stdin.write(JSON.stringify(msg) + "\n");
+    const waitId = (id) => new Promise((resolve, reject) => {
+      const deadline = Date.now() + 10000;
+      const tick = () => {
+        for (const line of lines) {
+          let msg; try { msg = JSON.parse(line); } catch { continue; }
+          if (msg.id === id) { resolve(msg); return; }
+        }
+        if (Date.now() > deadline) { reject(new Error(name + " rpc timeout id=" + id)); return; }
+        setTimeout(tick, 5);
+      };
+      tick();
+    });
+    try {
+      send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "test", version: "0" } } });
+      await waitId(1);
+      send({ jsonrpc: "2.0", method: "notifications/initialized" });
+      await prepare({ send, waitId, repo, home });
+      assert.equal(existsSync(home), true, name + " did not create the home before delete");
+      rmSync(home, { recursive: true, force: true });
+      child.stdin.end();
+      await new Promise((resolve) => {
+        if (child.exitCode !== null) resolve();
+        else child.once("exit", resolve);
+      });
+      assert.equal(existsSync(home), false, name + " recreated the deleted home");
+    } finally {
+      if (child.exitCode === null) { try { child.kill("SIGKILL"); } catch {} }
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  test("native server and Node server do not recreate the home on shutdown", async () => {
+    await exercise("native", [HOOK_BIN, "server", "--agent", "claude-code"], async ({ send, waitId, repo }) => {
+      send({ jsonrpc: "2.0", id: 2, method: "hooks/event", params: { hook_event_name: "UserPromptSubmit", session_id: "s-home", cwd: repo, prompt: "remember this" } });
+      await waitId(2);
+    });
+    await exercise("node", [process.execPath, SERVER, "--agent", "claude-code"], async ({ send, waitId }) => {
+      send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "ctx_stats", arguments: {} } });
+      await waitId(2);
+    });
   });
 });

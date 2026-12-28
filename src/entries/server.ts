@@ -461,7 +461,8 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
   function shutdown(): void {
     for (const db of held) {
       try {
-        const configDir = resolveConfigDir(process.env);
+        // db.path is <configDir>/projects/<key>/context.db; shutdown must not recreate a removed config dir.
+        const configDir = dirname(dirname(dirname(db.path)));
         removeOwnerPid(configDir, db.projectKey, serverId);
         rmSync(stopMarker(configDir, db.projectKey), { force: true });
       } catch (err) {

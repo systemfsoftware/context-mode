@@ -6,17 +6,17 @@ const { lstatSync, readFileSync } = process.getBuiltinModule("node:fs") as typeo
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { AGENT_IDS, type AgentId } from "../contracts/agents.ts";
 import {
-  COMPACTED_META_PREFIX, COMPACT_POINTER_LINE, OUTPUT_CAP, COMPACT_STATE_KEY, DECISION_OPTION_KEY, DECISION_SOURCE, DECISION_TOOL, EDIT_PATH_KEYS, EDIT_TOOLS, EXIT_CODE_LINE_PREFIX,
-  OWN_TOOL_PREFIX, MCP_SERVER_TOOL_PREFIX, PLUGIN_CALL_ID_PREFIX, prefixToolNames, MAX_CHUNK_BYTES, REPLACE_CHUNK_BYTES, REPLACE_HANDLE_LINE, REPLACE_RETURN_BYTES, REPLACE_TRIGGER_BYTES, RANGE_READ_TOOLS, READ_PATH_KEYS, SKILL_LOAD_TOOLS, READ_RANGE_KEYS, SHAPE_RETURN_BYTES, PARSE_ERROR_DENY_LINE, PENDING_COMPACT_KEY,
-  PENDING_COMPACT_META_PREFIX, POLICY_UNREADABLE_LINE, RECALL_KEY, RECALL_MAX_ROWS, RECALL_SEEN_META_PREFIX, RECALL_UNIT_CANDIDATES, RECALL_UNITS_SEEN_META_PREFIX, RESUME_HINT, RESUME_HINT_KEY, RUN_WRAPPER_FILE,
-  RUN_WRAPPER_AGENT, RUN_WRAPPER_NODE, PERSISTED_FILE_LINE, SEARCH_TWIN_LINE, SEARCH_WRAPPER_FILE, SUBAGENT_HANDLE_LINE, ECHO_MAX_BYTES, SHELL_TOOL, SOURCE_LABEL_MAX_CHARS, SUBAGENT_SOURCE_PREFIX, SYNC_INDEX_MAX_BYTES, TOOL_PREFIX_SLOT,
+  DECISION_OPTION_KEY, DECISION_SOURCE, DECISION_TOOL, EDIT_PATH_KEYS, EDIT_TOOLS, EXIT_CODE_LINE_PREFIX, OUTPUT_CAP,
+  OWN_TOOL_PREFIX, MCP_SERVER_TOOL_PREFIX, PLUGIN_CALL_ID_PREFIX, prefixToolNames, MAX_CHUNK_BYTES, REPLACE_CHUNK_BYTES, REPLACE_HANDLE_LINE, REPLACE_RETURN_BYTES, REPLACE_TRIGGER_BYTES, RANGE_READ_TOOLS, READ_PATH_KEYS, SKILL_LOAD_TOOLS, READ_RANGE_KEYS, SHAPE_RETURN_BYTES, PARSE_ERROR_DENY_LINE,
+  POLICY_UNREADABLE_LINE, RUN_WRAPPER_FILE,
+  RUN_WRAPPER_AGENT, RUN_WRAPPER_NODE, PERSISTED_FILE_LINE, SEARCH_TWIN_LINE, SEARCH_WRAPPER_FILE, SUBAGENT_HANDLE_LINE, ECHO_MAX_BYTES, SHELL_TOOL, SOURCE_LABEL_MAX_CHARS, SUBAGENT_SOURCE_PREFIX, SYNC_INDEX_MAX_BYTES,
   USER_DENY_REASON_PREFIX,
   SUBAGENT_NO_TYPE, SUBAGENT_RUN_DENY, WORKSPACE_FOLDER_FLAG, PROJECTS_DIR_NAME, CLAUDE_TOOL_RESULTS_DIR_NAME, PERSISTED_OUTPUT_MAX_BYTES,
 } from "../contracts/constants.ts";
 import type {
   AdapterRow, CanonicalHookEvent, Chunk, Decision, DbHandle, EventKind, HookOutput, ProjectContext, ToolCall, ToolResultInfo,
 } from "../contracts/types.ts";
-import { getAdapter, hasRecall, hasReplace } from "../../adapters/table.ts";
+import { getAdapter, hasReplace } from "../../adapters/table.ts";
 import { decide } from "../policy/decide.ts";
 import { isOwnFile } from "../policy/own-file.ts";
 import { isSubagentCall, pickSubagentCase, toolSetForAgentType, type ToolSetSources } from "../policy/subagent.ts";
@@ -24,21 +24,18 @@ import { readUserRules } from "../policy/user-deny.ts";
 import { resolveProject } from "../project/resolve.ts";
 import { claudeDirOf, homeDirOf } from "../project/config-dir.ts";
 import { isInside } from "../project/contain.ts";
-import { metaGet, metaSet, metaTake } from "../store/db.ts";
-import { betKeyOfLabel, clearLostBets, hasBet, isLostBet, markLostBet, noteBet } from "../store/lost-bet.ts";
+import { metaSet } from "../store/db.ts";
+import { betKeyOfLabel, hasBet, isLostBet, markLostBet, noteBet } from "../store/lost-bet.ts";
 import { canonicalKey } from "../journal/append.ts";
-import { hasAgentRows, hasSessionRows, lastSessionSeq, readLastPrompt, readMaxSeq, readRecallRows, readSessionEvents, readStateRows } from "../journal/read.ts";
-import { queryUnits, readMaxSourceId, recallQueryText, reserveSource, sourceHandle, type SourceDraft } from "../store/fts.ts";
-import { renderState } from "../compaction/render.ts";
-import { pickRecall } from "../compaction/recall.ts";
+import { readLastPrompt, readSessionEvents } from "../journal/read.ts";
+import { reserveSource, sourceHandle, type SourceDraft } from "../store/fts.ts";
 import { chunkText } from "../index/chunk.ts";
 import { moreLine, selectChunksInMemory } from "../index/select.ts";
 import { shapeDigest } from "../index/shape.ts";
 import { appendDetached } from "./detached.ts";
-import { hookDb, isBusy, readSeen, spool, writeDetached, writeOrSpool, type SpoolOp } from "./spool.ts";
+import { hookDb, isBusy, spool, writeDetached, writeOrSpool, type SpoolOp } from "./spool.ts";
 import { askedWords } from "./handle-query.ts";
-import { answerDecisions, askOptionLabels, optionEchoDecision, type DecisionPart } from "./decision.ts";
-import { shouldHint } from "./throttle.ts";
+import { answerDecisions, askOptionLabels, type DecisionPart } from "./decision.ts";
 import { CtxError } from "../contracts/errors.ts";
 import { allowOutput, failureOutput, fault, logHookError, nodeTooOld } from "./fallback.ts";
 
@@ -130,10 +127,6 @@ interface Settle { run?: (encoded: boolean) => void }
 
 function dispatch(ev: CanonicalHookEvent, row: AdapterRow, project: ProjectContext, env: NodeJS.ProcessEnv, settle: Settle): Promise<Decision> {
   switch (ev.event) {
-    case "SessionStart":
-      return sessionStart(ev, row, project);
-    case "UserPromptSubmit":
-      return userPromptSubmit(ev, row, project);
     case "PreToolUse":
       return preToolUse(ev, row, project, env);
     case "PostToolUse":
@@ -142,166 +135,11 @@ function dispatch(ev: CanonicalHookEvent, row: AdapterRow, project: ProjectConte
   return Promise.resolve(ALLOW); // step 4 defensive default
 }
 
-function withPrefix(template: string, row: AdapterRow): string {
-  return template.split(TOOL_PREFIX_SLOT).join(row.toolNamePrefix);
-}
-
-// ---------- §4.3 SessionStart ----------
-
-// D6: "host" sends the fixed pointer line only; "none" sends the full renderState block (§4.3 step 1.3,
-// §4.4 step 2.4). Rows are this session's journal, read once per compact delivery.
-function compactText(db: DbHandle, ev: CanonicalHookEvent, row: AdapterRow): string {
-  if (row.compactSummary === "host") return prefixToolNames(COMPACT_POINTER_LINE, row.toolNamePrefix);
-  return renderState(readStateRows(db, ev.sessionId), ev.turn ?? 0, undefined, row.toolNamePrefix);
-}
-
-async function sessionStart(ev: CanonicalHookEvent, row: AdapterRow, project: ProjectContext): Promise<Decision> {
-  if (ev.source === "compact" && hasRecall(row)) markCompacted(await hookDb(project), ev.sessionId);
-  if (ev.source === "compact") endLostBets(await hookDb(project), ev.sessionId); // D-0027-LOSTBET-1
-  if (ev.source === "compact" && row.compactDelivery === "sessionstart") {
-    const db = await hookDb(project);
-    // A23, #1396: the host sends one SessionStart(compact) per compaction with the same session id. The
-    // marker key carries the newest journal seq, so each compaction gets its state block and a duplicate
-    // delivery of the same compaction (no new row in between) stays silent.
-    const onceKey = COMPACT_STATE_KEY + ":" + lastSessionSeq(db, ev.sessionId);
-    if (!shouldHint(db, ev.sessionId, onceKey)) return ALLOW;
-    return { kind: "hint", text: compactText(db, ev, row), onceKey };
-  }
-  const db = await hookDb(project);
-  // impl/12 §4.6 step 2, D-M5-P2-4: the OpenCode plugin's one `context` call per session reads and clears
-  // the pending-compact marker here (handleHook is the one DB path); its stdout is the cache-stable payload.
-  if (row.compactDelivery === "opencode-cache" && metaTake(db, PENDING_COMPACT_META_PREFIX + ev.sessionId) !== null) {
-    return { kind: "hint", text: compactText(db, ev, row), onceKey: PENDING_COMPACT_KEY };
-  }
-  if (!shouldHint(db, ev.sessionId, RESUME_HINT_KEY)) return ALLOW;
-  return { kind: "hint", text: withPrefix(RESUME_HINT, row), onceKey: RESUME_HINT_KEY }; // D-M3-H2-2
-}
-
-// ---------- §4.4 UserPromptSubmit ----------
-
-async function userPromptSubmit(ev: CanonicalHookEvent, row: AdapterRow, project: ProjectContext): Promise<Decision> {
-  const body = ev.prompt ?? "";
-  // D-FU-GCH-2: decided before this turn's own prompt row is queued, so that row never counts as "something to resume".
-  const resume = await firstTurnResume(ev, row, project);
-  appendDetached(project, ev.sessionId, {
-    session_id: ev.sessionId, worktree: project.worktree, agent: ev.agent, kind: "prompt", tool: null, key: null,
-    path: null, ok: 1, exit_code: null, bytes: Buffer.byteLength(body), body, turn: ev.turn ?? 0,
-    sandbox_bytes: 0, returned_bytes: 0,
-  });
-  echoDetached(ev, project, body);
-  if (row.compactDelivery === "pending-flag") {
-    const db = await hookDb(project);
-    // §4.4 step 2.2: DELETE ... RETURNING inside BEGIN IMMEDIATE, so the delivery fires once.
-    if (metaTake(db, PENDING_COMPACT_META_PREFIX + ev.sessionId) !== null) {
-      return { kind: "hint", text: compactText(db, ev, row), onceKey: PENDING_COMPACT_KEY };
-    }
-  }
-  if (resume !== null) return resume;
-  return recall(ev, row, project, body);
-}
-
-// D-FU-GCH-2: a row with no SessionStart hook (Gemini: hooks/hooks.json drops it, D-FU-GCH-1) gets the
-// resume hint on the first UserPromptSubmit of a session instead. First turn = the payload session id has
-// no journal row yet (a host-resumed session keeps its id and its rows, and the host replays that history
-// itself). The marker is the SessionStart one (RESUME_HINT_KEY, same session id), so the hint fires at most
-// once per session. It fires only when this worktree already holds a journal row of this agent.
-async function firstTurnResume(ev: CanonicalHookEvent, row: AdapterRow, project: ProjectContext): Promise<Decision | null> {
-  if (row.eventMap.SessionStart !== undefined || ev.sessionId === "") return null;
-  const db = await hookDb(project);
-  if (hasSessionRows(db, ev.sessionId)) return null;
-  if (!shouldHint(db, ev.sessionId, RESUME_HINT_KEY)) return null;
-  if (!hasAgentRows(db, project.worktree, ev.agent)) return null;
-  return { kind: "hint", text: withPrefix(RESUME_HINT, row), onceKey: RESUME_HINT_KEY };
-}
-
-// ---------- DECISIONS-r11 (B) turn-boundary recall ----------
-
-// #1394: the value is the boundary of the latest compaction, {"seq": newest journal seq, "source": newest
-// sources id}. Rows and outputs written after it are still in the model's live context, so recall skips them.
-function markCompacted(db: DbHandle, sessionId: string): void {
-  if (sessionId === "") return;
-  metaSet(db, COMPACTED_META_PREFIX + sessionId, JSON.stringify({ seq: readMaxSeq(db), source: readMaxSourceId(db) }));
-}
-
-// A value from before #1394 ("1") carries no boundary: every row stays a candidate, as before.
-function compactBoundary(value: string): { seq: number; source: number } {
-  const all = { seq: Number.MAX_SAFE_INTEGER, source: Number.MAX_SAFE_INTEGER };
-  try {
-    const v = JSON.parse(value) as unknown;
-    if (typeof v !== "object" || v === null) return all;
-    const { seq, source } = v as { seq?: unknown; source?: unknown };
-    return {
-      seq: typeof seq === "number" ? seq : all.seq,
-      source: typeof source === "number" ? source : all.source,
-    };
-  } catch {
-    return all;
-  }
-}
-
-// No compaction in this session (or a row without UserPromptSubmit additionalContext): ALLOW, zero added
-// bytes. After one: BM25 of this session's rows and the same worktree's prior-session rows against the
-// prompt; whole rows over RECALL_MIN_SCORE, within RECALL_BUDGET_BYTES; a row goes out once per session.
-async function recall(ev: CanonicalHookEvent, row: AdapterRow, project: ProjectContext, prompt: string): Promise<Decision> {
-  if (!hasRecall(row) || ev.sessionId === "") return ALLOW;
-  const db = await hookDb(project);
-  const compacted = metaGet(db, COMPACTED_META_PREFIX + ev.sessionId);
-  if (compacted === null) return ALLOW;
-  const boundary = compactBoundary(compacted);
-  const seenKey = RECALL_SEEN_META_PREFIX + ev.sessionId;
-  const seen = readSeen(project, db, seenKey).filter((n): n is number => typeof n === "number");
-  // r3-ledger: one ranked query over this session's line units, by the current prompt only (D-1330-RECALL-PROMPT-1).
-  const unitsKey = RECALL_UNITS_SEEN_META_PREFIX + ev.sessionId;
-  const seenUnits = readSeen(project, db, unitsKey).filter((k): k is string => typeof k === "string");
-  const units = queryUnits(db, ev.sessionId, recallQueryText(prompt), RECALL_UNIT_CANDIDATES, boundary.source);
-  const rows = readRecallRows(db, ev.sessionId, project.worktree, RECALL_MAX_ROWS, boundary.seq);
-  const picked = pickRecall(rows, prompt, new Set(seen), units, new Set(seenUnits));
-  if (picked.text === "") return ALLOW;
-  // D-1401-SEEN-SPOOL-1 (#1401): the prompt path takes no write lock. The sent-once lists are written detached, like
-  // the prompt row; under another writer's lock they wait in the spool, and readSeen reads them back from there.
-  if (picked.seqs.length > 0) writeDetached(project, { t: "seen", key: seenKey, add: picked.seqs }, "recall");
-  if (picked.units !== undefined) writeDetached(project, { t: "seen", key: unitsKey, add: picked.units }, "recall");
-  return { kind: "hint", text: picked.text, onceKey: RECALL_KEY };
-}
-
 // ---------- ADR-0009 §8.2 decision rows (D-M4-arch-5, D-M4-H2-2) ----------
 
 // Meta key that holds the option labels of the last unanswered AskUserQuestion call for one session.
 function optionsKey(sessionId: string): string {
   return DECISION_SOURCE + ":" + DECISION_OPTION_KEY + ":" + sessionId;
-}
-
-interface PendingOptions { seq: number; labels: string[] }
-
-function readOptions(value: string): PendingOptions | null {
-  try {
-    const v = JSON.parse(value) as unknown;
-    if (typeof v !== "object" || v === null) return null;
-    const { seq, labels } = v as Record<string, unknown>;
-    if (typeof seq !== "number" || !Array.isArray(labels)) return null;
-    return { seq, labels: labels.filter((l): l is string => typeof l === "string") };
-  } catch {
-    return null;
-  }
-}
-
-// Rule 2, detached like the prompt row (A21): the labels offered in the turn before this prompt apply to
-// this prompt only (taken, then gone). The metaGet check keeps a prompt with nothing offered write-free.
-function echoDetached(ev: CanonicalHookEvent, project: ProjectContext, prompt: string): void {
-  if (ev.sessionId === "") return;
-  const key = optionsKey(ev.sessionId);
-  void hookDb(project)
-    .then((db) => {
-      if (metaGet(db, key) === null) return;
-      const taken = metaTake(db, key);
-      const offered = taken === null ? null : readOptions(taken);
-      if (offered === null) return;
-      const part = optionEchoDecision(prompt, offered.labels, offered.seq);
-      if (part !== null) writeDecisions(db, ev, project, [part]);
-    })
-    .catch((err: unknown) => {
-      process.stderr.write("hooks: decision write failed: " + message(err) + "\n");
-    });
 }
 
 // One decision = one kind:"decision" journal row + its body as one chunk under DECISION_SOURCE (D-M4-arch-5).
@@ -793,11 +631,3 @@ export function sourceRowOf(project: ProjectContext, sessionId: string, label: s
   return { sessionId, worktree: project.worktree, agent: project.agent, kind: "content", label, createdAt: Date.now() };
 }
 
-// D-0027-LOSTBET-1 (ADR-0027 10.6): a compaction ends Passing; the next output with a marked key is a bet again.
-function endLostBets(db: DbHandle, sessionId: string): void {
-  try {
-    clearLostBets(db, sessionId);
-  } catch {
-    // ADR-0027 section 12: a failed clear never blocks the compaction; the marks stay
-  }
-}

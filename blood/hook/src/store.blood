@@ -1320,6 +1320,53 @@ pub fn store_meta_put_tx(store: u64, key: str, value: str) -> Result<(), StoreEr
     .Ok(())
 }
 
+pub fn store_meta_take(store: u64, key: str) -> Result<Option<str>, StoreError> needs { Sqlite } {
+    match store_tx_begin(store) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    let stmt = match db_prepare(store, "DELETE FROM meta WHERE key = ?1 RETURNING value") {
+        .Ok(s) => s,
+        .Err(e) => {
+            let _ = store_tx_rollback(store)
+            return .Err(e)
+        }
+    }
+    match bind_text_checked(store, stmt, 1i32, key) {
+        .Ok(_) => {}
+        .Err(e) => {
+            stmt_finalize(stmt)
+            let _ = store_tx_rollback(store)
+            return .Err(e)
+        }
+    }
+    let mut_out: Option<str> = .None
+    loop {
+        let rc = Sqlite.step(stmt)
+        if rc == SQLITE_ROW {
+            mut_out = .Some(column_text_string(stmt, 0i32))
+            continue
+        }
+        if rc == SQLITE_DONE { break }
+        let e = sqlite_error(store, rc)
+        stmt_finalize(stmt)
+        let _ = store_tx_rollback(store)
+        return .Err(e)
+    }
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 {
+        let _ = store_tx_rollback(store)
+        return .Err(sqlite_error(store, frc))
+    }
+    match store_tx_commit(store) {
+        .Ok(_) => .Ok(mut_out),
+        .Err(e) => {
+            let _ = store_tx_rollback(store)
+            .Err(e)
+        },
+    }
+}
+
 pub fn store_meta_set(store: u64, key: str, value: str) -> Result<(), StoreError> needs { Sqlite } {
     match store_tx_begin(store) {
         .Ok(_) => {}

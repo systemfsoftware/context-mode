@@ -1972,9 +1972,9 @@ pub fn server_main(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
     events_ctl.release()
     idx_ctl.release()
     idx_sink.release()
-    match idx_config_dir() {
-        .Ok(config_dir) => store_cleanup_server_owners(config_dir, server_id.clone()),
-        .Err(_) => {}
+    match hook_config_dir_existing() {
+        .Some(config_dir) => store_cleanup_server_owners(config_dir, server_id.clone()),
+        .None => {}
     }
     ctl.release()
     ctl_sink.release()
