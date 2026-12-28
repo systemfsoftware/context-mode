@@ -473,12 +473,307 @@ fn idx_error_reply(text: str) -> IndexReply {
     IndexReply { text: text.clone(), is_error: true, sandbox_bytes: 0i64, outside_root: false }
 }
 
+// ---- generic tool-call schema check (zod checkCall + invalidCallLine) -------------
+
+struct ToolIssue {
+    field: Option<str>
+    message: str
+    missing: bool
+}
+
+fn idx_type_word(c: std.json.Cursor) -> str {
+    match pt_jc_kind(c) {
+        .Some(k) => match k {
+            .Null => "null".clone(),
+            .Bool => "boolean".clone(),
+            .Number => "number".clone(),
+            .Str => "string".clone(),
+            .Array => "array".clone(),
+            .Object => "object".clone(),
+        },
+        .None => "undefined".clone(),
+    }
+}
+
+fn idx_ctx_schema_field(name: str) -> bool {
+    name == "path" || name == "content" || name == "url" || name == "source"
+}
+
+fn idx_validate_ctx_args(c: std.json.Cursor) -> Vec<ToolIssue> {
+    let out: Vec<ToolIssue> = []
+    if !pt_jc_is_obj(c) {
+        out.push(ToolIssue { field: .None, message: "Invalid input: expected object, received ${idx_type_word(c)}".clone(), missing: false })
+        return out
+    }
+    let fields: [str; 4] = ["path", "content", "url", "source"]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let name = fields[i]
+        if pt_jc_has(c, name.clone()) {
+            match pt_jc_field(c, name.clone()) {
+                .Some(v) => if !pt_jc_is_str(v) {
+                    out.push(ToolIssue { field: .Some(name.clone()), message: "Invalid input: expected string, received ${idx_type_word(v)}".clone(), missing: false })
+                },
+                .None => {}
+            }
+        }
+        i = i + 1u64
+    }
+    let keys = pt_jc_keys(c)
+    let j: u64 = 0u64
+    let mut_first_unknown = ""
+    while j < keys.len() {
+        if mut_first_unknown == "" && !idx_ctx_schema_field(keys[j].clone()) {
+            mut_first_unknown = keys[j].clone()
+        }
+        j = j + 1u64
+    }
+    if mut_first_unknown != "" {
+        out.push(ToolIssue { field: .None, message: "Unknown field \"${mut_first_unknown}\". Fix: use \"queries\".".clone(), missing: false })
+    }
+    out
+}
+
+fn idx_strip_trailing_periods(s: str) -> str {
+    let mut_out = s.clone()
+    while mut_out.len() > 0u64 && mut_out.byte(mut_out.len() - 1u64) == '.' {
+        mut_out = mut_out[0u64..mut_out.len() - 1u64].clone()
+    }
+    mut_out
+}
+
+fn idx_invalid_call_line(tool: str, example: str, issues: Vec<ToolIssue>, input_is_obj: bool) -> str {
+    let only_missing = input_is_obj && issues.len() > 0u64
+    let mut_only = only_missing
+    let k: u64 = 0u64
+    while k < issues.len() {
+        if !issues[k].missing {
+            mut_only = false
+        }
+        k = k + 1u64
+    }
+    let b = std.bytes.Bytes.new()
+    let count = if issues.len() < 3u64 { issues.len() } else { 3u64 }
+    let i: u64 = 0u64
+    while i < count {
+        if i > 0u64 {
+            b.push_str("; ")
+        }
+        let where = match issues[i].field.clone() {
+            .Some(f) => "${f}: ",
+            .None => "",
+        }
+        let msg = if mut_only { "missing".clone() } else { issues[i].message.clone() }
+        let one = idx_strip_trailing_periods(std.text.replace("${where}${msg}", "\n", " ").trim())
+        b.push_str(one)
+        i = i + 1u64
+    }
+    // shortcut: correctedCall for a required flat field is not needed by ctx_index's all-optional schema; add it when a tool with required fields moves here.
+    let detail = if count == 0u64 { "Invalid arguments".clone() } else { b.to_str() ?? "Invalid arguments" }
+    "${tool}: ${detail}. Correct call: ${example}"
+}
+
+fn idx_reply_copy(r: IndexReply) -> IndexReply {
+    IndexReply { text: r.text.clone(), is_error: r.is_error, sandbox_bytes: r.sandbox_bytes, outside_root: r.outside_root }
+}
+
+fn idx_journal_toolerr(
+    reply: IndexReply,
+    agent: str,
+    meta_raw: str,
+    forward: Vec<str>,
+    client_name: str,
+    server_id: str,
+    session_id: str,
+    turn: i64,
+    call_id: Option<str>,
+    store: Shared<Mutex<u64>>,
+    store_paths: Vec<str>
+) -> IndexReply needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, Shim } {
+    if !reply.is_error {
+        return idx_reply_copy(reply)
+    }
+    let project = match idx_resolve_project(agent, meta_raw, forward, client_name) {
+        .Ok(p) => p,
+        .Err(_) => return idx_reply_copy(reply),
+    }
+    let journal_paths = idx_clone_strs(store_paths)
+    match idx_ensure_store(store, mut journal_paths, project.db_path.clone()) {
+        .Some(err) => return idx_error_reply(idx_store_error_line(err)),
+        .None => {}
+    }
+    if !idx_write_owner(project.config_dir.clone(), project.project_key.clone(), server_id) {
+        // owner write is part of opening the store; a failure is the internal line
+        return idx_error_reply(idx_err_internal())
+    }
+    let text = reply.text.clone()
+    let row = JournalRow {
+        session_id: session_id.clone(),
+        worktree: project.worktree.clone(),
+        agent: project.agent.clone(),
+        kind: "toolerr".clone(),
+        tool: "ctx_index".clone(),
+        key: .None,
+        path: .None,
+        ok: 0i64,
+        bytes: 0i64,
+        body: text.clone(),
+        turn,
+        sandbox_bytes: 0i64,
+        returned_bytes: idx_utf8_len(text),
+        created_ms: idx_now_ms(),
+        call_id: call_id.clone(),
+    }
+    match store_append_call(store, row) {
+        .Ok(_) => idx_reply_copy(reply),
+        .Err(err) => idx_error_reply(idx_store_error_line(err)),
+    }
+}
+
 fn idx_parse_args(params_raw: str) -> str {
     let pb = std.bytes.of_str(params_raw)
     let pc = std.json.Cursor.new(pb.view_of())
     match raw_field(pc, "arguments") {
         .Some(v) => if v == "null" { "{}".clone() } else { v },
         .None => "{}".clone(),
+    }
+}
+
+fn idx_unshift_note(old: Vec<str>, val: str) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(val.clone())
+    let i: u64 = 0u64
+    while i < old.len() {
+        out.push(old[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+fn idx_join_first_notes(first: str, notes: Vec<str>) -> str {
+    if notes.len() == 0u64 {
+        return first.clone()
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str(first)
+    let i: u64 = 0u64
+    while i < notes.len() {
+        b.push_byte('\n')
+        b.push_str(notes[i].clone())
+        i = i + 1u64
+    }
+    b.to_str() ?? first.clone()
+}
+
+fn idx_raw_note(raw_label: str, chunks: i64) -> str {
+    "Raw HTML kept as \"${raw_label}\" (${chunks} chunk(s)); pass it as `source` to search the markup."
+}
+
+fn idx_sparse_note(label: str) -> str {
+    "No readable text found in ${label} (the page is client-rendered or empty); nothing was added to default search."
+}
+
+fn idx_kind_of_type(ct: str) -> str {
+    let bs = std.bytes.of_str(ct)
+    let n = bs.len()
+    let mut_end = n
+    let i: u64 = 0u64
+    while i < n {
+        if bs[i] == ';' {
+            mut_end = i
+            break
+        }
+        i = i + 1u64
+    }
+    let raw_media: Result<str, std.Malformed> = try { std.text.from_utf8_slice(bs[0u64..mut_end])? }
+    let media = match raw_media {
+        .Ok(v) => std.text.lower(v.trim()),
+        .Err(_) => return "text".clone(),
+    }
+    if media == "text/html" {
+        return "html".clone()
+    }
+    if media == "text/markdown" {
+        return "md".clone()
+    }
+    "text".clone()
+}
+
+struct IdxReadable {
+    text: str
+    words: i64
+    sparse: bool
+}
+
+fn idx_readable_from_cursor(c: std.json.Cursor) -> Option<IdxReadable> {
+    let text = match pt_jc_str(c, "text") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let words = match i64_field(c, "words") {
+        .Some(v) => v,
+        .None => 0i64,
+    }
+    let sparse = match pt_jc_field(c, "sparse") {
+        .Some(v) => match pt_jc_as_bool(v) {
+            .Some(b) => b,
+            .None => false,
+        },
+        .None => false,
+    }
+    .Some(IdxReadable { text, words, sparse })
+}
+
+fn idx_readable_from_result(c: std.json.Cursor) -> Option<IdxReadable> {
+    match pt_jc_field(c, "ok") {
+        .Some(v) => match pt_jc_as_bool(v) {
+            .Some(b) => if !b { return .None },
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    idx_readable_from_cursor(c)
+}
+
+/// Run the short-lived TypeScript helper once. The JSON request goes through a temp file so
+/// large HTML inputs do not hit argv limits; the helper prints one JSON object and exits.
+fn idx_helper_call(node: str, request: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, Shim } {
+    let helper = match binary_sibling("helper.mjs") {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    if !pt_exists(helper.clone()) {
+        return .None
+    }
+    let tmp_dir = match env_nonempty("TMPDIR") {
+        .Some(v) => v,
+        .None => "/tmp".clone(),
+    }
+    let tmp = "${tmp_dir}/context-mode-helper-${new_uuid()}.json"
+    let tb = std.bytes.of_str(request)
+    let wr: Result<(), std.sys.IoError> = try { std.sys.Fs.write(tmp.clone(), tb)? }
+    match wr {
+        .Ok(_) => {}
+        .Err(_) => return .None,
+    }
+    let args = Vec.new<str>()
+    args.push(helper.clone())
+    args.push(tmp.clone())
+    let cmd = std.sys.Command {
+        program: node.clone(),
+        args,
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .Inherit,
+        timeout_ns: 0,
+    }
+    let res: Result<std.sys.Output, std.sys.IoError> = try { std.sys.Process.run_status(cmd)? }
+    let tb2 = std.bytes.of_str(tmp)
+    let _ = Shim.unlink(tb2.view_of())
+    match res {
+        .Ok(o) => if o.stdout == "" { .None } else { .Some(o.stdout) },
+        .Err(_) => .None,
     }
 }
 
@@ -508,8 +803,11 @@ pub fn idx_ctx_index_content(
     let session_id = session_id_of(meta_raw.clone(), agent.clone(), server_id.clone())
     let turn = meta_turn(meta_raw.clone())
     let call_id = meta_call_id(meta_raw.clone(), agent.clone())
-    if !pt_jc_is_obj(ac) {
-        return idx_error_reply("ctx_index: Invalid input: expected object.")
+    let issues = idx_validate_ctx_args(ac)
+    if issues.len() > 0u64 {
+        let line = idx_invalid_call_line("ctx_index", "ctx_index({path:\"docs/api.md\"})", issues, pt_jc_is_obj(ac))
+        let reply = idx_error_reply(line)
+        return idx_journal_toolerr(reply, agent, meta_raw, forward, client_name, server_id, session_id, turn, call_id, store, idx_clone_strs(store_paths))
     }
     let has_path = pt_jc_has(ac, "path")
     let has_content = pt_jc_has(ac, "content")
@@ -519,7 +817,8 @@ pub fn idx_ctx_index_content(
     if has_content { mut_given = mut_given + 1i64 }
     if has_url { mut_given = mut_given + 1i64 }
     if mut_given != 1i64 {
-        return idx_error_reply("Pass exactly one of path, content, url. Fix: drop the extra field.")
+        let reply = idx_error_reply("Pass exactly one of path, content, url. Fix: drop the extra field.")
+        return idx_journal_toolerr(reply, agent, meta_raw, forward, client_name, server_id, session_id, turn, call_id, store, idx_clone_strs(store_paths))
     }
     if has_path {
         let path = match pt_jc_str(ac, "path") {
@@ -527,22 +826,25 @@ pub fn idx_ctx_index_content(
             .None => return idx_error_reply("ctx_index: Invalid input: expected string for path. Correct call: ctx_index({path:\"file.md\"})"),
         }
         let source_opt = pt_jc_str(ac, "source")
-        if pt_jc_has(ac, "source") && source_opt.is_none() {
-            return idx_error_reply("ctx_index: Invalid input: expected string for source. Correct call: ctx_index({path:\"file.md\"})")
+        let path_store_paths = idx_clone_strs(store_paths.clone())
+        let reply = idx_ctx_index_path(params_raw, agent.clone(), server_id.clone(), clone_strs(forward.clone()), client_name.clone(), node, store, mut path_store_paths, path, source_opt)
+        if reply.is_error {
+            return idx_journal_toolerr(reply, agent, meta_raw, forward, client_name, server_id, session_id, turn, call_id, store, idx_clone_strs(store_paths))
         }
-        return idx_ctx_index_path(params_raw, agent, server_id, forward, client_name, node, store, mut store_paths, path, source_opt)
+        return reply
     }
     if has_url {
-        return idx_error_reply("Indexed 0 source(s), 0 chunk(s). url is not wired yet.")
+        let url = match pt_jc_str(ac, "url") {
+            .Some(v) => v,
+            .None => return idx_error_reply("ctx_index: Invalid input: expected string for url. Correct call: ctx_index({url:\"https://example.com\"})"),
+        }
+        return idx_ctx_index_url(params_raw, agent, server_id, forward, client_name, node, store, mut store_paths, url)
     }
     let content = match pt_jc_str(ac, "content") {
         .Some(v) => v,
         .None => return idx_error_reply("ctx_index: Invalid input: expected string for content. Correct call: ctx_index({content:\"text\"})"),
     }
     let source_opt = pt_jc_str(ac, "source")
-    if pt_jc_has(ac, "source") && source_opt.is_none() {
-        return idx_error_reply("ctx_index: Invalid input: expected string for source. Correct call: ctx_index({content:\"text\"})")
-    }
     let project = match idx_resolve_project(agent.clone(), meta_raw.clone(), forward, client_name) {
         .Ok(p) => p,
         .Err(e) => return idx_error_reply(idx_project_error_line(e)),
@@ -569,6 +871,158 @@ pub fn idx_ctx_index_content(
     let handle = idx_source_handle(stored.source_id)
     let first = "${head}${handle}. ${idx_indexed_label_line(label.clone(), stored.source_id)}"
     let text = idx_cap_bytes(first, IDX_OUTPUT_CAP)
+    let row = JournalRow {
+        session_id,
+        worktree: project.worktree.clone(),
+        agent: project.agent.clone(),
+        kind: "index".clone(),
+        tool: "ctx_index".clone(),
+        key: .Some(label.clone()),
+        path: .Some(label.clone()),
+        ok: 1i64,
+        bytes: sandbox_bytes,
+        body: text.clone(),
+        turn,
+        sandbox_bytes,
+        returned_bytes: idx_utf8_len(text.clone()),
+        created_ms: idx_now_ms(),
+        call_id,
+    }
+    match store_append_call(store, row) {
+        .Ok(_) => {}
+        .Err(e) => return idx_error_reply(idx_store_error_line(e)),
+    }
+    IndexReply { text, is_error: false, sandbox_bytes, outside_root: false }
+}
+
+pub fn idx_ctx_index_url(
+    params_raw: str,
+    agent: str,
+    server_id: str,
+    forward: Vec<str>,
+    client_name: str,
+    node: str,
+    store: Shared<Mutex<u64>>,
+    mut store_paths: Vec<str>,
+    url: str
+) -> IndexReply needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, Shim } {
+    let meta_raw = idx_meta_raw_of(params_raw.clone())
+    let session_id = session_id_of(meta_raw.clone(), agent.clone(), server_id.clone())
+    let turn = meta_turn(meta_raw.clone())
+    let call_id = meta_call_id(meta_raw.clone(), agent.clone())
+    let req = "{\"op\":\"fetch\",\"url\":${quote_json(url.clone())},\"timeoutMs\":600000}"
+    let helper_out = match idx_helper_call(node, req) {
+        .Some(v) => v,
+        .None => {
+            let reply = idx_error_reply(idx_err_internal())
+            return idx_journal_toolerr(reply, agent, meta_raw, forward, client_name, server_id, session_id, turn, call_id, store, idx_clone_strs(store_paths))
+        },
+    }
+    let hb = std.bytes.of_str(helper_out.clone())
+    let hc = std.json.Cursor.new(hb.view_of())
+    let ok = match pt_jc_field(hc, "ok") {
+        .Some(v) => match pt_jc_as_bool(v) {
+            .Some(b) => b,
+            .None => false,
+        },
+        .None => false,
+    }
+    if !ok {
+        let msg = match pt_jc_str(hc, "message") {
+            .Some(v) => v,
+            .None => idx_err_internal(),
+        }
+        let reply = idx_error_reply(msg)
+        return idx_journal_toolerr(reply, agent, meta_raw, forward, client_name, server_id, session_id, turn, call_id, store, idx_clone_strs(store_paths))
+    }
+    let final_url = match pt_jc_str(hc, "finalUrl") {
+        .Some(v) => v,
+        .None => url.clone(),
+    }
+    let body = match pt_jc_str(hc, "body") {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    let content_type = match pt_jc_str(hc, "contentType") {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    let kind = idx_kind_of_type(content_type)
+    let readable_opt: Option<IdxReadable> = if kind == "html" {
+        match pt_jc_field(hc, "readable") {
+            .Some(rb) => if pt_jc_is_obj(rb) { idx_readable_from_cursor(rb) } else { .None },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let project = match idx_resolve_project(agent.clone(), meta_raw.clone(), forward, client_name) {
+        .Ok(p) => p,
+        .Err(e) => return idx_error_reply(idx_project_error_line(e)),
+    }
+    match idx_ensure_store(store, mut store_paths, project.db_path.clone()) {
+        .Some(err) => return idx_error_reply(idx_ensure_error_line(err)),
+        .None => {}
+    }
+    if !idx_write_owner(project.config_dir.clone(), project.project_key.clone(), server_id.clone()) {
+        return idx_error_reply(idx_err_internal())
+    }
+    let label = idx_user_label(final_url)
+    let created_ms = idx_now_ms()
+    let sources: i64 = 0i64
+    let chunks: i64 = 0i64
+    let last_id: i64 = 0i64
+    let notes: Vec<str> = []
+    if kind == "html" {
+        match readable_opt {
+            .Some(rd) => {
+                let raw_label = "${label} (raw)"
+                let raw = match store_text(store, session_id.clone(), project.worktree.clone(), project.agent.clone(), "url", raw_label.clone(), created_ms, body.clone(), "text".clone()) {
+                    .Ok(v) => v,
+                    .Err(e) => return idx_error_reply(idx_store_error_line(e)),
+                }
+                notes.push(idx_raw_note(raw_label, raw.chunks))
+                last_id = raw.source_id
+                if rd.words == 0i64 || rd.sparse {
+                    notes = idx_unshift_note(notes, idx_sparse_note(label.clone()))
+                } else {
+                    let stored = match store_text(store, session_id.clone(), project.worktree.clone(), project.agent.clone(), "url", label.clone(), created_ms, rd.text.clone(), "md".clone()) {
+                        .Ok(v) => v,
+                        .Err(e) => return idx_error_reply(idx_store_error_line(e)),
+                    }
+                    chunks = chunks + stored.chunks
+                    last_id = stored.source_id
+                    sources = sources + 1i64
+                }
+            },
+            .None => {
+                let stored = match store_text(store, session_id.clone(), project.worktree.clone(), project.agent.clone(), "url", label.clone(), created_ms, body.clone(), kind.clone()) {
+                    .Ok(v) => v,
+                    .Err(e) => return idx_error_reply(idx_store_error_line(e)),
+                }
+                chunks = chunks + stored.chunks
+                last_id = stored.source_id
+                sources = sources + 1i64
+            },
+        }
+    } else {
+        let stored = match store_text(store, session_id.clone(), project.worktree.clone(), project.agent.clone(), "url", label.clone(), created_ms, body.clone(), kind.clone()) {
+            .Ok(v) => v,
+            .Err(e) => return idx_error_reply(idx_store_error_line(e)),
+        }
+        chunks = chunks + stored.chunks
+        last_id = stored.source_id
+        sources = sources + 1i64
+    }
+    let head = "Indexed ${sources} source(s), ${chunks} chunk(s) from "
+    let first = if sources == 1i64 && last_id > 0i64 {
+        let handle = idx_source_handle(last_id)
+        "${head}${handle}. ${idx_indexed_label_line(label.clone(), last_id)}"
+    } else {
+        "${head}${idx_shown_label(label.clone(), .None)}."
+    }
+    let text = idx_cap_bytes(idx_join_first_notes(first, notes), IDX_OUTPUT_CAP)
+    let sandbox_bytes = idx_utf8_len(body.clone())
     let row = JournalRow {
         session_id,
         worktree: project.worktree.clone(),
@@ -1084,8 +1538,13 @@ fn idx_read_utf8(path: str) -> Option<str> needs { std.sys.Fs } {
         .Some(v) => v,
         .None => return .None,
     }
+    // TextDecoder strips a leading UTF-8 BOM; byte counts and chunks are of the text after it.
+    let mut_start: u64 = 0u64
+    if bytes.len() >= 3u64 && bytes[0] == 0xEFu8 && bytes[1] == 0xBBu8 && bytes[2] == 0xBFu8 {
+        mut_start = 3u64
+    }
     let res: Option<str> = try {
-        let s = std.text.from_utf8_slice(bytes.view_of())?
+        let s = std.text.from_utf8_slice(bytes.view_of()[mut_start..bytes.len()])?
         .Some(s)
     } catch {
         std.Malformed { .. } => .None,
@@ -1272,6 +1731,63 @@ pub fn idx_ctx_index_path(
     }
     let from = idx_user_label(raw_from)
     let got_file: Option<str> = if items.len() == 1u64 { items[0].file.clone() } else { .None }
+    // One helper process per call for every HTML file in a folder; a non-HTML path starts no node.
+    let readables: Vec<Option<IdxReadable>> = []
+    let html_pos: Vec<u64> = []
+    let html_texts: Vec<str> = []
+    let hpre: u64 = 0u64
+    while hpre < items.len() {
+        readables.push(.None)
+        if items[hpre].kind == "html" {
+            match idx_read_utf8(items[hpre].abs_path.clone()) {
+                .Some(t) => {
+                    html_pos.push(hpre)
+                    html_texts.push(t)
+                },
+                .None => {}
+            }
+        }
+        hpre = hpre + 1u64
+    }
+    if html_pos.len() > 0u64 {
+        let rb = std.bytes.Bytes.new()
+        rb.push_str("{\"op\":\"html\",\"items\":[")
+        let hj: u64 = 0u64
+        while hj < html_texts.len() {
+            if hj > 0u64 { rb.push_byte(',') }
+            rb.push_str("{\"html\":")
+            rb.push_str(quote_json(html_texts[hj].clone()))
+            rb.push_str("}")
+            hj = hj + 1u64
+        }
+        rb.push_str("]}")
+        let req = rb.to_str() ?? ""
+        match idx_helper_call(node, req) {
+            .Some(out) => {
+                let hb = std.bytes.of_str(out.clone())
+                let hc = std.json.Cursor.new(hb.view_of())
+                match pt_jc_field(hc, "items") {
+                    .Some(arr) => {
+                        let hj2: u64 = 0u64
+                        while hj2 < html_pos.len() {
+                            match pt_jc_at(arr, hj2) {
+                                .Some(el) => match idx_readable_from_result(el) {
+                                    .Some(rd) => {
+                                        readables[html_pos[hj2]] = .Some(IdxReadable { text: rd.text.clone(), words: rd.words, sparse: rd.sparse })
+                                    },
+                                    .None => {}
+                                },
+                                .None => {}
+                            }
+                            hj2 = hj2 + 1u64
+                        }
+                    },
+                    .None => {}
+                }
+            },
+            .None => {}
+        }
+    }
     match idx_ensure_store(store, mut store_paths, project.db_path.clone()) {
         .Some(err) => return idx_error_reply(idx_ensure_error_line(err)),
         .None => {}
@@ -1283,6 +1799,7 @@ pub fn idx_ctx_index_path(
     let chunks: i64 = 0i64
     let total_bytes: i64 = 0i64
     let last_id: i64 = 0i64
+    let notes: Vec<str> = []
     let i: u64 = 0u64
     while i < items.len() {
         let abs_path = items[i].abs_path.clone()
@@ -1297,13 +1814,51 @@ pub fn idx_ctx_index_path(
         }
         total_bytes = total_bytes + idx_utf8_len(text.clone())
         let label = idx_user_label(item_label)
-        let stored = match store_text(store, session_id.clone(), project.worktree.clone(), project.agent.clone(), "path", label, idx_now_ms(), text, item_kind) {
-            .Ok(v) => v,
-            .Err(e) => return idx_error_reply(idx_store_error_line(e)),
+        if item_kind == "html" {
+            let opt_rd: Option<IdxReadable> = match readables[i] {
+                .Some(rd) => .Some(IdxReadable { text: rd.text.clone(), words: rd.words, sparse: rd.sparse }),
+                .None => .None,
+            }
+            match opt_rd {
+                .Some(rd) => {
+                    let raw_label = "${label} (raw)"
+                    let raw = match store_text(store, session_id.clone(), project.worktree.clone(), project.agent.clone(), "path", raw_label.clone(), idx_now_ms(), text.clone(), "text".clone()) {
+                        .Ok(v) => v,
+                        .Err(e) => return idx_error_reply(idx_store_error_line(e)),
+                    }
+                    notes.push(idx_raw_note(raw_label, raw.chunks))
+                    last_id = raw.source_id
+                    if rd.words == 0i64 || rd.sparse {
+                        notes = idx_unshift_note(notes, idx_sparse_note(label.clone()))
+                    } else {
+                        let stored = match store_text(store, session_id.clone(), project.worktree.clone(), project.agent.clone(), "path", label.clone(), idx_now_ms(), rd.text.clone(), "md".clone()) {
+                            .Ok(v) => v,
+                            .Err(e) => return idx_error_reply(idx_store_error_line(e)),
+                        }
+                        chunks = chunks + stored.chunks
+                        last_id = stored.source_id
+                        sources = sources + 1i64
+                    }
+                },
+                .None => {
+                    let stored = match store_text(store, session_id.clone(), project.worktree.clone(), project.agent.clone(), "path", label.clone(), idx_now_ms(), text.clone(), item_kind.clone()) {
+                        .Ok(v) => v,
+                        .Err(e) => return idx_error_reply(idx_store_error_line(e)),
+                    }
+                    chunks = chunks + stored.chunks
+                    last_id = stored.source_id
+                    sources = sources + 1i64
+                },
+            }
+        } else {
+            let stored = match store_text(store, session_id.clone(), project.worktree.clone(), project.agent.clone(), "path", label, idx_now_ms(), text, item_kind) {
+                .Ok(v) => v,
+                .Err(e) => return idx_error_reply(idx_store_error_line(e)),
+            }
+            chunks = chunks + stored.chunks
+            last_id = stored.source_id
+            sources = sources + 1i64
         }
-        chunks = chunks + stored.chunks
-        last_id = stored.source_id
-        sources = sources + 1i64
         i = i + 1u64
     }
     let head = "Indexed ${sources} source(s), ${chunks} chunk(s) from "
@@ -1317,7 +1872,7 @@ pub fn idx_ctx_index_path(
     } else {
         "${head}${idx_shown_label(from.clone(), .None)}."
     }
-    let text = idx_cap_bytes(first, IDX_OUTPUT_CAP)
+    let text = idx_cap_bytes(idx_join_first_notes(first, notes), IDX_OUTPUT_CAP)
     let row = JournalRow {
         session_id,
         worktree: project.worktree.clone(),
