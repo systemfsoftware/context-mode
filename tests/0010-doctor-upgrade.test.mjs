@@ -4,7 +4,7 @@
 import { after, before, describe, test } from "node:test";
 import { CONC } from "./_lib/concurrency.mjs";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync, chmodSync, readdirSync, renameSync, symlinkSync, readlinkSync, cpSync } from "node:fs";
+import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync, chmodSync, readdirSync, renameSync, symlinkSync, readlinkSync, cpSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path, { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -107,8 +107,9 @@ describe("ADR-0010 doctor D3, D4, D5b: host config, double fire, v1 leftovers", 
     }
     put(path.join(codexDir, "hooks.json"), { hooks });
     // JSON string escapes are TOML basic-string escapes: a Windows path keeps its backslashes (D-M3-F-9 rule).
-    const serverArgs = JSON.stringify([path.join(path.dirname(process.argv[1] ?? ""), "server.mjs"), "--agent", "codex"]);
-    put(path.join(codexDir, "config.toml"), `model = "o1"\n${opts.features ?? ""}\n[mcp_servers.context-mode]\ncommand = "node"\nargs = ${serverArgs}\nomit_tools_from = ["deferred"]\ndefault_tools_approval_mode = "approve"\n`);
+    const binary = path.join(path.dirname(process.argv[1] ?? ""), "hook");
+    const serverArgs = JSON.stringify(["server", "--agent", "codex"]);
+    put(path.join(codexDir, "config.toml"), `model = "o1"\n${opts.features ?? ""}\n[mcp_servers.context-mode]\ncommand = ${JSON.stringify(binary)}\nargs = ${serverArgs}\nomit_tools_from = ["deferred"]\ndefault_tools_approval_mode = "approve"\n`);
     return row;
   }
 
@@ -513,8 +514,8 @@ describe("ADR-0010 doctor D3, D4, D5b: host config, double fire, v1 leftovers", 
   const OC_OWN = [
     ["the plugin file path inside the package", JSON.stringify({ plugins: [path.join(bundle, "opencode", "plugin.js")] })],
     ["the package dir", JSON.stringify({ plugin: [bundle] })],
-    ["mcp.servers.context-mode (2.x form)", JSON.stringify({ mcp: { servers: { "context-mode": { type: "local", command: ["node", path.join(bundle, "server.mjs"), "--agent", "opencode"] } } } })],
-    ["mcp.context-mode (1.x form)", JSON.stringify({ mcp: { "context-mode": { type: "local", command: ["node", path.join(bundle, "server.mjs"), "--agent", "opencode"] } } })],
+    ["mcp.servers.context-mode (2.x form)", JSON.stringify({ mcp: { servers: { "context-mode": { type: "local", command: [path.join(bundle, "hook"), "server", "--agent", "opencode"] } } } })],
+    ["mcp.context-mode (1.x form)", JSON.stringify({ mcp: { "context-mode": { type: "local", command: [path.join(bundle, "hook"), "server", "--agent", "opencode"] } } })],
   ];
   for (const [name, text] of OC_OWN) {
     test(`[D-R44-OC-D3-1] doctor-config/D3 opencode: ${name} is PASS`, (t) => {
@@ -2240,8 +2241,9 @@ describe("ADR-0010 ctx_doctor tool: all checks and order", { concurrency: CONC }
     }
     put(path.join(home, ".codex", "hooks.json"), { hooks });
     // JSON string escapes are TOML basic-string escapes: a Windows path keeps its backslashes (D-M3-F-9 rule).
-    const serverArgs = JSON.stringify([path.join(path.dirname(process.argv[1] ?? ""), "server.mjs"), "--agent", "codex"]);
-    put(path.join(home, ".codex", "config.toml"), `model = "o1"\n\n[mcp_servers.context-mode]\ncommand = "node"\nargs = ${serverArgs}\nomit_tools_from = ["deferred"]\ndefault_tools_approval_mode = "approve"\n`);
+    const binary = path.join(path.dirname(process.argv[1] ?? ""), "hook");
+    const serverArgs = JSON.stringify(["server", "--agent", "codex"]);
+    put(path.join(home, ".codex", "config.toml"), `model = "o1"\n\n[mcp_servers.context-mode]\ncommand = ${JSON.stringify(binary)}\nargs = ${serverArgs}\nomit_tools_from = ["deferred"]\ndefault_tools_approval_mode = "approve"\n`);
     const d3 = (await doctor(home, "codex")).rows.find((r) => r.id === "D3");
     assert.equal(d3.status, "PASS", d3.detail);
   });
@@ -2274,8 +2276,9 @@ describe("ADR-0010 ctx_doctor tool: all checks and order", { concurrency: CONC }
     const home = tmp(t);
     const codexHome = path.join(home, "Codex", ".codex");
     const toml = path.join(codexHome, "config.toml");
-    const serverArgs = JSON.stringify([path.join(path.dirname(process.argv[1] ?? ""), "server.mjs"), "--agent", "codex"]);
-    put(toml, `[mcp_servers.context-mode]\ncommand = "node"\nargs = ${serverArgs}\nomit_tools_from = ["deferred"]\ndefault_tools_approval_mode = "approve"\n\n[mcp_servers.context-mode.env]\nCODEX_HOME = ${JSON.stringify(codexHome)}\n`);
+    const binary = path.join(path.dirname(process.argv[1] ?? ""), "hook");
+    const serverArgs = JSON.stringify(["server", "--agent", "codex"]);
+    put(toml, `[mcp_servers.context-mode]\ncommand = ${JSON.stringify(binary)}\nargs = ${serverArgs}\nomit_tools_from = ["deferred"]\ndefault_tools_approval_mode = "approve"\n\n[mcp_servers.context-mode.env]\nCODEX_HOME = ${JSON.stringify(codexHome)}\n`);
     put(path.join(home, ".context-mode", "backups", "r1", "manifest.json"), { runId: "r1", entries: [{ agent: "codex", file: toml, existed: false }] });
     const { rows } = await doctor(home, "codex");
     const d3 = rows.find((r) => r.id === "D3");
@@ -2759,6 +2762,22 @@ createInterface({ input: process.stdin }).on("line", (l) => {
   }
 
   const d3Parts = (row) => row.detail.split(":")[0] === "wrong" ? row.detail.replace("wrong: ", "").split(", ") : [];
+
+  test("[D-DOC-RT-1] doctor verifies MCP through the built release-out hook binary, not the package stand-ins", async (t) => {
+    const s = sandbox(t);
+    mkdirSync(s.tmp, { recursive: true });
+    copyFileSync(path.join(REPO, "release-out", "hook"), path.join(s.pkgDir, "hook"));
+    chmodSync(path.join(s.pkgDir, "hook"), 0o755);
+    writeFileSync(path.join(s.pkgDir, "server.mjs"), "process.exit(42);");
+    writeFileSync(path.join(s.pkgDir, "hook.mjs"), "process.exit(42);");
+    const setup = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["codex"], runId: "r1" });
+    assert.equal(setup.exitCode, 0, JSON.stringify(setup.agents));
+    const res = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["codex"] });
+    const a = res.agents[0];
+    assert.equal(a.status, "PASS", JSON.stringify(a));
+    const mcp = a.checks.find((c) => c.name === "mcp");
+    assert.ok(mcp && mcp.ok, JSON.stringify(a.checks));
+  });
 
   test("[D-DOC-RT-1] codex: setup --yes --agents codex, then D3 and D4 PASS on a fresh HOME", async (t) => {
     const s = sandbox(t);

@@ -16,6 +16,7 @@ import { spawnSync, execFileSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { handleHook } from "../src/core/hooks/dispatch.ts";
 import { buildRegistry } from "../src/setup/index.ts";
+import { SETUP_NODE } from "../src/setup/registry.ts";
 import { decode } from "../src/adapters/vscode.ts";
 import { generateManifests } from "../build/manifests.ts";
 
@@ -591,7 +592,8 @@ describe("ADR-0016: vscode project resolution", () => {
   // Setup writes no workspace arg; the server reads the workspace from MCP roots/list.
   test("H1: setup writes the VS Code MCP args with no ${workspaceFolder} (user scope cannot expand it)", () => {
     const row = buildRegistry({ home: "/h", pkgDir: "/abs/pkg", env: {} }).find((r) => r.id === "vscode");
-    assert.deepEqual(row.config.value.args, [path.join("/abs/pkg", "server.mjs"), "--agent", "vscode"]);
+    assert.equal(row.config.value.command, path.join("/abs/pkg", "hook"));
+    assert.deepEqual(row.config.value.args, ["server", "--agent", "vscode", "--node", SETUP_NODE]);
   });
 
   test("H1: the VS Code shell tools are run_in_terminal, runTerminalCommand, bash, powershell (D-N7-VSCODE-TOOLS-1)", () => {
