@@ -1,0 +1,1366 @@
+namespace context_mode_hook
+
+// MCP stdio front for `hook server --agent <id>`. initialize, ping and cancel run here.
+// tools/list and tools/call are proxied to one lazily started `server.mjs --agent <id>` child over
+// ordinary MCP JSON-RPC on its stdio; only request ids are mapped and child->host requests pass through.
+
+priv fn write_json_line(lock: Shared<Mutex<u64>>, line: str) -> () needs { std.sys.Stdio } {
+    let text = "${line}\n"
+    let bytes = std.bytes.of_str(text)
+    let _ = lock.with_mutex({ mut v =>
+        let _ = v
+        let _ = try { std.sys.Stdio.write_out(bytes.view_of())? } catch { std.sys.IoError { .. } => () }
+    })
+}
+
+fn error_response(id_raw: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":$code,\"message\":${quote_json(message)}}}"
+}
+
+fn emit_error(lock: Shared<Mutex<u64>>, id_raw: str, code: i64, message: str) -> () needs { std.sys.Stdio } {
+    write_json_line(lock, error_response(id_raw, code, message))
+}
+
+fn find_byte(bytes: [u8], from: u64, needle: u8) -> Option<u64> {
+    let i = from
+    while i < bytes.len() {
+        if bytes[i] == needle {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn bytes_to_str(bytes: [u8]) -> Option<str> {
+    let res: Option<str> = try {
+        let s = std.text.from_utf8_slice(bytes)?
+        .Some(s)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    res
+}
+
+fn meta_str(meta_raw: str, key: str) -> Option<str> {
+    let bytes = std.bytes.of_str(meta_raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    str_field(c, key)
+}
+
+pub fn session_id_of(meta_raw: str, agent: str, server_id: str) -> str needs { std.sys.Env } {
+    if meta_str(meta_raw, "sessionId") is .Some(v) {
+        if v != "" {
+            return v
+        }
+    }
+    if agent == "zcode" {
+        if meta_str(meta_raw, "session_id") is .Some(v) {
+            if v != "" {
+                return v
+            }
+        }
+    }
+    if agent == "claude-code" {
+        if std.sys.Env.var("CLAUDE_CODE_SESSION_ID") is .Some(v) {
+            if v != "" {
+                return v
+            }
+        }
+    }
+    "mcp:$server_id"
+}
+
+pub fn meta_turn(meta_raw: str) -> i64 {
+    let bytes = std.bytes.of_str(meta_raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    match i64_field(c, "turn") {
+        .Some(n) => n,
+        .None => 0,
+    }
+}
+
+pub fn meta_call_id(meta_raw: str, agent: str) -> Option<str> {
+    if agent != "claude-code" {
+        return .None
+    }
+    meta_str(meta_raw, "claudecode/toolUseId")
+}
+
+fn meta_with_session(meta_raw: str, sid: str) -> str {
+    let result: Option<str> = try {
+        let bytes = std.bytes.of_str(meta_raw)
+        let c = std.json.Cursor.new(bytes.view_of())
+        let kind = c.kind()?
+        if !(kind is .Object) {
+            return "{\"sessionId\":${quote_json(sid)}}"
+        }
+        let out = std.bytes.Bytes.new()
+        out.push_byte('{')
+        let first = true
+        let replaced: Vec<bool> = [false]
+        let cur = c
+        loop {
+            match (try { cur.next_field()? }) {
+                .Ok(.Some(f)) => {
+                    if !first {
+                        out.push_byte(',')
+                    }
+                    first = false
+                    if f.key_eq("sessionId") {
+                        out.push_str("\"sessionId\":")
+                        out.push_str(quote_json(sid))
+                        let _ = std.mem.replace(mut replaced[0], true)
+                    } else {
+                        out.push_byte('"')
+                        out.push_bytes(f.key_raw)
+                        out.push_byte('"')
+                        out.push_byte(':')
+                        let vr = f.value.raw()?
+                        out.push_bytes(vr)
+                    }
+                }
+                .Ok(.None) => break,
+                .Err(_) => break,
+            }
+        }
+        if !replaced[0] {
+            if !first {
+                out.push_byte(',')
+            }
+            out.push_str("\"sessionId\":")
+            out.push_str(quote_json(sid))
+        }
+        out.push_byte('}')
+        .Some(out.to_str()?)
+    } catch {
+        _ => .None,
+    }
+    match result {
+        .Some(s) => s,
+        .None => "{\"sessionId\":${quote_json(sid)}}",
+    }
+}
+
+fn inject_session_id(params_raw: str, sid: str) -> str {
+    let result: Option<str> = try {
+        let bytes = std.bytes.of_str(params_raw)
+        let c = std.json.Cursor.new(bytes.view_of())
+        let kind = c.kind()?
+        if !(kind is .Object) {
+            return params_raw.clone()
+        }
+        let out = std.bytes.Bytes.new()
+        out.push_byte('{')
+        let first = true
+        let seen_meta: Vec<bool> = [false]
+        let cur = c
+        loop {
+            match (try { cur.next_field()? }) {
+                .Ok(.Some(f)) => {
+                    if !first {
+                        out.push_byte(',')
+                    }
+                    first = false
+                    if f.key_eq("_meta") {
+                        let _ = std.mem.replace(mut seen_meta[0], true)
+                        let vr = f.value.raw()?
+                        let meta_text = std.text.from_utf8_slice(vr)?
+                        out.push_str("\"_meta\":")
+                        out.push_str(meta_with_session(meta_text, sid))
+                    } else {
+                        out.push_byte('"')
+                        out.push_bytes(f.key_raw)
+                        out.push_byte('"')
+                        out.push_byte(':')
+                        let vr = f.value.raw()?
+                        out.push_bytes(vr)
+                    }
+                }
+                .Ok(.None) => break,
+                .Err(_) => break,
+            }
+        }
+        if !seen_meta[0] {
+            if !first {
+                out.push_byte(',')
+            }
+            out.push_str("\"_meta\":{\"sessionId\":${quote_json(sid)}}")
+        }
+        out.push_byte('}')
+        .Some(out.to_str()?)
+    } catch {
+        _ => .None,
+    }
+    match result {
+        .Some(s) => s,
+        .None => params_raw.clone(),
+    }
+}
+
+const CAPS_JSON: str = "{\"experimental\":{\"codex/sandbox-state-meta\":{}},\"tools\":{\"listChanged\":true}}"
+const SERVER_INFO_JSON: str = "{\"name\":\"context-mode\",\"version\":\"dev\"}"
+const SERVER_INFO_META_JSON: str = "\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"context-mode\",\"version\":\"dev\"}}"
+
+fn params_meta_protocol(params_raw: str) -> Option<str> {
+    let bytes = std.bytes.of_str(params_raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    match pt_jc_field(c, "_meta") {
+        .Some(meta) => match pt_jc_field(meta, "io.modelcontextprotocol/protocolVersion") {
+            .Some(v) => pt_jc_as_str(v),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn params_is_modern(params_raw: str) -> bool {
+    match params_meta_protocol(params_raw) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+fn client_name_of(client_raw: str) -> str {
+    if client_raw == "null" || client_raw == "" {
+        return "".clone()
+    }
+    let bytes = std.bytes.of_str(client_raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    match str_field(c, "name") {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+}
+
+fn handle_initialize(lock: Shared<Mutex<u64>>, id_raw: str, params_raw: str, mut state: Vec<str>) -> () needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(params_raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let requested = match str_field(c, "protocolVersion") {
+        .Some(v) => v,
+        .None => "2024-11-05".clone(),
+    }
+    let proto = if requested == "2025-11-25" || requested == "2025-06-18" || requested == "2024-11-05" {
+        requested.clone()
+    } else {
+        "2025-11-25".clone()
+    }
+    let client_raw = match raw_field(c, "clientInfo") {
+        .Some(v) => v,
+        .None => "null".clone(),
+    }
+    let cname = client_name_of(client_raw.clone())
+    let _ = std.mem.replace(mut state[0], proto.clone())
+    let _ = std.mem.replace(mut state[1], client_raw)
+    let _ = std.mem.replace(mut state[2], params_raw.clone())
+    let _ = std.mem.replace(mut state[3], cname)
+    let result = "{\"protocolVersion\":${quote_json(proto)},\"capabilities\":${CAPS_JSON},\"serverInfo\":${SERVER_INFO_JSON},\"instructions\":${quote_json(INSTRUCTIONS)}}"
+    write_json_line(lock, "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result}")
+}
+
+fn handle_server_discover(lock: Shared<Mutex<u64>>, id_raw: str, params_raw: str) -> () needs { std.sys.Stdio } {
+    let requested = match params_meta_protocol(params_raw) {
+        .Some(v) => v,
+        .None => {
+            emit_error(lock, id_raw, -32601i64, "Method not found")
+            return
+        },
+    }
+    if requested != "2026-07-28" {
+        let message = "Unsupported protocol version: ${requested}"
+        let line = "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":-32022,\"message\":${quote_json(message)},\"data\":{\"requested\":${quote_json(requested)},\"supported\":[\"2026-07-28\"]}}}"
+        write_json_line(lock, line)
+        return
+    }
+    let result = "{\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":${CAPS_JSON},\"instructions\":${quote_json(INSTRUCTIONS)},\"resultType\":\"complete\",\"ttlMs\":3600000,\"cacheScope\":\"public\",${SERVER_INFO_META_JSON}}"
+    write_json_line(lock, "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result}")
+}
+
+fn handle_tools_list(lock: Shared<Mutex<u64>>, id_raw: str, params_raw: str) -> () needs { std.sys.Stdio } {
+    let result = if params_is_modern(params_raw.clone()) {
+        "{\"tools\":${TOOLS_JSON},\"resultType\":\"complete\",\"ttlMs\":3600000,\"cacheScope\":\"public\",${SERVER_INFO_META_JSON}}"
+    } else {
+        "{\"tools\":${TOOLS_JSON}}"
+    }
+    write_json_line(lock, "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result}")
+}
+
+fn handle_tools_call(
+    lock: Shared<Mutex<u64>>,
+    idx_sink: std.sync.Sink<str>,
+    id_raw: str,
+    params_raw: str,
+    agent: str,
+    server_id: str,
+    forward: Vec<str>,
+    state: Vec<str>
+) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let bytes = std.bytes.of_str(params_raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let meta_raw = match raw_field(c, "_meta") {
+        .Some(v) => v,
+        .None => "null".clone(),
+    }
+    let name = match str_field(c, "name") {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    let sid = session_id_of(meta_raw.clone(), agent.clone(), server_id.clone())
+    if name == "ctx_index" {
+        let project_raw = match idx_resolve_project(agent.clone(), meta_raw.clone(), clone_strs(forward), state[3].clone()) {
+            .Ok(p) => {
+                let common = match p.common_dir {
+                    .Some(v) => quote_json(v),
+                    .None => "null".clone(),
+                }
+                "{\"ok\":true,\"worktree\":${quote_json(p.worktree)},\"common_dir\":$common,\"project_key\":${quote_json(p.project_key)},\"config_dir\":${quote_json(p.config_dir)},\"project_dir\":${quote_json(p.project_dir)},\"db_path\":${quote_json(p.db_path)},\"containment_root\":${quote_json(p.containment_root)},\"agent\":${quote_json(p.agent)}}"
+            },
+            .Err(e) => "{\"ok\":false,\"error\":${quote_json(idx_project_error_line(e))}}",
+        }
+        let job = "{\"kind\":\"idx\",\"hostIdRaw\":$id_raw,\"params\":$params_raw,\"sessionId\":${quote_json(sid)},\"project\":$project_raw}"
+        match idx_sink.send(job) {
+            .Ok(_) => {}
+            .Err(_) => emit_error(lock, id_raw, -32603i64, "ctx_index worker unavailable"),
+        }
+        return
+    }
+    let params_with_session = inject_session_id(params_raw, sid)
+    let msg = "{\"kind\":\"mcp\",\"hostIdRaw\":$id_raw,\"method\":\"tools/call\",\"params\":$params_with_session,\"initParams\":${state[2].clone()}}"
+    let job = "{\"kind\":\"ctl\",\"msg\":$msg}"
+    match idx_sink.send(job) {
+        .Ok(_) => {}
+        .Err(_) => emit_error(lock, id_raw, -32603i64, "server.mjs child unavailable"),
+    }
+}
+
+fn maybe_stop_for_marker(server_id: str, config_dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ShimSafe, Sqlite } {
+    if config_dir == "" {
+        return
+    }
+    if store_stop_marker_exists(config_dir.clone(), server_id.clone()) {
+        store_cleanup_server_owners(config_dir, server_id.clone())
+        std.time.sleep(std.time.millis(200))
+        std.sys.Process.exit(0u8)
+    }
+}
+
+fn handle_hook_request(lock: Shared<Mutex<u64>>, id_raw: str, params_raw: str, agent: str, ctl: std.sync.Sink<str>) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let pb = std.bytes.of_str(params_raw.clone())
+    let root = valid_json_root(pb.view_of())
+    match root {
+        .Some(r) => match hook_answer(agent.clone(), r) {
+            .Some(ans) => {
+                if ans.stderr.len > 0 {
+                    std.sys.Stdio.eprintln(ans.stderr.clone())
+                }
+                let code: i64 = ans.exit_code.to_i64()
+                let result = "{\"stdout\":${quote_json(ans.stdout)},\"exitCode\":$code}"
+                write_json_line(lock, "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result}")
+                return
+            },
+            .None => {},
+        },
+        .None => {}
+    }
+    // Events the binary does not own go to the server.mjs child, whose hidden hook method runs handleHook.
+    let msg = "{\"kind\":\"hook\",\"hostIdRaw\":$id_raw,\"params\":$params_raw}"
+    match ctl.send(msg) {
+        .Ok(_) => {}
+        .Err(_) => emit_error(lock, id_raw, -32603i64, "server.mjs child unavailable"),
+    }
+}
+
+fn handle_cancel(idx_sink: std.sync.Sink<str>, params_raw: str) -> () {
+    let bytes = std.bytes.of_str(params_raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    if raw_field(c, "requestId") is .Some(req_raw) {
+        let job = "{\"kind\":\"cancel\",\"requestIdRaw\":$req_raw}"
+        let _ = idx_sink.send(job)
+    }
+}
+
+fn handle_host_reply(ctl: std.sync.Sink<str>, line: [u8]) -> () {
+    if bytes_to_str(line) is .Some(text) {
+        let msg = "{\"kind\":\"host_reply\",\"line\":${quote_json(text)}}"
+        match ctl.send(msg) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+}
+
+priv fn handle_request(lock: Shared<Mutex<u64>>, ctl: std.sync.Sink<str>, idx_sink: std.sync.Sink<str>, agent: str, server_id: str, forward: Vec<str>, mut state: Vec<str>, msg: McpMessage, line: [u8]) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ShimSafe, Sqlite } {
+    if !msg.has_method {
+        if msg.has_id {
+            handle_host_reply(ctl, line)
+        }
+        return
+    }
+    if msg.method == "initialize" {
+        if msg.has_id {
+            handle_initialize(lock, msg.id_raw, msg.params_raw, mut state)
+        }
+        return
+    }
+    if msg.method == "ping" {
+        if msg.has_id {
+            if params_is_modern(msg.params_raw.clone()) {
+                emit_error(lock, msg.id_raw, -32601i64, "Method not found")
+            } else {
+                write_json_line(lock, "{\"jsonrpc\":\"2.0\",\"id\":${msg.id_raw},\"result\":{}}")
+            }
+        }
+        return
+    }
+    if msg.method == "notifications/cancelled" || msg.method == "$/cancelRequest" {
+        handle_cancel(idx_sink, msg.params_raw)
+        return
+    }
+    if msg.method == "notifications/initialized" || !msg.has_id {
+        return
+    }
+    if msg.method == "server/discover" {
+        if msg.has_id {
+            handle_server_discover(lock, msg.id_raw, msg.params_raw)
+        }
+        return
+    }
+    if msg.method == "tools/list" {
+        if msg.has_id {
+            handle_tools_list(lock, msg.id_raw, msg.params_raw)
+        }
+        return
+    }
+    if msg.method == "tools/call" {
+        handle_tools_call(lock, idx_sink, msg.id_raw, msg.params_raw, agent, server_id, forward, state)
+        return
+    }
+    if msg.method == "hooks/event" {
+        if msg.has_id {
+            handle_hook_request(lock, msg.id_raw, msg.params_raw, agent, ctl)
+        }
+        return
+    }
+    emit_error(lock, msg.id_raw, -32601, "Method not found")
+}
+
+priv fn stdin_loop(ctl: std.sync.Sink<str>, idx_sink: std.sync.Sink<str>, lock: Shared<Mutex<u64>>, agent: str, server_id: str, forward: Vec<str>, node: str) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ShimSafe, Sqlite } {
+    let state: Vec<str> = ["2024-11-05".clone(), "null".clone(), "null".clone(), "".clone(), node.clone()]
+    let pending = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    loop {
+        chunk.clear()
+        let n = match (try { std.sys.Stdio.read_in_max(mut chunk, 65536)? }) {
+            .Ok(v) => v,
+            .Err(_) => 0,
+        }
+        if n == 0 {
+            break
+        }
+        pending.push_bytes(chunk.view_of()[0u64..n])
+        loop {
+            match find_byte(pending.view_of(), 0, '\n') {
+                .None => break,
+                .Some(nl) => {
+                    let line = pending.view_of()[0u64..nl]
+                    match parse_mcp_message(line) {
+                        .None => {
+                            if line.len() > 0 {
+                                write_json_line(lock, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}")
+                            }
+                        }
+                        .Some(msg) => handle_request(lock, ctl, idx_sink, agent, server_id, clone_strs(forward.clone()), mut state, msg, line),
+                    }
+                    let rest_len = pending.len() - (nl + 1)
+                    if rest_len == 0 {
+                        pending.clear()
+                    } else {
+                        let rest = pending.view_of()[nl + 1..pending.len()]
+                        let copy = std.bytes.Bytes.with_capacity(rest_len)
+                        copy.push_bytes(rest)
+                        pending.clear()
+                        pending.push_bytes(copy.view_of())
+                    }
+                }
+            }
+        }
+    }
+    let _ = idx_sink.try_send("{\"kind\":\"shutdown\"}")
+}
+
+// ---- child MCP client manager ---------------------------------------------------------------------
+
+fn parse_str_array(raw: str) -> Vec<str> {
+    let args = Vec.new<str>()
+    let ab = std.bytes.of_str(raw)
+    let ac = std.json.Cursor.new(ab.view_of())
+    let cur = ac
+    loop {
+        match (try { cur.next_elem()? }) {
+            .Ok(.Some(elem)) => {
+                match (try { elem.as_str()? }) {
+                    .Ok(s) => args.push(s),
+                    .Err(_) => {}
+                }
+            }
+            .Ok(.None) => break,
+            .Err(_) => break,
+        }
+    }
+    args
+}
+
+fn child_config_parts(msg: str) -> (str, str, Vec<str>) {
+    let bytes = std.bytes.of_str(msg)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let node = match str_field(c, "node") { .Some(v) => v, .None => "node".clone() }
+    let script = match str_field(c, "serverScript") { .Some(v) => v, .None => "server.mjs".clone() }
+    let args = match raw_field(c, "forward") {
+        .Some(forward_raw) => parse_str_array(forward_raw),
+        .None => Vec.new<str>(),
+    }
+    (node, script, args)
+}
+
+fn clone_strs(items: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for it in items {
+        out.push(it.clone())
+    }
+    out
+}
+
+fn spawn_child(node: str, script: str, forward: Vec<str>) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let args = Vec.new<str>()
+    args.push(script.clone())
+    for a in forward {
+        args.push(a.clone())
+    }
+    let cmd = std.sys.Command {
+        program: node.clone()
+        args
+        cwd: ""
+        env: .None
+        stdout: .Capture
+        stderr: .Inherit
+        timeout_ns: 0
+    }
+    let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: false, detached: false }
+    match (try { std.sys.spawn_io(cmd, opts)? }) {
+        .Ok(c) => .Some(c),
+        .Err(_) => .None,
+    }
+}
+
+fn child_send_line(mut child: std.sys.IoChild, line: str) -> bool needs { std.sys.Process } {
+    let text = "${line}\n"
+    let bytes = std.bytes.of_str(text)
+    match (try { child.write_all(bytes.view_of())? }) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn shutdown_child(move child: std.sys.IoChild) -> () needs { std.sys.Process } {
+    child.close_stdin()
+    match (try { child.wait_within(300_000_000)? }) {
+        .Ok(.Some(_)) => {
+            match (try { child.close()? }) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+        .Ok(.None) => {
+            child.abort()
+        }
+        .Err(_) => {
+            child.abort()
+        }
+    }
+}
+
+fn fail_pending(pending: Map<u64, str>, lock: Shared<Mutex<u64>>) -> () needs { std.sys.Stdio } {
+    for key in pending.keys_view() {
+        if pending.get_view(key.clone()) is .Some(host_id) {
+            emit_error(lock, host_id.clone(), -32603, "server.mjs child exited")
+        }
+    }
+}
+
+fn fail_ctl_message(msg: str, lock: Shared<Mutex<u64>>) -> () needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(msg)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let kind = match str_field(c, "kind") { .Some(v) => v, .None => "".clone() }
+    if kind != "mcp" && kind != "hook" { return }
+    if raw_field(c, "hostIdRaw") is .Some(host_id) {
+        emit_error(lock, host_id, -32603, "server.mjs child exited")
+    }
+}
+
+fn fail_queue(queue: Vec<str>, lock: Shared<Mutex<u64>>) -> () needs { std.sys.Stdio } {
+    let i: u64 = 0u64
+    while i < queue.len() {
+        fail_ctl_message(queue[i].clone(), lock)
+        i = i + 1u64
+    }
+}
+
+fn init_params_from(msg: str) -> str {
+    let bytes = std.bytes.of_str(msg)
+    let c = std.json.Cursor.new(bytes.view_of())
+    match raw_field(c, "initParams") {
+        .Some(v) => {
+            if v == "null" {
+                "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"context-mode\",\"version\":\"dev\"}}".clone()
+            } else {
+                v
+            }
+        }
+        .None => "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"context-mode\",\"version\":\"dev\"}}".clone(),
+    }
+}
+
+fn dispatch_child_ctl(msg: str, mut child: std.sys.IoChild, mut pending: Map<u64, str>, mut reverse: Map<str, u64>, mut next_id: Vec<u64>) -> bool needs { std.sys.Process } {
+    let bytes = std.bytes.of_str(msg)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let kind = match str_field(c, "kind") { .Some(v) => v, .None => "".clone() }
+    if kind == "shutdown" {
+        return false
+    }
+    if kind == "cancel" {
+        if raw_field(c, "hostIdRaw") is .Some(host_id) {
+            if reverse.lookup(host_id.clone()) is .Some(cid) {
+                // Keep the pending id mapping: the child's answer (usually a cancelled error) goes back to the host.
+                let line = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":$cid}}"
+                let _ = child_send_line(mut child, line)
+            }
+        }
+        return true
+    }
+    if kind == "host_reply" {
+        if str_field(c, "line") is .Some(line) {
+            let _ = child_send_line(mut child, line)
+        }
+        return true
+    }
+    if kind == "hook" {
+        let host_id = match raw_field(c, "hostIdRaw") { .Some(v) => v, .None => return true }
+        let params = match raw_field(c, "params") { .Some(v) => v, .None => "{}".clone() }
+        let cid = next_id[0]
+        let _ = std.mem.replace(mut next_id[0], cid + 1)
+        let line = "{\"jsonrpc\":\"2.0\",\"id\":$cid,\"method\":\"hooks/event\",\"params\":$params}"
+        if !child_send_line(mut child, line) {
+            return false
+        }
+        pending.insert(cid, host_id.clone())
+        reverse.insert(host_id, cid)
+        return true
+    }
+    if kind == "mcp" {
+        let host_id = match raw_field(c, "hostIdRaw") { .Some(v) => v, .None => return true }
+        let method = match raw_field(c, "method") { .Some(v) => v, .None => "\"\"".clone() }
+        let params = match raw_field(c, "params") { .Some(v) => v, .None => "{}".clone() }
+        let cid = next_id[0]
+        let _ = std.mem.replace(mut next_id[0], cid + 1)
+        let line = "{\"jsonrpc\":\"2.0\",\"id\":$cid,\"method\":$method,\"params\":$params}"
+        if !child_send_line(mut child, line) {
+            return false
+        }
+        pending.insert(cid, host_id.clone())
+        reverse.insert(host_id, cid)
+        return true
+    }
+    true
+}
+
+fn handle_child_reply(line: [u8], lock: Shared<Mutex<u64>>, mut pending: Map<u64, str>, mut reverse: Map<str, u64>) -> () needs { std.sys.Stdio } {
+    let c = std.json.Cursor.new(line)
+    let cid_opt = try { c.opt_u64("id")? } catch { std.json.Bad { .. } => .None }
+    let cid = match cid_opt {
+        .Some(v) => v,
+        .None => return,
+    }
+    let host_id = match pending.lookup(cid) {
+        .Some(v) => v,
+        .None => return,
+    }
+    let _ = pending.remove(cid)
+    let _ = reverse.remove(host_id.clone())
+    if raw_field(c, "error") is .Some(err_raw) {
+        let resp = "{\"jsonrpc\":\"2.0\",\"id\":$host_id,\"error\":$err_raw}"
+        write_json_line(lock, resp)
+        return
+    }
+    if raw_field(c, "result") is .Some(result_raw) {
+        let resp = "{\"jsonrpc\":\"2.0\",\"id\":$host_id,\"result\":$result_raw}"
+        write_json_line(lock, resp)
+    }
+}
+
+// A child notification or server->client request (method present) goes to the host unchanged.
+fn forward_child_request(line: [u8], lock: Shared<Mutex<u64>>) -> () needs { std.sys.Stdio } {
+    if bytes_to_str(line) is .Some(text) {
+        write_json_line(lock, text)
+    }
+}
+
+fn process_child_lines(mut buf: std.bytes.Bytes, lock: Shared<Mutex<u64>>, mut pending: Map<u64, str>, mut reverse: Map<str, u64>, mut init_done: Vec<bool>, mut queue: Vec<str>, mut child: std.sys.IoChild, mut next_id: Vec<u64>) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    loop {
+        match find_byte(buf.view_of(), 0, '\n') {
+            .None => break,
+            .Some(nl) => {
+                let line = buf.view_of()[0u64..nl]
+                handle_child_line(line, lock, mut pending, mut reverse, mut init_done, mut queue, mut child, mut next_id)
+                let rest_len = buf.len() - (nl + 1)
+                if rest_len == 0 {
+                    buf.clear()
+                } else {
+                    let rest = buf.view_of()[nl + 1..buf.len()]
+                    let copy = std.bytes.Bytes.with_capacity(rest_len)
+                    copy.push_bytes(rest)
+                    buf.clear()
+                    buf.push_bytes(copy.view_of())
+                }
+            }
+        }
+    }
+    true
+}
+
+fn handle_child_line(line: [u8], lock: Shared<Mutex<u64>>, mut pending: Map<u64, str>, mut reverse: Map<str, u64>, mut init_done: Vec<bool>, mut queue: Vec<str>, mut child: std.sys.IoChild, mut next_id: Vec<u64>) -> () needs { std.sys.Process, std.sys.Stdio } {
+    let c = std.json.Cursor.new(line)
+    let has_method = str_field(c, "method") is .Some(_)
+    if has_method {
+        forward_child_request(line, lock)
+        return
+    }
+    let cid_opt = try { c.opt_u64("id")? } catch { std.json.Bad { .. } => .None }
+    let cid = match cid_opt {
+        .Some(v) => v,
+        .None => return,
+    }
+    if !init_done[0] && cid == 1 {
+        let _ = child_send_line(mut child, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}")
+        let _ = std.mem.replace(mut init_done[0], true)
+        let qi = 0u64
+        while qi < queue.len() {
+            let queued = queue[qi].clone()
+            if !dispatch_child_ctl(queued, mut child, mut pending, mut reverse, mut next_id) {
+                for j in qi..queue.len() {
+                    fail_ctl_message(queue[j].clone(), lock)
+                }
+                queue.clear()
+                return
+            }
+            qi = qi + 1u64
+        }
+        queue.clear()
+        return
+    }
+    handle_child_reply(line, lock, mut pending, mut reverse)
+}
+
+priv fn manage_child(move child: std.sys.IoChild, lock: Shared<Mutex<u64>>, rx: std.sync.Receiver<str>, first_msg: str) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let pending: Map<u64, str> = Map.new()
+    let reverse: Map<str, u64> = Map.new()
+    let next_id: Vec<u64> = [2]
+    let init_done: Vec<bool> = [false]
+    let queue: Vec<str> = []
+    let child_buf = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let init_params = init_params_from(first_msg)
+    let init_line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":$init_params}"
+    // Queue the first request until initialize completes; a cancel of it is queued behind it.
+    let first_bytes = std.bytes.of_str(first_msg)
+    let first_c = std.json.Cursor.new(first_bytes.view_of())
+    let first_kind = match str_field(first_c, "kind") { .Some(v) => v, .None => "".clone() }
+    if first_kind == "shutdown" {
+        shutdown_child(move child)
+        return false
+    }
+    if !child_send_line(mut child, init_line) {
+        if first_kind != "cancel" && first_kind != "host_reply" {
+            fail_ctl_message(first_msg.clone(), lock)
+        }
+        shutdown_child(move child)
+        return true
+    }
+    if first_kind != "cancel" && first_kind != "host_reply" {
+        queue.push(first_msg.clone())
+    }
+    loop {
+        if !init_done[0] {
+            loop {
+                match rx.try_recv() {
+                    .Ok(msg) => {
+                        let mb = std.bytes.of_str(msg)
+                        let mc = std.json.Cursor.new(mb.view_of())
+                        let k = match str_field(mc, "kind") { .Some(v) => v, .None => "".clone() }
+                        if k == "shutdown" {
+                            shutdown_child(move child)
+                            return false
+                        }
+                        if k != "host_reply" {
+                            queue.push(msg.clone())
+                        }
+                    }
+                    .Err(.Empty) => break,
+                    .Err(.Closed) => {
+                        shutdown_child(move child)
+                        return false
+                    }
+                }
+            }
+            chunk.clear()
+            let n = match (try { child.read_stdout_within(mut chunk, 2_000_000)? }) {
+                .Ok(v) => v,
+                .Err(_) => 0,
+            }
+            if n > 0 {
+                child_buf.push_bytes(chunk.view_of()[0u64..n])
+                process_child_lines(mut child_buf, lock, mut pending, mut reverse, mut init_done, mut queue, mut child, mut next_id)
+                continue
+            }
+            match (try { child.try_wait()? }) {
+                .Ok(.Some(_)) => {
+                    fail_pending(pending, lock)
+                    fail_queue(queue.clone(), lock)
+                    shutdown_child(move child)
+                    return true
+                }
+                _ => {}
+            }
+            continue
+        }
+        if pending.len() == 0 {
+            let msg = match (try { rx.recv()? }) {
+                .Ok(m) => m,
+                .Err(_) => {
+                    shutdown_child(move child)
+                    return false
+                }
+            }
+            if !dispatch_child_ctl(msg.clone(), mut child, mut pending, mut reverse, mut next_id) {
+                let mb = std.bytes.of_str(msg.clone())
+                let mc = std.json.Cursor.new(mb.view_of())
+                let kind = match str_field(mc, "kind") { .Some(v) => v, .None => "".clone() }
+                if kind == "shutdown" {
+                    shutdown_child(move child)
+                    return false
+                }
+                fail_ctl_message(msg.clone(), lock)
+                shutdown_child(move child)
+                return true
+            }
+            continue
+        }
+        loop {
+            match rx.try_recv() {
+                .Ok(msg) => {
+                    if !dispatch_child_ctl(msg.clone(), mut child, mut pending, mut reverse, mut next_id) {
+                        let mb = std.bytes.of_str(msg.clone())
+                        let mc = std.json.Cursor.new(mb.view_of())
+                        let kind = match str_field(mc, "kind") { .Some(v) => v, .None => "".clone() }
+                        if kind == "shutdown" {
+                            shutdown_child(move child)
+                            return false
+                        }
+                        fail_ctl_message(msg.clone(), lock)
+                        shutdown_child(move child)
+                        return true
+                    }
+                }
+                .Err(.Empty) => break,
+                .Err(.Closed) => {
+                    shutdown_child(move child)
+                    return false
+                }
+            }
+        }
+        chunk.clear()
+        let n = match (try { child.read_stdout_within(mut chunk, 2_000_000)? }) {
+            .Ok(v) => v,
+            .Err(_) => 0,
+        }
+        if n > 0 {
+            child_buf.push_bytes(chunk.view_of()[0u64..n])
+            process_child_lines(mut child_buf, lock, mut pending, mut reverse, mut init_done, mut queue, mut child, mut next_id)
+            continue
+        }
+        match (try { child.try_wait()? }) {
+            .Ok(.Some(_)) => {
+                fail_pending(pending, lock)
+                match (try { child.close()? }) {
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
+                return true
+            }
+            .Ok(.None) => {}
+            .Err(_) => {}
+        }
+    }
+}
+
+priv fn child_manager_run(rx: std.sync.Receiver<str>, lock: Shared<Mutex<u64>>) -> () needs { std.sys.Process, std.sys.Stdio } {
+    let config_msg = match (try { rx.recv()? }) {
+        .Ok(m) => m,
+        .Err(_) => return,
+    }
+    let (node, script, forward) = child_config_parts(config_msg)
+    loop {
+        let msg = match (try { rx.recv()? }) {
+            .Ok(m) => m,
+            .Err(_) => return,
+        }
+        let bytes = std.bytes.of_str(msg)
+        let c = std.json.Cursor.new(bytes.view_of())
+        let kind = match str_field(c, "kind") { .Some(v) => v, .None => "".clone() }
+        if kind == "shutdown" {
+            return
+        }
+        if kind == "cancel" || kind == "host_reply" {
+            continue
+        }
+        let child = match spawn_child(node.clone(), script.clone(), clone_strs(forward)) {
+            .Some(ch) => ch,
+            .None => {
+                if raw_field(c, "hostIdRaw") is .Some(host_id) {
+                    emit_error(lock, host_id, -32603, "failed to start server.mjs child")
+                }
+                continue
+            }
+        }
+        if !manage_child(child, lock, rx, msg) {
+            return
+        }
+    }
+}
+
+priv fn child_manager(move rx: std.sync.Receiver<str>, move lock: Shared<Mutex<u64>>) -> () needs { std.sys.Process, std.sys.Stdio } {
+    child_manager_run(rx, lock)
+    rx.release()
+    Shared.release_mutex(move lock)
+}
+
+struct FetchSlot {
+    job: str
+    host_id: str
+    url: str
+    out: std.bytes.Bytes
+    child: std.sys.IoChild
+}
+
+struct StoreEntry {
+    path: str
+    handle: u64
+}
+
+fn close_all_stores(stores: Vec<StoreEntry>) needs { Sqlite } {
+    let i = 0u64
+    while i < stores.len() {
+        let _ = Sqlite.close(stores[i].handle)
+        i = i + 1u64
+    }
+}
+
+fn worker_store_handle(
+    mut stores: Vec<StoreEntry>,
+    project_res: IdxProjectResult,
+    config_dir: str,
+    server_id: str
+) -> Result<u64, StoreError> needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ShimSafe } {
+    if !project_res.ok {
+        return .Ok(0u64)
+    }
+    let project = project_res.project.clone()
+    let i = 0u64
+    while i < stores.len() {
+        if stores[i].path == project.db_path {
+            return .Ok(stores[i].handle)
+        }
+        i = i + 1u64
+    }
+    let db = match open_store(project.db_path.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    match store_cleanup_project(db, config_dir.clone(), project.project_key.clone()) {
+        .Ok(_) => {}
+        .Err(e) => {
+            close_store(db)
+            return .Err(e)
+        },
+    }
+    if !idx_write_owner(config_dir.clone(), project.project_key.clone(), server_id) {
+        close_store(db)
+        return .Err(StoreError { kind: .Io, code: 0i64, message: "owner write failed".clone(), found: 0i64 })
+    }
+    stores.push(StoreEntry { path: project.db_path.clone(), handle: db })
+    .Ok(db)
+}
+
+fn write_tool_reply(lock: Shared<Mutex<u64>>, host_id: str, params: str, reply: IndexReply) -> () needs { std.sys.Stdio } {
+    let modern = params_is_modern(params)
+    let is_err = if reply.is_error { "true" } else { "false" }
+    let result = if modern {
+        "{\"content\":[{\"type\":\"text\",\"text\":${quote_json(reply.text)}}],\"isError\":${is_err},\"resultType\":\"complete\",${SERVER_INFO_META_JSON}}"
+    } else {
+        "{\"content\":[{\"type\":\"text\",\"text\":${quote_json(reply.text)}}],\"isError\":${is_err}}"
+    }
+    write_json_line(lock, "{\"jsonrpc\":\"2.0\",\"id\":$host_id,\"result\":$result}")
+}
+
+fn abort_fetch_slot(move slot: FetchSlot) -> () needs { std.sys.Process } {
+    let FetchSlot { child, .. } = slot
+    child.close_stdin()
+    child.abort()
+}
+
+fn abort_all_slots(move slots: Vec<FetchSlot>) -> () needs { std.sys.Process } {
+    slots.drain_with({ move slot => abort_fetch_slot(slot) })
+}
+
+priv fn idx_worker_handle_msg(
+    msg: str,
+    mut slots: Vec<FetchSlot>,
+    mut stores: Vec<StoreEntry>,
+    ctl: std.sync.Sink<str>,
+    lock: Shared<Mutex<u64>>,
+    agent: str,
+    server_id: str,
+    node: str,
+    config_dir: str
+) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, ShimSafe, Sqlite } {
+    let bytes = std.bytes.of_str(msg.clone())
+    let c = std.json.Cursor.new(bytes.view_of())
+    let kind = match str_field(c, "kind") { .Some(v) => v, .None => "".clone() }
+    if kind == "ctl" {
+        if raw_field(c, "msg") is .Some(m) {
+            let cs = ctl.share()
+            let _ = cs.send(m)
+            cs.release()
+        }
+        return true
+    }
+    if kind == "cancel" {
+        if raw_field(c, "requestIdRaw") is .Some(req_id) {
+            let found = false
+            let i = 0u64
+            while i < slots.len() {
+                if slots[i].host_id == req_id {
+                    match (try { slots.swap_remove(i)? }) {
+                        .Ok(slot) => abort_fetch_slot(slot),
+                        .Err(_) => {}
+                    }
+                    found = true
+                    break
+                }
+                i = i + 1u64
+            }
+            if !found {
+                let cs = ctl.share()
+                let line = "{\"kind\":\"cancel\",\"hostIdRaw\":$req_id}"
+                let _ = cs.send(line)
+                cs.release()
+            }
+        }
+        return true
+    }
+    if kind == "shutdown" {
+        let cs = ctl.share()
+        let _ = cs.send("{\"kind\":\"shutdown\"}".clone())
+        cs.release()
+        return false
+    }
+    if kind != "idx" {
+        return true
+    }
+    let host_id = match raw_field(c, "hostIdRaw") { .Some(v) => v, .None => return true }
+    let params = match raw_field(c, "params") { .Some(v) => v, .None => "{}".clone() }
+    let session_id = match str_field(c, "sessionId") { .Some(v) => v, .None => "".clone() }
+    let project_raw = match raw_field(c, "project") { .Some(v) => v, .None => "{}".clone() }
+    match idx_ctx_index_url_request(params.clone()) {
+        .Some(url) => {
+            let req = idx_fetch_request(url.clone())
+            match idx_helper_spawn(node.clone(), req) {
+                .Some(child) => {
+                    slots.push_linear(FetchSlot {
+                        job: msg.clone(),
+                        host_id: host_id.clone(),
+                        url: url.clone(),
+                        out: std.bytes.Bytes.new(),
+                        child,
+                    })
+                },
+                .None => {
+                    let project_res = idx_parse_project_result(project_raw)
+                    let db = match worker_store_handle(mut stores, project_res.clone(), config_dir.clone(), server_id.clone()) {
+                        .Ok(v) => v,
+                        .Err(e) => {
+                            let reply = idx_error_reply(idx_store_error_line(e))
+                            write_tool_reply(lock, host_id, params, reply)
+                            return true
+                        },
+                    }
+                    let reply = idx_ctx_index_url_start_failed(params.clone(), agent.clone(), server_id.clone(), project_res, session_id, db)
+                    write_tool_reply(lock, host_id, params, reply)
+                    maybe_stop_for_marker(server_id.clone(), config_dir.clone())
+                },
+            }
+        },
+        .None => {
+            let project_res = idx_parse_project_result(project_raw)
+            let db = match worker_store_handle(mut stores, project_res.clone(), config_dir.clone(), server_id.clone()) {
+                .Ok(v) => v,
+                .Err(e) => {
+                    let reply = idx_error_reply(idx_store_error_line(e))
+                    write_tool_reply(lock, host_id, params, reply)
+                    return true
+                },
+            }
+            let reply = idx_ctx_index_content(params.clone(), agent.clone(), server_id.clone(), project_res, session_id, node.clone(), db)
+            write_tool_reply(lock, host_id, params, reply)
+            maybe_stop_for_marker(server_id.clone(), config_dir.clone())
+        },
+    }
+    true
+}
+
+priv fn idx_worker_run(rx: std.sync.Receiver<str>, lock: Shared<Mutex<u64>>, ctl: std.sync.Sink<str>) -> () needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, ShimSafe, Sqlite } {
+    let config_msg = match (try { rx.recv()? }) {
+        .Ok(m) => m,
+        .Err(_) => return,
+    }
+    let cb = std.bytes.of_str(config_msg)
+    let cc = std.json.Cursor.new(cb.view_of())
+    let agent = match str_field(cc, "agent") { .Some(v) => v, .None => "".clone() }
+    let server_id = match str_field(cc, "serverId") { .Some(v) => v, .None => "".clone() }
+    let node = match str_field(cc, "node") { .Some(v) => v, .None => "node".clone() }
+    let config_dir = match str_field(cc, "configDir") { .Some(v) => v, .None => "".clone() }
+    let stores: Vec<StoreEntry> = []
+    let slots: Vec<FetchSlot> = Vec.new_linear<FetchSlot>()
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let running = true
+    while running {
+        let processed = false
+        loop {
+            match rx.try_recv() {
+                .Ok(msg) => {
+                    processed = true
+                    let hs = ctl.share()
+                    let cont = idx_worker_handle_msg(msg, mut slots, mut stores, hs, lock, agent.clone(), server_id.clone(), node.clone(), config_dir.clone())
+                    hs.release()
+                    if !cont {
+                        abort_all_slots(move slots)
+                        close_all_stores(stores)
+                        return
+                    }
+                },
+                .Err(.Empty) => break,
+                .Err(.Closed) => {
+                    abort_all_slots(move slots)
+                    close_all_stores(stores)
+                    let cs = ctl.share()
+                    let _ = cs.send("{\"kind\":\"shutdown\"}".clone())
+                    cs.release()
+                    return
+                },
+            }
+        }
+        if slots.len() == 0u64 && !processed {
+            let msg = match (try { rx.recv()? }) {
+                .Ok(m) => m,
+                .Err(_) => {
+                    abort_all_slots(move slots)
+                    close_all_stores(stores)
+                    let cs = ctl.share()
+                    let _ = cs.send("{\"kind\":\"shutdown\"}".clone())
+                    cs.release()
+                    return
+                },
+            }
+            let hs = ctl.share()
+            let cont = idx_worker_handle_msg(msg, mut slots, mut stores, hs, lock, agent.clone(), server_id.clone(), node.clone(), config_dir.clone())
+            hs.release()
+            if !cont {
+                abort_all_slots(move slots)
+                close_all_stores(stores)
+                return
+            }
+        }
+        if slots.len() > 0u64 {
+            let i = 0u64
+            while i < slots.len() {
+                chunk.clear()
+                let n = match (try { slots[i].child.read_stdout_within(mut chunk, 2_000_000u64)? }) {
+                    .Ok(v) => v,
+                    .Err(_) => 0u64,
+                }
+                if n > 0u64 {
+                    slots[i].out.push_bytes(chunk.view_of()[0u64..n])
+                }
+                let done = false
+                match (try { slots[i].child.try_wait()? }) {
+                    .Ok(.Some(_)) => {
+                        done = true
+                    },
+                    _ => {}
+                }
+                if done {
+                    loop {
+                        chunk.clear()
+                        let dn = match (try { slots[i].child.read_stdout_within(mut chunk, 2_000_000u64)? }) {
+                            .Ok(v) => v,
+                            .Err(_) => 0u64,
+                        }
+                        if dn == 0u64 {
+                            break
+                        }
+                        slots[i].out.push_bytes(chunk.view_of()[0u64..dn])
+                    }
+                    let slot = match (try { slots.swap_remove(i)? }) {
+                        .Ok(s) => s,
+                        .Err(_) => {
+                            i = i + 1u64
+                            continue
+                        },
+                    }
+                    let FetchSlot { job, host_id, url, out, child } = slot
+                    let job = job.clone()
+                    let host_id = host_id.clone()
+                    let url = url.clone()
+                    let helper_out = out.to_str() ?? ""
+                    let child = child
+                    child.close_stdin()
+                    match (try { child.close()? }) {
+                        .Ok(_) => {}
+                        .Err(_) => {}
+                    }
+                    let jb = std.bytes.of_str(job)
+                    let jc = std.json.Cursor.new(jb.view_of())
+                    let params = match raw_field(jc, "params") { .Some(v) => v, .None => "{}".clone() }
+                    let session_id = match str_field(jc, "sessionId") { .Some(v) => v, .None => "".clone() }
+                    let project_raw = match raw_field(jc, "project") { .Some(v) => v, .None => "{}".clone() }
+                    let project_res = idx_parse_project_result(project_raw)
+                    let db = match worker_store_handle(mut stores, project_res.clone(), config_dir.clone(), server_id.clone()) {
+                        .Ok(v) => v,
+                        .Err(e) => {
+                            let reply = idx_error_reply(idx_store_error_line(e))
+                            write_tool_reply(lock, host_id, params, reply)
+                            continue
+                        },
+                    }
+                    let reply = if helper_out == "" {
+                        idx_ctx_index_url_start_failed(params.clone(), agent.clone(), server_id.clone(), project_res, session_id, db)
+                    } else {
+                        idx_ctx_index_url_finish(params.clone(), agent.clone(), server_id.clone(), project_res, session_id, url, helper_out, db)
+                    }
+                    write_tool_reply(lock, host_id, params, reply)
+                    maybe_stop_for_marker(server_id.clone(), config_dir.clone())
+                    continue
+                }
+                i = i + 1u64
+            }
+        }
+    }
+    abort_all_slots(move slots)
+    close_all_stores(stores)
+}
+
+priv fn idx_worker(move rx: std.sync.Receiver<str>, move lock: Shared<Mutex<u64>>, move ctl: std.sync.Sink<str>) -> () needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, ShimSafe, Sqlite } {
+    idx_worker_run(rx, lock, ctl)
+    rx.release()
+    ctl.release()
+    Shared.release_mutex(move lock)
+}
+
+fn args_json(args: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let first = true
+    for a in args {
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        out.push_str(quote_json(a))
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+fn server_script_beside_binary() -> Option<str> needs { std.sys.Process } {
+    let r: Result<str, std.sys.IoError> = try std.sys.Process.self_path()
+    let selfp = match r {
+        .Ok(p) => p,
+        .Err(_) => return .None,
+    }
+    let parent: str = try {
+        std.path.parent(selfp)?
+    } catch {
+        std.NotFound { .. } => return .None,
+    }
+    .Some(std.path.join(parent, "server.mjs"))
+}
+
+pub fn server_main(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, ShimSafe, Sqlite, std.tasks.Tasks } {
+    let server_id = new_uuid()
+    let parsed = parse_args(args)
+    let agent = if parsed.agent == "" && env_nonempty("CLAUDE_PROJECT_DIR") is .Some(_) {
+        "claude-code".clone()
+    } else {
+        parsed.agent.clone()
+    }
+    let script = match server_script_beside_binary() {
+        .Some(p) => p,
+        .None => "server.mjs".clone(),
+    }
+    let forward_json = args_json(parsed.forward.clone())
+    let config = "{\"kind\":\"config\",\"node\":${quote_json(parsed.node)},\"serverScript\":${quote_json(script)},\"forward\":$forward_json}"
+    let ctl = std.sync.Channel.unbounded<str>()
+    let ctl_sink = ctl.sink()
+    let idx_ctl = std.sync.Channel.unbounded<str>()
+    let idx_sink = idx_ctl.sink()
+    let out_lock = Shared.new_mutex<u64>(0)
+    let _ = ctl_sink.try_send(config)
+    let worker_config_dir = match idx_config_dir() {
+        .Ok(v) => v,
+        .Err(_) => "".clone(),
+    }
+    let idx_config = "{\"kind\":\"config\",\"agent\":${quote_json(agent.clone())},\"serverId\":${quote_json(server_id.clone())},\"node\":${quote_json(parsed.node.clone())},\"configDir\":${quote_json(worker_config_dir)}}"
+    let _ = idx_sink.try_send(idx_config)
+    idx_ctl.with_receiver({ irx =>
+        ctl.with_receiver({ rx =>
+            scope {
+                let ol = out_lock.share()
+                let t = fork { child_manager(rx.share(), ol.share()) }
+                let ol2 = out_lock.share()
+                let wsink = ctl_sink.share()
+                let it = fork { idx_worker(irx.share(), ol2.share(), wsink.share()) }
+                let sink = ctl_sink.share()
+                let isink = idx_sink.share()
+                let lock = out_lock.share()
+                stdin_loop(sink, isink, lock, agent.clone(), server_id.clone(), clone_strs(parsed.forward.clone()), parsed.node.clone())
+                isink.release()
+                sink.release()
+                Shared.release_mutex(move lock)
+                let _ = t.join_ok()
+                let _ = it.join_ok()
+                Shared.release_mutex(move ol)
+                Shared.release_mutex(move ol2)
+                wsink.release()
+            }
+        })
+    })
+    idx_ctl.release()
+    idx_sink.release()
+    match idx_config_dir() {
+        .Ok(config_dir) => store_cleanup_server_owners(config_dir, server_id.clone()),
+        .Err(_) => {}
+    }
+    ctl.release()
+    ctl_sink.release()
+    Shared.release_mutex(move out_lock)
+    0u8
+}

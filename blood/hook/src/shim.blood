@@ -6,3 +6,25 @@ pub extern service Shim {
     fn exec(spec: [u8], stdin_bytes: [u8]) -> i32 = "cm_exec";
     fn strerror(rc: i32, mut out: [u8]) -> i64 = "cm_strerror";
 }
+
+pub shareable extern service ShimSafe {
+    fn uuid(mut out: [u8]) -> i32 = "cm_uuid";
+    fn link(old_path: [u8], new_path: [u8]) -> i32 = "cm_fs_link";
+    fn rename(old_path: [u8], new_path: [u8]) -> i32 = "cm_fs_rename";
+    fn rmdir(path: [u8]) -> i32 = "cm_fs_rmdir";
+    fn unlink(path: [u8]) -> i32 = "cm_fs_unlink";
+    fn pid_alive(pid: i64) -> i32 = "cm_pid_alive";
+}
+
+pub fn new_uuid() -> str needs { ShimSafe } {
+    let buf: Vec<u8> = Vec.filled<u8>(37u64, 0u8)
+    let rc = ShimSafe.uuid(mut buf.items.slice_mut(0u64, 37u64))
+    if rc != 0 {
+        return "00000000-0000-4000-8000-000000000000"
+    }
+    let text: Result<str, std.Malformed> = try std.text.from_utf8_slice(buf.view_of()[0u64..36u64])
+    match text {
+        .Ok(s) => s,
+        .Err(_) => "00000000-0000-4000-8000-000000000000",
+    }
+}

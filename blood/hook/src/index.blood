@@ -1,0 +1,2003 @@
+namespace context_mode_hook
+
+// ctx_index in the native binary. Content runs here; the path, url, html and walk helpers
+// follow the same reply and journal contract.
+
+pub const ECHO_MAX_BYTES: i64 = 256i64
+pub const LABEL_PREVIEW_BYTES: i64 = 32i64
+pub const IDX_OUTPUT_CAP: i64 = 16384i64
+
+pub struct IndexReply {
+    pub text: str
+    pub is_error: bool
+    pub sandbox_bytes: i64
+    pub outside_root: bool
+}
+
+fn idx_err_db_gone() -> str { "context.db is gone and its WAL file is still in place. Fix: run ctx_doctor once; it keeps the WAL file in a dated folder and starts a new index.".clone() }
+fn idx_err_db_corrupt() -> str { "context.db failed integrity_check. Fix: run ctx_doctor.".clone() }
+fn idx_err_internal() -> str { "Internal error. Fix: run ctx_doctor.".clone() }
+
+pub fn idx_utf8_len(s: str) -> i64 {
+    std.bytes.of_str(s).len().to_i64()
+}
+
+pub fn idx_now_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000i64
+}
+
+fn idx_base36(n: i64) -> str {
+    let v: i64 = if n < 0i64 { 0i64 } else { n }
+    if v == 0i64 {
+        return "0".clone()
+    }
+    let digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let rev = std.bytes.Bytes.new()
+    let x: i64 = v
+    while x > 0i64 {
+        let d = (x % 36i64).to_u64()
+        rev.push_byte(digits.byte(d))
+        x = x / 36i64
+    }
+    let out = std.bytes.Bytes.new()
+    let len = rev.len()
+    let i: u64 = 0u64
+    while i < len {
+        out.push_byte(rev.byte(len - 1u64 - i))
+        i = i + 1u64
+    }
+    out.to_str() ?? "0"
+}
+
+pub fn idx_source_handle(id: i64) -> str {
+    "s${idx_base36(id)}"
+}
+
+fn idx_group_digits(n: i64) -> str {
+    let s = std.text.show(n)
+    let len = s.len()
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < len {
+        if i > 0u64 && (len - i) % 3u64 == 0u64 {
+            out.push_byte(',')
+        }
+        out.push_byte(s.byte(i))
+        i = i + 1u64
+    }
+    out.to_str() ?? s
+}
+
+fn idx_head_bytes(s: str, max: i64) -> str {
+    let bs = std.bytes.of_str(s)
+    let n = bs.len()
+    let mut_i: u64 = 0u64
+    let used: i64 = 0i64
+    while mut_i < n {
+        let b = bs[mut_i]
+        let cplen: i64 = if b < 0x80u8 { 1i64 } else if (b & 0xE0u8) == 0xC0u8 { 2i64 } else if (b & 0xF0u8) == 0xE0u8 { 3i64 } else { 4i64 }
+        if used + cplen > max {
+            break
+        }
+        used = used + cplen
+        mut_i = mut_i + cplen.to_u64()
+    }
+    if mut_i >= n {
+        return s.clone()
+    }
+    s[0u64..mut_i]
+}
+
+fn idx_is_long_label(label: str) -> bool {
+    idx_utf8_len(label.clone()) > ECHO_MAX_BYTES
+}
+
+fn idx_label_preview(label: str) -> str {
+    let bytes = idx_utf8_len(label.clone())
+    let head = idx_head_bytes(label, LABEL_PREVIEW_BYTES)
+    "label (${idx_group_digits(bytes)} B): ${head}\u{2026}"
+}
+
+fn idx_shown_label(label: str, id: Option<i64>) -> str {
+    if !idx_is_long_label(label.clone()) {
+        return label.clone()
+    }
+    let handle = match id {
+        .Some(v) => "${idx_source_handle(v)} ",
+        .None => "",
+    }
+    "${handle}[${idx_label_preview(label)}]"
+}
+
+fn idx_indexed_label_line(label: str, id: i64) -> str {
+    if !idx_is_long_label(label.clone()) {
+        return "Label: ${label}"
+    }
+    let bytes = idx_utf8_len(label.clone())
+    let head = idx_head_bytes(label, LABEL_PREVIEW_BYTES)
+    "Its label (${idx_group_digits(bytes)} B): ${head}\u{2026}; ctx_search({queries:[], source:\"${idx_source_handle(id)}\"}) reads it whole."
+}
+
+pub fn idx_cap_bytes(s: str, cap: i64) -> str {
+    let bs = std.bytes.of_str(s)
+    let n = bs.len()
+    let cap_u = if cap < 0i64 { 0u64 } else { cap.to_u64() }
+    if n <= cap_u {
+        return s.clone()
+    }
+    let mut_cut: u64 = cap_u
+    if mut_cut < n && (bs[mut_cut] & 0xC0u8) == 0x80u8 {
+        while mut_cut > 0u64 && (bs[mut_cut] & 0xC0u8) == 0x80u8 {
+            mut_cut = mut_cut - 1u64
+        }
+    }
+    s[0u64..mut_cut].clone()
+}
+
+fn idx_user_label(label: str) -> str {
+    if label == "decision" {
+        "decision (user)".clone()
+    } else {
+        label.clone()
+    }
+}
+
+fn idx_hex16(digest: [u8; 32]) -> str {
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let b = digest[i]
+        out.push_byte(hex.byte((b >> 4u8).to_u64()))
+        out.push_byte(hex.byte((b & 0x0Fu8).to_u64()))
+        i = i + 1u64
+    }
+    out.to_str() ?? ""
+}
+
+pub fn idx_sha256_prefix16(s: str) -> str {
+    let bs = std.bytes.of_str(s)
+    idx_hex16(std.crypto.sha256(bs.view_of()))
+}
+
+// ---- project resolution -------------------------------------------------------------
+
+pub struct IdxProject {
+    pub worktree: str
+    pub common_dir: Option<str>
+    pub project_key: str
+    pub config_dir: str
+    pub project_dir: str
+    pub db_path: str
+    pub containment_root: str
+    pub agent: str
+}
+
+pub struct IdxProjectResult {
+    pub ok: bool
+    pub project: IdxProject
+    pub error_line: str
+}
+
+fn idx_empty_project() -> IdxProject {
+    IdxProject {
+        worktree: "".clone(),
+        common_dir: .None,
+        project_key: "".clone(),
+        config_dir: "".clone(),
+        project_dir: "".clone(),
+        db_path: "".clone(),
+        containment_root: "".clone(),
+        agent: "".clone(),
+    }
+}
+
+fn idx_proj_field_str(c: std.json.Cursor, key: str) -> str {
+    match pt_jc_field(c, key) {
+        .Some(v) => match pt_jc_as_str(v) { .Some(s) => s, .None => "".clone() },
+        .None => "".clone(),
+    }
+}
+
+pub fn idx_parse_project_result(raw: str) -> IdxProjectResult {
+    let b = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(b.view_of())
+    let ok = match pt_jc_field(c, "ok") {
+        .Some(v) => match pt_jc_as_bool(v) { .Some(x) => x, .None => false },
+        .None => false,
+    }
+    if !ok {
+        let msg = match pt_jc_field(c, "error") {
+            .Some(v) => match pt_jc_as_str(v) { .Some(s) => s, .None => idx_err_internal() },
+            .None => idx_err_internal(),
+        }
+        return IdxProjectResult { ok: false, project: idx_empty_project(), error_line: msg }
+    }
+    let common: Option<str> = match pt_jc_field(c, "common_dir") {
+        .Some(v) => match pt_jc_as_str(v) { .Some(s) => if s == "" { .None } else { .Some(s) }, .None => .None },
+        .None => .None,
+    }
+    IdxProjectResult {
+        ok: true,
+        project: IdxProject {
+            worktree: idx_proj_field_str(c, "worktree"),
+            common_dir: common,
+            project_key: idx_proj_field_str(c, "project_key"),
+            config_dir: idx_proj_field_str(c, "config_dir"),
+            project_dir: idx_proj_field_str(c, "project_dir"),
+            db_path: idx_proj_field_str(c, "db_path"),
+            containment_root: idx_proj_field_str(c, "containment_root"),
+            agent: idx_proj_field_str(c, "agent"),
+        },
+        error_line: "".clone(),
+    }
+}
+
+pub enum IdxProjectErr {
+    NoProject(str),
+    NoGitDir(str),
+    NoHome(str),
+    Io,
+}
+
+fn idx_percent_decode(s: str) -> str {
+    let bs = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < bs.len() {
+        let b = bs[i]
+        if b == '%' && i + 2u64 < bs.len() {
+            let hi = idx_hex_nibble(bs[i + 1u64])
+            let lo = idx_hex_nibble(bs[i + 2u64])
+            match hi {
+                .Some(h) => match lo {
+                    .Some(l) => {
+                        out.push_byte((h << 4u8) | l)
+                        i = i + 3u64
+                        continue
+                    }
+                    .None => {}
+                },
+                .None => {}
+            }
+        }
+        out.push_byte(b)
+        i = i + 1u64
+    }
+    out.to_str() ?? s.clone()
+}
+
+fn idx_hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10u8) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10u8) }
+    else { .None }
+}
+
+fn idx_file_url_to_path(uri: str) -> Option<str> {
+    if !uri.starts_with("file:") {
+        return .None
+    }
+    let rest: str = pt_str_slice(uri.clone(), 5u64, uri.len())
+    if rest.starts_with("//") {
+        let after: str = pt_str_slice(rest.clone(), 2u64, rest.len())
+        if after.starts_with("/") {
+            return .Some(idx_percent_decode(after))
+        }
+        // file://host/path: non-local host names grant nothing here
+        return .None
+    }
+    .Some(idx_percent_decode(rest))
+}
+
+fn idx_meta_str(meta_raw: str, key: str) -> Option<str> {
+    let bytes = std.bytes.of_str(meta_raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    str_field(c, key)
+}
+
+fn idx_workspace_from_meta(meta_raw: str) -> Option<str> {
+    let bytes = std.bytes.of_str(meta_raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let state = match pt_jc_field(c, "codex/sandbox-state-meta") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let cwd = match pt_jc_field(state, "sandboxCwd") {
+        .Some(v) => match pt_jc_as_str(v) {
+            .Some(s) => s,
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    if cwd == "" {
+        return .None
+    }
+    if cwd.starts_with("file:") {
+        return idx_file_url_to_path(cwd)
+    }
+    .Some(cwd)
+}
+
+pub fn idx_workspace_cwd_of(meta_raw: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if idx_workspace_from_meta(meta_raw) is .Some(v) {
+        return v
+    }
+    let cwd = pt_cwd()
+    let script: Option<str> = try {
+        .Some(std.sys.Process.self_path()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match script {
+        .None => cwd,
+        .Some(sp) => {
+            if sp == "" {
+                return cwd
+            }
+            let dir = pt_dirname(sp)
+            let cwdr = match pt_real_existing(cwd.clone()) { .Some(r) => r, .None => cwd.clone() }
+            let dirr = match pt_real_existing(dir) { .Some(r) => r, .None => "".clone() }
+            if cwdr == dirr {
+                "".clone()
+            } else {
+                cwd
+            }
+        },
+    }
+}
+
+fn idx_source_kind(agent: str) -> str {
+    if agent == "claude-code" { "env:CLAUDE_PROJECT_DIR".clone() }
+    else if agent == "codex" || agent == "copilot-cli" || agent == "kiro" { "arg:--agent+cwd".clone() }
+    else if agent == "vscode" { "arg:workspaceFolder".clone() }
+    else if agent == "pi" || agent == "omp" { "pi:ctx.cwd".clone() }
+    else { "spawn-cwd".clone() }
+}
+
+fn idx_arg_value(args: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == flag {
+            if i + 1u64 < args.len() {
+                return .Some(args[i + 1u64].clone())
+            }
+            return .None
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn idx_is_unsupported_client(name: str) -> bool {
+    let n = std.text.lower(name)
+    if n == "antigravity" || n == "antigravity-client" || n == "antigravity-cli" || n == "agy" { return true }
+    if n == "cursor-vscode" || n == "kimi-code" || n == "kimi" || n == "kilo code" { return true }
+    if n == "zed" || n == "jetbrains client" || n == "intellij idea" || n == "pycharm" { return true }
+    false
+}
+
+pub fn idx_config_dir() -> Result<str, IdxProjectErr> needs { std.sys.Env, std.sys.Fs } {
+    let raw = match env_nonempty(DATA_DIR_ENV) {
+        .Some(v) => pt_path_resolve("", v),
+        .None => {
+            let home = match env_nonempty("HOME") {
+                .Some(v) => v,
+                .None => match env_nonempty("USERPROFILE") {
+                    .Some(v) => v,
+                    .None => return .Err(.NoHome("HOME".clone())),
+                },
+            }
+            std.path.join(home, ".context-mode")
+        },
+    }
+    let made: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(raw.clone())? }
+    match made {
+        .Ok(_) => {}
+        .Err(_) => return .Err(.Io),
+    }
+    match pt_real_existing(raw.clone()) {
+        .Some(r) => .Ok(r),
+        .None => .Ok(raw),
+    }
+}
+
+pub fn idx_resolve_project(agent: str, meta_raw: str, forward: Vec<str>, client_name: str) -> Result<IdxProject, IdxProjectErr> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cwd = idx_workspace_cwd_of(meta_raw)
+    let eff_agent: str = if agent == "" {
+        if idx_is_unsupported_client(client_name.clone()) {
+            "gemini".clone()
+        } else {
+            return .Err(.NoProject("--agent".clone()))
+        }
+    } else {
+        agent.clone()
+    }
+    if eff_agent == "pi" || eff_agent == "omp" {
+        return .Err(.NoProject("pi:ctx.cwd".clone()))
+    }
+    let ev_cwd: str = if eff_agent == "vscode" {
+        match idx_arg_value(forward, "--workspace-folder") {
+            .Some(v) => {
+                if v == "" || v == "$${workspaceFolder}" {
+                    return .Err(.NoProject("arg:workspaceFolder".clone()))
+                }
+                v
+            }
+            .None => return .Err(.NoProject("arg:workspaceFolder".clone())),
+        }
+    } else {
+        cwd.clone()
+    }
+    let src_kind = idx_source_kind(eff_agent.clone())
+    let resolved = match resolve_project(eff_agent.clone(), ev_cwd.clone()) {
+        .Ok(p) => p,
+        .NoProject => return .Err(.NoProject(src_kind)),
+        .NoGitDir => return .Err(.NoGitDir(if ev_cwd == "" { pt_cwd() } else { ev_cwd })),
+        .Error => return .Err(.Io),
+    }
+    let config_dir = match idx_config_dir() {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let common = match resolved.common_dir {
+        .Some(c) => c.clone(),
+        .None => resolved.worktree.clone(),
+    }
+    let key = idx_sha256_prefix16(common)
+    let project_dir = std.path.join(std.path.join(config_dir.clone(), "projects"), key.clone())
+    let db_path = std.path.join(project_dir.clone(), "context.db")
+    let contain = match resolved.common_dir {
+        .Some(_) => match containment_root(resolved.clone()) {
+            .Some(c) => c,
+            .None => resolved.worktree.clone(),
+        },
+        .None => resolved.worktree.clone(),
+    }
+    .Ok(IdxProject {
+        worktree: resolved.worktree.clone(),
+        common_dir: resolved.common_dir,
+        project_key: key,
+        config_dir,
+        project_dir,
+        db_path,
+        containment_root: contain,
+        agent: eff_agent,
+    })
+}
+
+pub fn idx_project_error_line(e: IdxProjectErr) -> str {
+    match e {
+        .NoProject(kind) => "Project source ${kind} is missing. Fix: run ctx_doctor.",
+        .NoGitDir(path) => "No git repository at ${path}. Fix: run context-mode inside a git repository.",
+        .NoHome(name) => "Env var ${name} is not set. Fix: set ${name} to your home directory.",
+        .Io => idx_err_internal(),
+    }
+}
+
+// ---- store holder ----------------------------------------------------------------
+
+pub fn idx_store_error_line(e: StoreError) -> str {
+    match e.kind {
+        .DbGone => idx_err_db_gone(),
+        .DbCorrupt => idx_err_db_corrupt(),
+        .SchemaStale => "context.db schema is version ${e.found}, expected ${SCHEMA_VERSION}. Fix: run ctx_doctor.",
+        _ => idx_err_internal(),
+    }
+}
+
+pub fn idx_write_owner(config_dir: str, project_key: str, server_id: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ShimSafe, Sqlite } {
+    let dir = std.path.join(std.path.join(std.path.join(config_dir.clone(), "projects"), project_key), "owners")
+    let owner_file = std.path.join(dir.clone(), "${server_id}.pid")
+    let first = !pt_exists(owner_file.clone())
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let pid = "${std.sys.Process.pid()}"
+        let pid_bytes: Vec<u8> = std.bytes.of_str(pid)
+        std.sys.Fs.write(owner_file, pid_bytes)?
+    }
+    match res {
+        .Ok(_) => {
+            if first {
+                store_sweep_dead_projects(config_dir)
+            }
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+// ---- ctx_index content -----------------------------------------------------------
+
+fn idx_error_reply(text: str) -> IndexReply {
+    IndexReply { text: text.clone(), is_error: true, sandbox_bytes: 0i64, outside_root: false }
+}
+
+// ---- generic tool-call schema check (zod checkCall + invalidCallLine) -------------
+
+struct ToolIssue {
+    field: Option<str>
+    message: str
+    missing: bool
+}
+
+fn idx_type_word(c: std.json.Cursor) -> str {
+    match pt_jc_kind(c) {
+        .Some(k) => match k {
+            .Null => "null".clone(),
+            .Bool => "boolean".clone(),
+            .Number => "number".clone(),
+            .Str => "string".clone(),
+            .Array => "array".clone(),
+            .Object => "object".clone(),
+        },
+        .None => "undefined".clone(),
+    }
+}
+
+fn idx_ctx_schema_field(name: str) -> bool {
+    name == "path" || name == "content" || name == "url" || name == "source"
+}
+
+fn idx_validate_ctx_args(c: std.json.Cursor) -> Vec<ToolIssue> {
+    let out: Vec<ToolIssue> = []
+    if !pt_jc_is_obj(c) {
+        out.push(ToolIssue { field: .None, message: "Invalid input: expected object, received ${idx_type_word(c)}".clone(), missing: false })
+        return out
+    }
+    let fields: [str; 4] = ["path", "content", "url", "source"]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let name = fields[i]
+        if pt_jc_has(c, name.clone()) {
+            match pt_jc_field(c, name.clone()) {
+                .Some(v) => if !pt_jc_is_str(v) {
+                    out.push(ToolIssue { field: .Some(name.clone()), message: "Invalid input: expected string, received ${idx_type_word(v)}".clone(), missing: false })
+                },
+                .None => {}
+            }
+        }
+        i = i + 1u64
+    }
+    let keys = pt_jc_keys(c)
+    let j: u64 = 0u64
+    let mut_first_unknown = ""
+    while j < keys.len() {
+        if mut_first_unknown == "" && !idx_ctx_schema_field(keys[j].clone()) {
+            mut_first_unknown = keys[j].clone()
+        }
+        j = j + 1u64
+    }
+    if mut_first_unknown != "" {
+        out.push(ToolIssue { field: .None, message: "Unknown field \"${mut_first_unknown}\". Fix: use \"queries\".".clone(), missing: false })
+    }
+    out
+}
+
+fn idx_strip_trailing_periods(s: str) -> str {
+    let mut_out = s.clone()
+    while mut_out.len() > 0u64 && mut_out.byte(mut_out.len() - 1u64) == '.' {
+        mut_out = mut_out[0u64..mut_out.len() - 1u64].clone()
+    }
+    mut_out
+}
+
+fn idx_invalid_call_line(tool: str, example: str, issues: Vec<ToolIssue>, input_is_obj: bool) -> str {
+    let only_missing = input_is_obj && issues.len() > 0u64
+    let mut_only = only_missing
+    let k: u64 = 0u64
+    while k < issues.len() {
+        if !issues[k].missing {
+            mut_only = false
+        }
+        k = k + 1u64
+    }
+    let b = std.bytes.Bytes.new()
+    let count = if issues.len() < 3u64 { issues.len() } else { 3u64 }
+    let i: u64 = 0u64
+    while i < count {
+        if i > 0u64 {
+            b.push_str("; ")
+        }
+        let where = match issues[i].field.clone() {
+            .Some(f) => "${f}: ",
+            .None => "",
+        }
+        let msg = if mut_only { "missing".clone() } else { issues[i].message.clone() }
+        let one = idx_strip_trailing_periods(std.text.replace("${where}${msg}", "\n", " ").trim())
+        b.push_str(one)
+        i = i + 1u64
+    }
+    // shortcut: correctedCall for a required flat field is not needed by ctx_index's all-optional schema; add it when a tool with required fields moves here.
+    let detail = if count == 0u64 { "Invalid arguments".clone() } else { b.to_str() ?? "Invalid arguments" }
+    "${tool}: ${detail}. Correct call: ${example}"
+}
+
+fn idx_reply_copy(r: IndexReply) -> IndexReply {
+    IndexReply { text: r.text.clone(), is_error: r.is_error, sandbox_bytes: r.sandbox_bytes, outside_root: r.outside_root }
+}
+
+fn idx_journal_toolerr(
+    reply: IndexReply,
+    project_res: IdxProjectResult,
+    server_id: str,
+    session_id: str,
+    turn: i64,
+    call_id: Option<str>,
+    store: u64
+) -> IndexReply needs { Sqlite, std.sys.Clock } {
+    if !reply.is_error {
+        return idx_reply_copy(reply)
+    }
+    if !project_res.ok {
+        return idx_reply_copy(reply)
+    }
+    let project = project_res.project.clone()
+    let text = reply.text.clone()
+    let row = JournalRow {
+        session_id: session_id.clone(),
+        worktree: project.worktree.clone(),
+        agent: project.agent.clone(),
+        kind: "toolerr".clone(),
+        tool: "ctx_index".clone(),
+        key: .None,
+        path: .None,
+        ok: 0i64,
+        bytes: 0i64,
+        body: text.clone(),
+        turn,
+        sandbox_bytes: 0i64,
+        returned_bytes: idx_utf8_len(text),
+        created_ms: idx_now_ms(),
+        call_id: call_id.clone(),
+    }
+    match store_append_call(store, row) {
+        .Ok(_) => idx_reply_copy(reply),
+        .Err(err) => idx_error_reply(idx_store_error_line(err)),
+    }
+}
+
+fn idx_parse_args(params_raw: str) -> str {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    match raw_field(pc, "arguments") {
+        .Some(v) => if v == "null" { "{}".clone() } else { v },
+        .None => "{}".clone(),
+    }
+}
+
+fn idx_unshift_note(old: Vec<str>, val: str) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(val.clone())
+    let i: u64 = 0u64
+    while i < old.len() {
+        out.push(old[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+fn idx_join_first_notes(first: str, notes: Vec<str>) -> str {
+    if notes.len() == 0u64 {
+        return first.clone()
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str(first)
+    let i: u64 = 0u64
+    while i < notes.len() {
+        b.push_byte('\n')
+        b.push_str(notes[i].clone())
+        i = i + 1u64
+    }
+    b.to_str() ?? first.clone()
+}
+
+fn idx_raw_note(raw_label: str, chunks: i64) -> str {
+    "Raw HTML kept as \"${raw_label}\" (${chunks} chunk(s)); pass it as `source` to search the markup."
+}
+
+fn idx_sparse_note(label: str) -> str {
+    "No readable text found in ${label} (the page is client-rendered or empty); nothing was added to default search."
+}
+
+fn idx_kind_of_type(ct: str) -> str {
+    let bs = std.bytes.of_str(ct)
+    let n = bs.len()
+    let mut_end = n
+    let i: u64 = 0u64
+    while i < n {
+        if bs[i] == ';' {
+            mut_end = i
+            break
+        }
+        i = i + 1u64
+    }
+    let raw_media: Result<str, std.Malformed> = try { std.text.from_utf8_slice(bs[0u64..mut_end])? }
+    let media = match raw_media {
+        .Ok(v) => std.text.lower(v.trim()),
+        .Err(_) => return "text".clone(),
+    }
+    if media == "text/html" {
+        return "html".clone()
+    }
+    if media == "text/markdown" {
+        return "md".clone()
+    }
+    "text".clone()
+}
+
+struct IdxReadable {
+    text: str
+    words: i64
+    sparse: bool
+}
+
+fn idx_readable_from_cursor(c: std.json.Cursor) -> Option<IdxReadable> {
+    let text = match pt_jc_str(c, "text") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let words = match i64_field(c, "words") {
+        .Some(v) => v,
+        .None => 0i64,
+    }
+    let sparse = match pt_jc_field(c, "sparse") {
+        .Some(v) => match pt_jc_as_bool(v) {
+            .Some(b) => b,
+            .None => false,
+        },
+        .None => false,
+    }
+    .Some(IdxReadable { text, words, sparse })
+}
+
+fn idx_readable_from_result(c: std.json.Cursor) -> Option<IdxReadable> {
+    match pt_jc_field(c, "ok") {
+        .Some(v) => match pt_jc_as_bool(v) {
+            .Some(b) => if !b { return .None },
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    idx_readable_from_cursor(c)
+}
+
+const HELPER_TIMEOUT_NS: i64 = 60_000_000_000i64;
+
+/// Start the short-lived TypeScript helper, sending its request as the first stdin line.
+/// The parent keeps stdin open while the helper runs; closing it ends the helper even on SIGKILL.
+pub fn idx_helper_spawn(node: str, request: str) -> Option<std.sys.IoChild> needs { std.sys.Fs, std.sys.Process } {
+    let helper = match binary_sibling("helper.mjs") {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    if !pt_exists(helper.clone()) {
+        return .None
+    }
+    let args = Vec.new<str>()
+    args.push(helper)
+    let cmd = std.sys.Command {
+        program: node.clone(),
+        args,
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .Inherit,
+        timeout_ns: 0,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try { std.sys.spawn_io(cmd, opts)? }
+    let child = match spawned {
+        .Ok(c) => c,
+        .Err(_) => return .None,
+    }
+    let line = "${request}\n"
+    let bytes = std.bytes.of_str(line)
+    match (try { child.write_all(bytes.view_of())? }) {
+        .Ok(_) => .Some(child),
+        .Err(_) => {
+            child.abort()
+            .None
+        },
+    }
+}
+
+fn idx_helper_collect(move child: std.sys.IoChild) -> str needs { std.sys.Process, std.sys.Clock } {
+    let started = std.time.wall_ns()
+    let out = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let exited = false
+    while !exited {
+        if std.time.wall_ns() - started >= HELPER_TIMEOUT_NS {
+            child.close_stdin()
+            child.abort()
+            return "".clone()
+        }
+        chunk.clear()
+        let n = match (try { child.read_stdout_within(mut chunk, 50_000_000u64)? }) {
+            .Ok(v) => v,
+            .Err(_) => 0u64,
+        }
+        if n > 0u64 {
+            out.push_bytes(chunk.view_of()[0u64..n])
+            continue
+        }
+        match (try { child.try_wait()? }) {
+            .Ok(.Some(_)) => {
+                exited = true
+            },
+            _ => {}
+        }
+    }
+    // Drain bytes that reached the pipe after the exit was observed.
+    loop {
+        if std.time.wall_ns() - started >= HELPER_TIMEOUT_NS {
+            child.close_stdin()
+            child.abort()
+            return "".clone()
+        }
+        chunk.clear()
+        let n = match (try { child.read_stdout_within(mut chunk, 50_000_000u64)? }) {
+            .Ok(v) => v,
+            .Err(_) => 0u64,
+        }
+        if n == 0u64 {
+            break
+        }
+        out.push_bytes(chunk.view_of()[0u64..n])
+    }
+    child.close_stdin()
+    match (try { child.close()? }) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    out.to_str() ?? ""
+}
+
+fn idx_helper_call(node: str, request: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match idx_helper_spawn(node, request) {
+        .Some(child) => {
+            let stdout = idx_helper_collect(move child)
+            if stdout == "" { .None } else { .Some(stdout) }
+        },
+        .None => .None,
+    }
+}
+
+fn idx_meta_raw_of(params_raw: str) -> str {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    match raw_field(pc, "_meta") {
+        .Some(v) => if v == "null" { "{}".clone() } else { v },
+        .None => "{}".clone(),
+    }
+}
+
+pub fn idx_ctx_index_content(
+    params_raw: str,
+    agent: str,
+    server_id: str,
+    project_res: IdxProjectResult,
+    session_id: str,
+    node: str,
+    store: u64
+) -> IndexReply needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ShimSafe } {
+    let args_raw = idx_parse_args(params_raw.clone())
+    let ab = std.bytes.of_str(args_raw.clone())
+    let ac = std.json.Cursor.new(ab.view_of())
+    let meta_raw = idx_meta_raw_of(params_raw.clone())
+    let turn = meta_turn(meta_raw.clone())
+    let call_id = meta_call_id(meta_raw.clone(), agent.clone())
+    let issues = idx_validate_ctx_args(ac)
+    if issues.len() > 0u64 {
+        let line = idx_invalid_call_line("ctx_index", "ctx_index({path:\"docs/api.md\"})", issues, pt_jc_is_obj(ac))
+        let reply = idx_error_reply(line)
+        return idx_journal_toolerr(reply, project_res.clone(), server_id.clone(), session_id.clone(), turn, call_id.clone(), store)
+    }
+    let has_path = pt_jc_has(ac, "path")
+    let has_content = pt_jc_has(ac, "content")
+    let has_url = pt_jc_has(ac, "url")
+    let mut_given: i64 = 0i64
+    if has_path { mut_given = mut_given + 1i64 }
+    if has_content { mut_given = mut_given + 1i64 }
+    if has_url { mut_given = mut_given + 1i64 }
+    if mut_given != 1i64 {
+        let reply = idx_error_reply("Pass exactly one of path, content, url. Fix: drop the extra field.")
+        return idx_journal_toolerr(reply, project_res.clone(), server_id.clone(), session_id.clone(), turn, call_id.clone(), store)
+    }
+    if has_path {
+        let path = match pt_jc_str(ac, "path") {
+            .Some(v) => v,
+            .None => return idx_error_reply("ctx_index: Invalid input: expected string for path. Correct call: ctx_index({path:\"file.md\"})"),
+        }
+        let source_opt = pt_jc_str(ac, "source")
+        let reply = idx_ctx_index_path(params_raw, agent.clone(), server_id.clone(), project_res.clone(), session_id.clone(), node, store, path, source_opt)
+        if reply.is_error {
+            return idx_journal_toolerr(reply, project_res.clone(), server_id.clone(), session_id.clone(), turn, call_id.clone(), store)
+        }
+        return reply
+    }
+    let content = match pt_jc_str(ac, "content") {
+        .Some(v) => v,
+        .None => return idx_error_reply("ctx_index: Invalid input: expected string for content. Correct call: ctx_index({content:\"text\"})"),
+    }
+    let source_opt = pt_jc_str(ac, "source")
+    if !project_res.ok {
+        return idx_error_reply(project_res.error_line.clone())
+    }
+    let project = project_res.project.clone()
+    let label = idx_user_label(match source_opt.clone() {
+        .Some(v) => v,
+        .None => "content".clone(),
+    })
+    let kind = if has_md_structure(content.clone()) { "md".clone() } else { "text".clone() }
+    let created_ms = idx_now_ms()
+    let stored = match store_text(store, session_id.clone(), project.worktree.clone(), project.agent.clone(), "content", label.clone(), created_ms, content.clone(), kind) {
+        .Ok(v) => v,
+        .Err(e) => return idx_error_reply(idx_store_error_line(e)),
+    }
+    let sandbox_bytes = idx_utf8_len(content.clone())
+    let head = "Indexed 1 source(s), ${stored.chunks} chunk(s) from "
+    let handle = idx_source_handle(stored.source_id)
+    let first = "${head}${handle}. ${idx_indexed_label_line(label.clone(), stored.source_id)}"
+    let text = idx_cap_bytes(first, IDX_OUTPUT_CAP)
+    let row = JournalRow {
+        session_id: session_id.clone(),
+        worktree: project.worktree.clone(),
+        agent: project.agent.clone(),
+        kind: "index".clone(),
+        tool: "ctx_index".clone(),
+        key: .Some(label.clone()),
+        path: .Some(label.clone()),
+        ok: 1i64,
+        bytes: sandbox_bytes,
+        body: text.clone(),
+        turn,
+        sandbox_bytes,
+        returned_bytes: idx_utf8_len(text.clone()),
+        created_ms: idx_now_ms(),
+        call_id,
+    }
+    match store_append_call(store, row) {
+        .Ok(_) => {}
+        .Err(e) => return idx_error_reply(idx_store_error_line(e)),
+    }
+    IndexReply { text, is_error: false, sandbox_bytes, outside_root: false }
+}
+
+pub fn idx_fetch_request(url: str) -> str {
+    "{\"op\":\"fetch\",\"url\":${quote_json(url)},\"timeoutMs\":600000}"
+}
+
+/// Some(url) only for a call that reaches the URL branch with valid arguments; None runs the
+/// normal content/path/error handling in idx_ctx_index_content.
+pub fn idx_ctx_index_url_request(params_raw: str) -> Option<str> {
+    let args_raw = idx_parse_args(params_raw)
+    let ab = std.bytes.of_str(args_raw)
+    let ac = std.json.Cursor.new(ab.view_of())
+    let issues = idx_validate_ctx_args(ac)
+    if issues.len() > 0u64 {
+        return .None
+    }
+    let has_path = pt_jc_has(ac, "path")
+    let has_content = pt_jc_has(ac, "content")
+    let has_url = pt_jc_has(ac, "url")
+    let mut_given: i64 = 0i64
+    if has_path { mut_given = mut_given + 1i64 }
+    if has_content { mut_given = mut_given + 1i64 }
+    if has_url { mut_given = mut_given + 1i64 }
+    if mut_given != 1i64 || !has_url {
+        return .None
+    }
+    pt_jc_str(ac, "url")
+}
+
+pub fn idx_ctx_index_url_start_failed(
+    params_raw: str,
+    agent: str,
+    server_id: str,
+    project_res: IdxProjectResult,
+    session_id: str,
+    store: u64
+) -> IndexReply needs { Sqlite, std.sys.Clock } {
+    let meta_raw = idx_meta_raw_of(params_raw.clone())
+    let turn = meta_turn(meta_raw.clone())
+    let call_id = meta_call_id(meta_raw.clone(), agent.clone())
+    let reply = idx_error_reply(idx_err_internal())
+    idx_journal_toolerr(reply, project_res, server_id, session_id, turn, call_id, store)
+}
+
+pub fn idx_ctx_index_url_finish(
+    params_raw: str,
+    agent: str,
+    server_id: str,
+    project_res: IdxProjectResult,
+    session_id: str,
+    url: str,
+    helper_out: str,
+    store: u64
+) -> IndexReply needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ShimSafe } {
+    let meta_raw = idx_meta_raw_of(params_raw.clone())
+    let turn = meta_turn(meta_raw.clone())
+    let call_id = meta_call_id(meta_raw.clone(), agent.clone())
+    let hb = std.bytes.of_str(helper_out.clone())
+    let hc = std.json.Cursor.new(hb.view_of())
+    let ok = match pt_jc_field(hc, "ok") {
+        .Some(v) => match pt_jc_as_bool(v) {
+            .Some(b) => b,
+            .None => false,
+        },
+        .None => false,
+    }
+    if !ok {
+        let msg = match pt_jc_str(hc, "message") {
+            .Some(v) => v,
+            .None => idx_err_internal(),
+        }
+        let reply = idx_error_reply(msg)
+        return idx_journal_toolerr(reply, project_res.clone(), server_id, session_id.clone(), turn, call_id.clone(), store)
+    }
+    let final_url = match pt_jc_str(hc, "finalUrl") {
+        .Some(v) => v,
+        .None => url.clone(),
+    }
+    let body = match pt_jc_str(hc, "body") {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    let content_type = match pt_jc_str(hc, "contentType") {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    let kind = idx_kind_of_type(content_type)
+    let readable_opt: Option<IdxReadable> = if kind == "html" {
+        match pt_jc_field(hc, "readable") {
+            .Some(rb) => if pt_jc_is_obj(rb) { idx_readable_from_cursor(rb) } else { .None },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    if !project_res.ok {
+        return idx_error_reply(project_res.error_line.clone())
+    }
+    let project = project_res.project.clone()
+    let label = idx_user_label(final_url)
+    let created_ms = idx_now_ms()
+    let sources: i64 = 0i64
+    let chunks: i64 = 0i64
+    let last_id: i64 = 0i64
+    let notes: Vec<str> = []
+    if kind == "html" {
+        match readable_opt {
+            .Some(rd) => {
+                let raw_label = "${label} (raw)"
+                let raw = match store_text(store, session_id.clone(), project.worktree.clone(), project.agent.clone(), "url", raw_label.clone(), created_ms, body.clone(), "text".clone()) {
+                    .Ok(v) => v,
+                    .Err(e) => return idx_error_reply(idx_store_error_line(e)),
+                }
+                notes.push(idx_raw_note(raw_label, raw.chunks))
+                last_id = raw.source_id
+                if rd.words == 0i64 || rd.sparse {
+                    notes = idx_unshift_note(notes, idx_sparse_note(label.clone()))
+                } else {
+                    let stored = match store_text(store, session_id.clone(), project.worktree.clone(), project.agent.clone(), "url", label.clone(), created_ms, rd.text.clone(), "md".clone()) {
+                        .Ok(v) => v,
+                        .Err(e) => return idx_error_reply(idx_store_error_line(e)),
+                    }
+                    chunks = chunks + stored.chunks
+                    last_id = stored.source_id
+                    sources = sources + 1i64
+                }
+            },
+            .None => {
+                let stored = match store_text(store, session_id.clone(), project.worktree.clone(), project.agent.clone(), "url", label.clone(), created_ms, body.clone(), kind.clone()) {
+                    .Ok(v) => v,
+                    .Err(e) => return idx_error_reply(idx_store_error_line(e)),
+                }
+                chunks = chunks + stored.chunks
+                last_id = stored.source_id
+                sources = sources + 1i64
+            },
+        }
+    } else {
+        let stored = match store_text(store, session_id.clone(), project.worktree.clone(), project.agent.clone(), "url", label.clone(), created_ms, body.clone(), kind.clone()) {
+            .Ok(v) => v,
+            .Err(e) => return idx_error_reply(idx_store_error_line(e)),
+        }
+        chunks = chunks + stored.chunks
+        last_id = stored.source_id
+        sources = sources + 1i64
+    }
+    let head = "Indexed ${sources} source(s), ${chunks} chunk(s) from "
+    let first = if sources == 1i64 && last_id > 0i64 {
+        let handle = idx_source_handle(last_id)
+        "${head}${handle}. ${idx_indexed_label_line(label.clone(), last_id)}"
+    } else {
+        "${head}${idx_shown_label(label.clone(), .None)}."
+    }
+    let text = idx_cap_bytes(idx_join_first_notes(first, notes), IDX_OUTPUT_CAP)
+    let sandbox_bytes = idx_utf8_len(body.clone())
+    let row = JournalRow {
+        session_id: session_id.clone(),
+        worktree: project.worktree.clone(),
+        agent: project.agent.clone(),
+        kind: "index".clone(),
+        tool: "ctx_index".clone(),
+        key: .Some(label.clone()),
+        path: .Some(label.clone()),
+        ok: 1i64,
+        bytes: sandbox_bytes,
+        body: text.clone(),
+        turn,
+        sandbox_bytes,
+        returned_bytes: idx_utf8_len(text.clone()),
+        created_ms: idx_now_ms(),
+        call_id,
+    }
+    match store_append_call(store, row) {
+        .Ok(_) => {}
+        .Err(e) => return idx_error_reply(idx_store_error_line(e)),
+    }
+    IndexReply { text, is_error: false, sandbox_bytes, outside_root: false }
+}
+
+// ---- path branch and .gitignore walker --------------------------------------------
+
+struct IdxRule {
+    base: Vec<str>
+    parts: Vec<str>
+    negate: bool
+    dir_only: bool
+    anchored: bool
+}
+
+struct IdxFound {
+    dir: Vec<str>
+    name: str
+    abs_path: str
+}
+
+pub struct IdxWalkFile {
+    pub abs_path: str
+    pub rel_path: str
+}
+
+struct IdxPathItem {
+    label: str
+    kind: str
+    abs_path: str
+    file: Option<str>
+}
+
+fn idx_str_less(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let n = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    let i: u64 = 0u64
+    while i < n {
+        if ab[i] != bb[i] {
+            return ab[i] < bb[i]
+        }
+        i = i + 1u64
+    }
+    ab.len() < bb.len()
+}
+
+fn idx_clone_strs(v: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < v.len() {
+        out.push(v[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+fn idx_clone_rules(v: Vec<IdxRule>) -> Vec<IdxRule> {
+    let out: Vec<IdxRule> = []
+    let i: u64 = 0u64
+    while i < v.len() {
+        out.push(IdxRule {
+            base: idx_clone_strs(v[i].base.clone()),
+            parts: idx_clone_strs(v[i].parts.clone()),
+            negate: v[i].negate,
+            dir_only: v[i].dir_only,
+            anchored: v[i].anchored,
+        })
+        i = i + 1u64
+    }
+    out
+}
+
+fn idx_vec_has(v: Vec<str>, key: str) -> bool {
+    let i: u64 = 0u64
+    while i < v.len() {
+        if v[i] == key {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn idx_glob_seg(pat: str, name: str) -> bool {
+    let pb = std.bytes.of_str(pat)
+    let nb = std.bytes.of_str(name)
+    let p_len = pb.len()
+    let n_len = nb.len()
+    let mut_p: u64 = 0u64
+    let mut_n: u64 = 0u64
+    let mut_star: i64 = -1i64
+    let mut_mark: u64 = 0u64
+    while mut_n < n_len {
+        if mut_p < p_len && pb[mut_p] == '*' {
+            mut_star = mut_p.to_i64()
+            mut_mark = mut_n
+            mut_p = mut_p + 1u64
+        } else if mut_p + 1u64 < p_len && pb[mut_p] == '\\' && pb[mut_p + 1u64] == nb[mut_n] {
+            mut_p = mut_p + 2u64
+            mut_n = mut_n + 1u64
+        } else if mut_p < p_len && pb[mut_p] != '\\' && (pb[mut_p] == '?' || pb[mut_p] == nb[mut_n]) {
+            mut_p = mut_p + 1u64
+            mut_n = mut_n + 1u64
+        } else if mut_star >= 0i64 {
+            mut_p = mut_star.to_u64() + 1u64
+            mut_mark = mut_mark + 1u64
+            mut_n = mut_mark
+        } else {
+            return false
+        }
+    }
+    while mut_p < p_len && pb[mut_p] == '*' {
+        mut_p = mut_p + 1u64
+    }
+    mut_p == p_len
+}
+
+fn idx_match_segs(pat: Vec<str>, p: u64, segs: Vec<str>, s: u64) -> bool {
+    if p >= pat.len() {
+        return s == segs.len()
+    }
+    if pat[p] == "**" {
+        let first = if p + 1u64 == pat.len() { s + 1u64 } else { s }
+        let mut_k = first
+        while mut_k <= segs.len() {
+            if idx_match_segs(idx_clone_strs(pat.clone()), p + 1u64, idx_clone_strs(segs.clone()), mut_k) {
+                return true
+            }
+            mut_k = mut_k + 1u64
+        }
+        return false
+    }
+    if s >= segs.len() {
+        return false
+    }
+    if !idx_glob_seg(pat[p].clone(), segs[s].clone()) {
+        return false
+    }
+    idx_match_segs(pat, p + 1u64, segs, s + 1u64)
+}
+
+fn idx_rule_matches(r: IdxRule, segs: Vec<str>) -> bool {
+    if segs.len() <= r.base.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < r.base.len() {
+        if segs[i] != r.base[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    if r.anchored {
+        return idx_match_segs(r.parts, 0u64, segs, r.base.len())
+    }
+    let mut_from = r.base.len()
+    while mut_from < segs.len() {
+        if idx_match_segs(r.parts.clone(), 0u64, segs.clone(), mut_from) {
+            return true
+        }
+        mut_from = mut_from + 1u64
+    }
+    false
+}
+
+fn idx_ignored(rules: Vec<IdxRule>, segs: Vec<str>, is_dir: bool) -> bool {
+    let mut_i = rules.len()
+    while mut_i > 0u64 {
+        mut_i = mut_i - 1u64
+        let r = IdxRule { base: idx_clone_strs(rules[mut_i].base.clone()), parts: idx_clone_strs(rules[mut_i].parts.clone()), negate: rules[mut_i].negate, dir_only: rules[mut_i].dir_only, anchored: rules[mut_i].anchored }
+        if r.dir_only && !is_dir {
+            continue
+        }
+        if idx_rule_matches(r, segs.clone()) {
+            return !rules[mut_i].negate
+        }
+    }
+    false
+}
+
+fn idx_parse_rule(raw: str, base: Vec<str>) -> Option<IdxRule> {
+    let mut_line = std.text.replace(raw, "\r", "")
+    let line_bytes = std.bytes.of_str(mut_line.clone())
+    let mut_end = line_bytes.len()
+    while mut_end > 0u64 && line_bytes[mut_end - 1u64] == ' ' && !(mut_end > 1u64 && line_bytes[mut_end - 2u64] == '\\') {
+        mut_end = mut_end - 1u64
+    }
+    if mut_end < line_bytes.len() {
+        mut_line = pt_str_slice(mut_line.clone(), 0u64, mut_end)
+    }
+    if mut_line == "" || mut_line.starts_with("#") {
+        return .None
+    }
+    let mut_negate = false
+    if mut_line.starts_with("!") {
+        mut_negate = true
+        mut_line = pt_str_slice(mut_line.clone(), 1u64, mut_line.len())
+    } else if mut_line.starts_with("\\#") || mut_line.starts_with("\\!") {
+        mut_line = pt_str_slice(mut_line.clone(), 1u64, mut_line.len())
+    }
+    let mut_dir_only = false
+    if mut_line.ends_with("/") && mut_line.len() > 0u64 {
+        mut_dir_only = true
+        mut_line = pt_str_slice(mut_line.clone(), 0u64, mut_line.len() - 1u64)
+    }
+    let mut_anchored = false
+    if mut_line.starts_with("/") {
+        mut_anchored = true
+        mut_line = pt_str_slice(mut_line.clone(), 1u64, mut_line.len())
+    }
+    let parts: Vec<str> = []
+    for p in mut_line.split("/") {
+        if p != "" {
+            parts.push(p.clone())
+        }
+    }
+    if parts.len() == 0u64 {
+        return .None
+    }
+    .Some(IdxRule { base: base.clone(), parts, negate: mut_negate, dir_only: mut_dir_only, anchored: mut_anchored })
+}
+
+fn idx_read_rules(file: str, base: Vec<str>) -> Vec<IdxRule> needs { std.sys.Fs } {
+    let out: Vec<IdxRule> = []
+    let body = match pt_read_text_lossy(file) {
+        .Some(v) => v,
+        .None => return out,
+    }
+    for raw in body.split("\n") {
+        match idx_parse_rule(raw.clone(), idx_clone_strs(base.clone())) {
+            .Some(r) => out.push(r),
+            .None => {}
+        }
+    }
+    out
+}
+
+fn idx_found_less(a: IdxFound, b: IdxFound) -> bool {
+    let n = if a.dir.len() < b.dir.len() { a.dir.len() } else { b.dir.len() }
+    let i: u64 = 0u64
+    while i < n {
+        if a.dir[i] != b.dir[i] {
+            return idx_str_less(a.dir[i].clone(), b.dir[i].clone())
+        }
+        i = i + 1u64
+    }
+    if a.dir.len() != b.dir.len() {
+        return a.dir.len() < b.dir.len()
+    }
+    idx_str_less(a.name.clone(), b.name.clone())
+}
+
+fn idx_sort_found(items: Vec<IdxFound>) -> Vec<IdxFound> {
+    let out = idx_found_clone(items.clone())
+    let n = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = IdxFound { dir: idx_clone_strs(out[i].dir.clone()), name: out[i].name.clone(), abs_path: out[i].abs_path.clone() }
+        let mut_j = i
+        while mut_j > 0u64 && idx_found_less(key.clone(), out[mut_j - 1u64].clone()) {
+            let prev = out[mut_j - 1u64].clone()
+            let _ = std.mem.replace(mut out[mut_j], IdxFound { dir: idx_clone_strs(prev.dir.clone()), name: prev.name.clone(), abs_path: prev.abs_path.clone() })
+            mut_j = mut_j - 1u64
+        }
+        let _ = std.mem.replace(mut out[mut_j], key)
+        i = i + 1u64
+    }
+    out
+}
+
+fn idx_found_clone(items: Vec<IdxFound>) -> Vec<IdxFound> {
+    let out: Vec<IdxFound> = []
+    let i: u64 = 0u64
+    while i < items.len() {
+        out.push(IdxFound { dir: idx_clone_strs(items[i].dir.clone()), name: items[i].name.clone(), abs_path: items[i].abs_path.clone() })
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn idx_is_inside(root: str, p: str) -> bool needs { std.sys.Fs } {
+    let r = match pt_real_existing(root) { .Some(v) => v, .None => return false }
+    let q = match pt_real_existing(p) { .Some(v) => v, .None => return false }
+    let rc = pt_components(r)
+    let qc = pt_components(q)
+    if qc.len() < rc.len() { return false }
+    let i: u64 = 0u64
+    while i < rc.len() {
+        if rc[i] != qc[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+fn idx_allowed_root(containment_root: str, host_roots: Vec<str>, p: str) -> Option<str> needs { std.sys.Fs } {
+    if idx_is_inside(containment_root.clone(), p.clone()) {
+        return .Some(containment_root.clone())
+    }
+    let i: u64 = 0u64
+    while i < host_roots.len() {
+        if idx_is_inside(host_roots[i].clone(), p.clone()) {
+            return .Some(host_roots[i].clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn idx_walk_visit(abs: str, rel: Vec<str>, parent: Vec<IdxRule>, contain: str, mut seen: Vec<str>, mut found: Vec<IdxFound>) needs { std.sys.Fs } {
+    let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { std.sys.Fs.list(abs.clone())? }
+    let entries = match listed {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    let mut_has_gitignore = false
+    let ei: u64 = 0u64
+    while ei < entries.len() {
+        if entries[ei].name == ".gitignore" && entries[ei].kind is .File {
+            mut_has_gitignore = true
+        }
+        ei = ei + 1u64
+    }
+    let rules: Vec<IdxRule> = if mut_has_gitignore {
+        let r = idx_read_rules(std.path.join(abs.clone(), ".gitignore"), idx_clone_strs(rel.clone()))
+        let concat: Vec<IdxRule> = idx_clone_rules(parent.clone())
+        let i: u64 = 0u64
+        while i < r.len() {
+            concat.push(r[i].clone())
+            i = i + 1u64
+        }
+        concat
+    } else {
+        idx_clone_rules(parent.clone())
+    }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        let kind = entries[i].kind
+        i = i + 1u64
+        if name == ".git" {
+            continue
+        }
+        let path = std.path.join(abs.clone(), name.clone())
+        let mut_is_dir = kind is .Dir
+        let mut_is_file = kind is .File
+        let mut_target = path.clone()
+        let mut_is_link = false
+        if kind is .Symlink {
+            mut_is_link = true
+            let resolved = match pt_real_existing(path.clone()) {
+                .Some(v) => v,
+                .None => continue,
+            }
+            if !idx_is_inside(contain.clone(), resolved.clone()) {
+                continue
+            }
+            match stat_follow(resolved.clone()) {
+                .Some(st) => {
+                    mut_is_dir = st.kind is .Dir
+                    mut_is_file = st.kind is .File
+                }
+                .None => continue,
+            }
+            let _ = std.mem.replace(mut mut_target, resolved)
+        }
+        let segs: Vec<str> = idx_clone_strs(rel.clone())
+        segs.push(name.clone())
+        if idx_ignored(rules.clone(), idx_clone_strs(segs.clone()), mut_is_dir) {
+            continue
+        }
+        if mut_is_file {
+            found.push(IdxFound { dir: idx_clone_strs(rel.clone()), name: name.clone(), abs_path: path.clone() })
+        } else if mut_is_dir {
+            let key = if mut_is_link {
+                mut_target.clone()
+            } else {
+                match pt_real_existing(path.clone()) { .Some(v) => v, .None => path.clone() }
+            }
+            if idx_vec_has(seen.clone(), key.clone()) {
+                continue
+            }
+            seen.push(key)
+            idx_walk_visit(path.clone(), idx_clone_strs(segs.clone()), rules.clone(), contain.clone(), mut seen, mut found)
+        }
+    }
+}
+
+pub fn idx_walk_dir(root: str, containment_root: str) -> Vec<IdxWalkFile> needs { std.sys.Fs } {
+    let real = match pt_real_resolve(root.clone()) { .Some(v) => v, .None => return [] }
+    if !idx_is_inside(containment_root.clone(), real.clone()) {
+        return []
+    }
+    let found: Vec<IdxFound> = []
+    let seen: Vec<str> = [real.clone()]
+    idx_walk_visit(real.clone(), [], [], containment_root, mut seen, mut found)
+    let sorted = idx_sort_found(found)
+    let out: Vec<IdxWalkFile> = []
+    let i: u64 = 0u64
+    while i < sorted.len() {
+        let f = sorted[i].clone()
+        let rel = if f.dir.len() == 0u64 {
+            f.name.clone()
+        } else {
+            let b = std.bytes.Bytes.new()
+            let j: u64 = 0u64
+            while j < f.dir.len() {
+                if j > 0u64 { b.push_byte('/') }
+                b.push_str(f.dir[j].clone())
+                j = j + 1u64
+            }
+            if b.len() > 0u64 { b.push_byte('/') }
+            b.push_str(f.name.clone())
+            b.to_str() ?? f.name.clone()
+        }
+        out.push(IdxWalkFile { abs_path: f.abs_path.clone(), rel_path: rel })
+        i = i + 1u64
+    }
+    out
+}
+
+fn idx_relative(from: str, to: str) -> str {
+    let fb = pt_components(std.path.normalize(from.clone()))
+    let tb = pt_components(std.path.normalize(to.clone()))
+    let mut_common = 0u64
+    while mut_common < fb.len() && mut_common < tb.len() && fb[mut_common] == tb[mut_common] {
+        mut_common = mut_common + 1u64
+    }
+    let parts: Vec<str> = []
+    let i: u64 = 0u64
+    while i < fb.len() - mut_common {
+        parts.push("..".clone())
+        i = i + 1u64
+    }
+    let j: u64 = mut_common
+    while j < tb.len() {
+        parts.push(tb[j].clone())
+        j = j + 1u64
+    }
+    if parts.len() == 0u64 {
+        return "".clone()
+    }
+    let b = std.bytes.Bytes.new()
+    let k: u64 = 0u64
+    while k < parts.len() {
+        if k > 0u64 { b.push_byte('/') }
+        b.push_str(parts[k].clone())
+        k = k + 1u64
+    }
+    b.to_str() ?? ""
+}
+
+fn idx_path_label(p: str) -> str {
+    if !p.contains("\\") {
+        return p.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    let bs = std.bytes.of_str(p)
+    let i: u64 = 0u64
+    while i < bs.len() {
+        if bs[i] == '\\' { out.push_byte('/') } else { out.push_byte(bs[i]) }
+        i = i + 1u64
+    }
+    out.to_str() ?? p.clone()
+}
+
+fn idx_join_label(base: str, rel: str) -> str {
+    if base == "" {
+        return rel.clone()
+    }
+    if rel == "" {
+        return base.clone()
+    }
+    "${base}/${rel}"
+}
+
+fn idx_kind_of_path(p: str) -> str {
+    let ext = pt_extname(p)
+    if std.text.eq_ignore_ascii_case(ext.clone(), ".md") {
+        "md".clone()
+    } else if std.text.eq_ignore_ascii_case(ext.clone(), ".html") || std.text.eq_ignore_ascii_case(ext, ".htm") {
+        "html".clone()
+    } else {
+        "text".clone()
+    }
+}
+
+fn idx_read_utf8(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = match pt_read_bytes(path.clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    // TextDecoder strips a leading UTF-8 BOM; byte counts and chunks are of the text after it.
+    let mut_start: u64 = 0u64
+    if bytes.len() >= 3u64 && bytes[0] == 0xEFu8 && bytes[1] == 0xBBu8 && bytes[2] == 0xBFu8 {
+        mut_start = 3u64
+    }
+    let res: Option<str> = try {
+        let s = std.text.from_utf8_slice(bytes.view_of()[mut_start..bytes.len()])?
+        .Some(s)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    res
+}
+
+fn idx_host_roots(meta_raw: str, params_raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let mb = std.bytes.of_str(meta_raw)
+    let mc = std.json.Cursor.new(mb.view_of())
+    match pt_jc_field(mc, "codex/sandbox-state-meta") {
+        .Some(state) => match pt_jc_field(state, "permissionProfile") {
+            .Some(profile) => match pt_jc_field(profile, "file_system") {
+                .Some(fs) => match pt_jc_field(fs, "entries") {
+                    .Some(entries) => {
+                        if pt_jc_is_arr(entries) {
+                            let mut_i = 0u64
+                            while pt_jc_at(entries, mut_i) is .Some(e) {
+                                match pt_jc_field(e, "access") {
+                                    .Some(acc) => match pt_jc_as_str(acc) {
+                                        .Some(av) => if av == "write" {
+                                            match pt_jc_field(e, "path") {
+                                                .Some(pobj) => {
+                                                    let tp: Option<str> = match pt_jc_field(pobj, "type") {
+                                                        .Some(v) => pt_jc_as_str(v),
+                                                        .None => .None,
+                                                    }
+                                                    let pp: Option<str> = match pt_jc_field(pobj, "path") {
+                                                        .Some(v) => pt_jc_as_str(v),
+                                                        .None => .None,
+                                                    }
+                                                    match tp {
+                                                        .Some(tv) => if tv == "path" {
+                                                            match pp {
+                                                                .Some(pv) => if pv != "" { out.push(pv) },
+                                                                .None => {}
+                                                            }
+                                                        },
+                                                        .None => {}
+                                                    }
+                                                },
+                                                .None => {}
+                                            }
+                                        },
+                                        .None => {}
+                                    },
+                                    .None => {}
+                                }
+                                mut_i = mut_i + 1u64
+                            }
+                        }
+                    },
+                    .None => {}
+                },
+                .None => {}
+            },
+            .None => {}
+        },
+        .None => {}
+    }
+    // Claude Code MRTR roots arrive in params.inputResponses.roots.roots.
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    match pt_jc_field(pc, "inputResponses") {
+        .Some(responses) => match pt_jc_field(responses, "roots") {
+            .Some(rootsResp) => match pt_jc_field(rootsResp, "roots") {
+                .Some(arr) => {
+                    if pt_jc_is_arr(arr) {
+                        let i: u64 = 0u64
+                        while pt_jc_at(arr, i) is .Some(item) {
+                            match pt_jc_field(item, "uri") {
+                                .Some(u) => match pt_jc_as_str(u) {
+                                    .Some(uri) => match idx_file_url_to_path(uri) {
+                                        .Some(fs_path) => out.push(fs_path),
+                                        .None => {}
+                                    },
+                                    .None => {}
+                                },
+                                .None => {}
+                            }
+                            i = i + 1u64
+                        }
+                    }
+                },
+                .None => {}
+            },
+            .None => {}
+        },
+        .None => {}
+    }
+    out
+}
+
+fn idx_outside_line(path: str, root: str) -> str {
+    "Path ${path} is outside the project and the folders added to this session. Fix: use a path inside ${root}, or add its folder to the session (Claude Code /add-dir, Codex --add-dir)."
+}
+
+fn idx_path_items(project: IdxProject, host_roots: Vec<str>, path_input: str, source_opt: Option<str>) -> Result<Vec<IdxPathItem>, IndexReply> needs { std.sys.Fs } {
+    let abs = pt_path_resolve(project.worktree.clone(), path_input.clone())
+    let allowed = match idx_allowed_root(project.containment_root.clone(), host_roots.clone(), abs.clone()) {
+        .Some(a) => a,
+        .None => {
+            // A missing path under an allowed root is a bad argument; anything else is outside.
+            let mut_dir = abs.clone()
+            while !pt_exists(mut_dir.clone()) && pt_dirname(mut_dir.clone()) != mut_dir {
+                mut_dir = pt_dirname(mut_dir).clone()
+            }
+            if mut_dir != abs && idx_allowed_root(project.containment_root.clone(), host_roots, mut_dir).is_some() {
+                return .Err(IndexReply { text: "Invalid argument path. Fix: pass an existing file or folder.".clone(), is_error: true, sandbox_bytes: 0i64, outside_root: false })
+            }
+            return .Err(IndexReply { text: idx_outside_line(path_input.clone(), project.containment_root.clone()), is_error: true, sandbox_bytes: 0i64, outside_root: true })
+        },
+    }
+    let base = idx_relative(project.worktree.clone(), abs.clone())
+    let stat = match stat_follow(abs.clone()) {
+        .Some(s) => s,
+        .None => return .Err(IndexReply { text: "Invalid argument path. Fix: pass an existing file or folder.".clone(), is_error: true, sandbox_bytes: 0i64, outside_root: false }),
+    }
+    let out: Vec<IdxPathItem> = []
+    if stat.kind is .Dir {
+        let walked = idx_walk_dir(abs.clone(), allowed)
+        let i: u64 = 0u64
+        while i < walked.len() {
+            let rel = walked[i].rel_path.clone()
+            let label = idx_path_label(idx_join_label(base.clone(), rel.clone()))
+            out.push(IdxPathItem { label, kind: idx_kind_of_path(rel.clone()), abs_path: walked[i].abs_path.clone(), file: .None })
+            i = i + 1u64
+        }
+        return .Ok(out)
+    }
+    let file = idx_path_label(if base == "" { path_input.clone() } else { base.clone() })
+    let label = match source_opt.clone() {
+        .Some(v) => v,
+        .None => file.clone(),
+    }
+    out.push(IdxPathItem {
+        label,
+        kind: idx_kind_of_path(abs.clone()),
+        abs_path: abs.clone(),
+        file: if source_opt.is_some() { .Some(file) } else { .None },
+    })
+    .Ok(out)
+}
+
+pub fn idx_ctx_index_path(
+    params_raw: str,
+    agent: str,
+    server_id: str,
+    project_res: IdxProjectResult,
+    session_id: str,
+    node: str,
+    store: u64,
+    path_input: str,
+    source_opt: Option<str>
+) -> IndexReply needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ShimSafe } {
+    let meta_raw = idx_meta_raw_of(params_raw.clone())
+    let turn = meta_turn(meta_raw.clone())
+    let call_id = meta_call_id(meta_raw.clone(), agent.clone())
+    if !project_res.ok {
+        return idx_error_reply(project_res.error_line.clone())
+    }
+    let project = project_res.project.clone()
+    let host_roots = idx_host_roots(meta_raw.clone(), params_raw.clone())
+    let items = match idx_path_items(IdxProject {
+        worktree: project.worktree.clone(),
+        common_dir: project.common_dir.clone(),
+        project_key: project.project_key.clone(),
+        config_dir: project.config_dir.clone(),
+        project_dir: project.project_dir.clone(),
+        db_path: project.db_path.clone(),
+        containment_root: project.containment_root.clone(),
+        agent: project.agent.clone(),
+    }, host_roots, path_input.clone(), source_opt.clone()) {
+        .Ok(v) => v,
+        .Err(reply) => return reply,
+    }
+    let raw_from = if items.len() == 1u64 {
+        items[0].label.clone()
+    } else {
+        idx_path_label(path_input.clone())
+    }
+    let from = idx_user_label(raw_from)
+    let got_file: Option<str> = if items.len() == 1u64 { items[0].file.clone() } else { .None }
+    // One helper process per call for every HTML file in a folder; a non-HTML path starts no node.
+    // HTML files are read up front for the helper and kept for their raw rows; every other file is
+    // read one at a time in the store loop below, so folder memory does not grow with file count.
+    let readables: Vec<Option<IdxReadable>> = []
+    let file_texts: Vec<Option<str>> = []
+    let html_pos: Vec<u64> = []
+    let html_texts: Vec<str> = []
+    let hpre: u64 = 0u64
+    while hpre < items.len() {
+        readables.push(.None)
+        if items[hpre].kind == "html" {
+            let read_opt = idx_read_utf8(items[hpre].abs_path.clone())
+            file_texts.push(match read_opt.clone() { .Some(v) => .Some(v), .None => .None })
+            match read_opt {
+                .Some(t) => {
+                    html_pos.push(hpre)
+                    html_texts.push(t)
+                },
+                .None => {}
+            }
+        } else {
+            file_texts.push(.None)
+        }
+        hpre = hpre + 1u64
+    }
+    if html_pos.len() > 0u64 {
+        let rb = std.bytes.Bytes.new()
+        rb.push_str("{\"op\":\"html\",\"items\":[")
+        let hj: u64 = 0u64
+        while hj < html_texts.len() {
+            if hj > 0u64 { rb.push_byte(',') }
+            rb.push_str("{\"html\":")
+            rb.push_str(quote_json(html_texts[hj].clone()))
+            rb.push_str("}")
+            hj = hj + 1u64
+        }
+        rb.push_str("]}")
+        let req = rb.to_str() ?? ""
+        match idx_helper_call(node, req) {
+            .Some(out) => {
+                let hb = std.bytes.of_str(out.clone())
+                let hc = std.json.Cursor.new(hb.view_of())
+                match pt_jc_field(hc, "items") {
+                    .Some(arr) => {
+                        let hj2: u64 = 0u64
+                        while hj2 < html_pos.len() {
+                            match pt_jc_at(arr, hj2) {
+                                .Some(el) => match idx_readable_from_result(el) {
+                                    .Some(rd) => {
+                                        readables[html_pos[hj2]] = .Some(IdxReadable { text: rd.text.clone(), words: rd.words, sparse: rd.sparse })
+                                    },
+                                    .None => {}
+                                },
+                                .None => {}
+                            }
+                            hj2 = hj2 + 1u64
+                        }
+                    },
+                    .None => {}
+                }
+            },
+            .None => {}
+        }
+    }
+    let sources: i64 = 0i64
+    let chunks: i64 = 0i64
+    let total_bytes: i64 = 0i64
+    let last_id: i64 = 0i64
+    let notes: Vec<str> = []
+    let i: u64 = 0u64
+    while i < items.len() {
+        let item_label = items[i].label.clone()
+        let item_kind = items[i].kind.clone()
+        let text = if item_kind == "html" {
+            match file_texts[i].clone() {
+                .Some(v) => v,
+                .None => {
+                    i = i + 1u64
+                    continue
+                },
+            }
+        } else {
+            match idx_read_utf8(items[i].abs_path.clone()) {
+                .Some(v) => v,
+                .None => {
+                    i = i + 1u64
+                    continue
+                },
+            }
+        };
+        total_bytes = total_bytes + idx_utf8_len(text.clone())
+        let label = idx_user_label(item_label)
+        if item_kind == "html" {
+            let opt_rd: Option<IdxReadable> = match readables[i] {
+                .Some(rd) => .Some(IdxReadable { text: rd.text.clone(), words: rd.words, sparse: rd.sparse }),
+                .None => .None,
+            }
+            match opt_rd {
+                .Some(rd) => {
+                    let raw_label = "${label} (raw)"
+                    let raw = match store_text(store, session_id.clone(), project.worktree.clone(), project.agent.clone(), "path", raw_label.clone(), idx_now_ms(), text.clone(), "text".clone()) {
+                        .Ok(v) => v,
+                        .Err(e) => return idx_error_reply(idx_store_error_line(e)),
+                    }
+                    notes.push(idx_raw_note(raw_label, raw.chunks))
+                    last_id = raw.source_id
+                    if rd.words == 0i64 || rd.sparse {
+                        notes = idx_unshift_note(notes, idx_sparse_note(label.clone()))
+                    } else {
+                        let stored = match store_text(store, session_id.clone(), project.worktree.clone(), project.agent.clone(), "path", label.clone(), idx_now_ms(), rd.text.clone(), "md".clone()) {
+                            .Ok(v) => v,
+                            .Err(e) => return idx_error_reply(idx_store_error_line(e)),
+                        }
+                        chunks = chunks + stored.chunks
+                        last_id = stored.source_id
+                        sources = sources + 1i64
+                    }
+                },
+                .None => {
+                    let stored = match store_text(store, session_id.clone(), project.worktree.clone(), project.agent.clone(), "path", label.clone(), idx_now_ms(), text.clone(), item_kind.clone()) {
+                        .Ok(v) => v,
+                        .Err(e) => return idx_error_reply(idx_store_error_line(e)),
+                    }
+                    chunks = chunks + stored.chunks
+                    last_id = stored.source_id
+                    sources = sources + 1i64
+                },
+            }
+        } else {
+            let stored = match store_text(store, session_id.clone(), project.worktree.clone(), project.agent.clone(), "path", label, idx_now_ms(), text, item_kind) {
+                .Ok(v) => v,
+                .Err(e) => return idx_error_reply(idx_store_error_line(e)),
+            }
+            chunks = chunks + stored.chunks
+            last_id = stored.source_id
+            sources = sources + 1i64
+        }
+        i = i + 1u64
+    }
+    let head = "Indexed ${sources} source(s), ${chunks} chunk(s) from "
+    let first = if sources == 1i64 && last_id > 0i64 {
+        let handle = idx_source_handle(last_id)
+        let suffix = match got_file.clone() {
+            .Some(f) => " (file: ${f})",
+            .None => "",
+        }
+        "${head}${handle}. ${idx_indexed_label_line(from.clone(), last_id)}${suffix}"
+    } else {
+        "${head}${idx_shown_label(from.clone(), .None)}."
+    }
+    let text = idx_cap_bytes(idx_join_first_notes(first, notes), IDX_OUTPUT_CAP)
+    let row = JournalRow {
+        session_id: session_id.clone(),
+        worktree: project.worktree.clone(),
+        agent: project.agent.clone(),
+        kind: "index".clone(),
+        tool: "ctx_index".clone(),
+        key: .Some(from.clone()),
+        path: .Some(match got_file.clone() { .Some(f) => f, .None => from.clone() }),
+        ok: 1i64,
+        bytes: total_bytes,
+        body: text.clone(),
+        turn,
+        sandbox_bytes: total_bytes,
+        returned_bytes: idx_utf8_len(text.clone()),
+        created_ms: idx_now_ms(),
+        call_id,
+    }
+    match store_append_call(store, row) {
+        .Ok(_) => {}
+        .Err(e) => return idx_error_reply(idx_store_error_line(e)),
+    }
+    IndexReply { text: text.clone(), is_error: false, sandbox_bytes: total_bytes, outside_root: false }
+}

@@ -5,8 +5,8 @@ and keep the rest. These paths are for this machine.)
 [mcp_servers.context-mode]
 omit_tools_from = ["deferred"]
 default_tools_approval_mode = "approve"
-command = "<NODE>"
-args = ["<PKG>/server.mjs", "--agent", "codex"]
+command = "<PKG>/hook"
+args = ["server", "--agent", "codex", "--node", "<NODE>"]
 
 [hooks.state."<HOME>/.codex/hooks.json:session_start:0:0"]
 trusted_hash = "sha256:<HASH>"

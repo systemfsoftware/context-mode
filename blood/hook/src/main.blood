@@ -1,8 +1,11 @@
 namespace context_mode_hook
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, Shim } {
+    provide { std.sys.Host, Shim, ShimSafe, std.tasks.PoolTasks, Sqlite } {
         let argv = std.os.args()
+        if argv.len() > 0 && argv[0].clone() == "server" {
+            return server_main(argv.slice(1u64, argv.len()))
+        }
         let args = parse_args(argv)
         if !known_agent(args.agent) {
             let quoted = std.json.encode<str>(args.agent)
@@ -17,9 +20,6 @@ pub fn main() -> u8 {
         }
         let bytes: [u8] = data.view_of()
         let root = valid_json_root(bytes)
-        if is_codex_stop(args.agent, root) {
-            return 0u8
-        }
         forward(args, bytes, root)
     }
 }

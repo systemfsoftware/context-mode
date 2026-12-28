@@ -178,6 +178,11 @@ const MIGRATIONS: ReadonlyArray<{ version: number; sql: string }> = [
   { version: 9, sql: DDL_V9 },
 ];
 
+function currentVersion(db: DatabaseSync): number {
+  const row = db.prepare("PRAGMA user_version").get() as { user_version: number };
+  return row.user_version;
+}
+
 export function applyMigrations(db: DatabaseSync, fromVersion: number): void {
   if (fromVersion === SCHEMA_VERSION) return;
   if (fromVersion > SCHEMA_VERSION) {
@@ -186,8 +191,12 @@ export function applyMigrations(db: DatabaseSync, fromVersion: number): void {
   db.exec(PRAGMAS);
   db.exec("BEGIN IMMEDIATE");
   try {
+    const locked = currentVersion(db);
+    if (locked > SCHEMA_VERSION) {
+      throw new CtxError("SCHEMA_STALE", { found: locked, want: SCHEMA_VERSION });
+    }
     for (const step of MIGRATIONS) {
-      if (step.version > fromVersion) db.exec(step.sql);
+      if (step.version > locked) db.exec(step.sql);
     }
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
     db.exec("COMMIT");

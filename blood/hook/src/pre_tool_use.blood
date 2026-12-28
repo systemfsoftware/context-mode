@@ -956,16 +956,15 @@ fn ptu_project_dir(agent: str, ev_cwd: str) -> str needs { std.sys.Env, std.sys.
     ev_cwd.clone()
 }
 
-fn ptu_fault(agent: str, root: std.json.Cursor, stage: str, label: str, message: str, line: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+fn ptu_fault_answer(agent: str, root: std.json.Cursor, stage: str, label: str, message: str, line: str) -> Answer needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let _logged = log_hook_error(HookLog { agent: agent.clone(), stage: stage.clone(), label: label.clone(), message: message.clone() })
-    std.sys.Stdio.eprintln(line)
     let raw_opt: Option<std.json.Cursor> = Option.Some(root)
     let ans = failure_answer(agent, raw_opt, label)
-    emit_answer(ans)
-    ans.exit_code
+    Answer { stdout: ans.stdout, stderr: line.clone(), exit_code: ans.exit_code }
 }
 
-pub fn ptu_handle(agent: str, root: std.json.Cursor) -> Option<u8> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+/// The PreToolUse decision returned as data for the server hook method and the hook command.
+pub fn ptu_answer(agent: str, root: std.json.Cursor) -> Option<Answer> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if !ptu_supported(agent) {
         return Option.None
     }
@@ -977,7 +976,7 @@ pub fn ptu_handle(agent: str, root: std.json.Cursor) -> Option<u8> needs { std.s
         .Ok(v) => v,
         .Err { label, message } => {
             let line = std.text.concat("hooks: decode failed: ", message.clone())
-            return Option.Some(ptu_fault(agent, root, "decode", label, message, line))
+            return Option.Some(ptu_fault_answer(agent, root, "decode", label, message, line))
         },
     }
     let project = match resolve_project(agent, ev.cwd.clone()) {
@@ -986,24 +985,23 @@ pub fn ptu_handle(agent: str, root: std.json.Cursor) -> Option<u8> needs { std.s
             let kind = ptu_project_source(agent)
             let message = std.text.concat(std.text.concat("Project source ", kind), " is missing. Fix: run ctx_doctor.")
             let line = std.text.concat("hooks: no project: NO_PROJECT ", message.clone())
-            return Option.Some(ptu_fault(agent, root, "project", "NO_PROJECT", message, line))
+            return Option.Some(ptu_fault_answer(agent, root, "project", "NO_PROJECT", message, line))
         },
         .NoGitDir => {
             let dir = ptu_project_dir(agent, ev.cwd.clone())
             let message = std.text.concat(std.text.concat("No git repository at ", dir), ". Fix: run context-mode inside a git repository.")
             let line = std.text.concat("hooks: no project: NO_GIT_DIR ", message.clone())
-            return Option.Some(ptu_fault(agent, root, "project", "NO_GIT_DIR", message, line))
+            return Option.Some(ptu_fault_answer(agent, root, "project", "NO_GIT_DIR", message, line))
         },
         .Error => {
             let message = "project resolution failed"
             let line = std.text.concat("hooks: no project: ERROR ", message)
-            return Option.Some(ptu_fault(agent, root, "project", "Error", message, line))
+            return Option.Some(ptu_fault_answer(agent, root, "project", "Error", message, line))
         },
     }
     let rules = read_user_rules(project.worktree.clone(), agent)
     let decision0 = pd_decide(agent, ev.cwd.clone(), ev.canonical.clone(), ev.input.clone(), rules, project.clone(), ev.agent_id.clone())
     let decision = ptu_adjust_subagent(agent, ev, project, decision0, rules)
-    let ans = ptu_encode(agent, decision)
-    emit_answer(ans)
-    Option.Some(ans.exit_code)
+    Option.Some(ptu_encode(agent, decision))
 }
+

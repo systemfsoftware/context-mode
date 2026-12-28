@@ -7,7 +7,7 @@ import { z } from "zod/v4";
 import {
   CANCELLED_LINE, ECHO_MAX_BYTES, EXEC_TIMEOUT_MS, INDEX_WRITE_CHUNK, OUTPUT_CAP, RETENTION_SIZE_CAP_BYTES, SEARCH_PAGE_SIZE,
 } from "../contracts/constants.ts";
-import { CtxError, formatError } from "../contracts/errors.ts";
+import { CtxError, formatError, unknownField } from "../contracts/errors.ts";
 import type { BatchInput, Chunk, DbHandle, ToolContext, ToolReply } from "../contracts/types.ts";
 import { chunkText } from "../index/chunk.ts";
 import { canonicalKey } from "../journal/append.ts";
@@ -17,7 +17,6 @@ import { findRuntime, noRuntimeError } from "../sandbox/runtimes.ts";
 import { runProcess } from "../sandbox/spawn.ts";
 import { closeDb, openDb } from "../store/db.ts";
 import { ftsInsert, ftsQuery, nextLabelSerial } from "../store/fts.ts";
-import { unknownField } from "./search.ts";
 
 export type { BatchInput } from "../contracts/types.ts";
 

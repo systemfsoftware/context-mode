@@ -7,6 +7,8 @@
 // so this file cannot import the real constant. See
 // docs/architecture/modules/DEVIATIONS.md D-M0-4.
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import path from "node:path";
 
 const CLOSE_TIMEOUT_MS = 2000;
 
@@ -30,7 +32,10 @@ function childEnv(env) {
 }
 
 export function spawnBundle(bundlePath, env, args = [], opts = {}) {
-  const child = spawn(process.execPath, [bundlePath, ...args], {
+  // The native server front is the only program a host starts; a missing binary fails the case.
+  const native = path.join(path.dirname(bundlePath), "hook");
+  if (!existsSync(native)) throw new Error(`mcp-client: native server binary missing: ${native}`);
+  const child = spawn(native, ["server", ...args], {
     stdio: ["pipe", "pipe", "pipe"],
     env: childEnv(env),
     ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }),

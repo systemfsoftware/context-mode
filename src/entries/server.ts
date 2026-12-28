@@ -24,6 +24,7 @@ import { closeDb, openDb } from "../core/store/db.ts";
 import { removeOwnerPid, writeOwnerPid } from "../core/store/owners.ts";
 import { z } from "zod/v4";
 import { TOOLS, checkCall, type RegisteredTool } from "../core/tools/registry.ts";
+import { handleHook } from "../core/hooks/dispatch.ts";
 import { INSTRUCTIONS } from "../prompt/_generated.ts";
 import { isEntry } from "./is-entry.ts";
 
@@ -258,7 +259,9 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
   const serverId = randomUUID(); // 00 Assumption A8: process-local, generated once
   const degraded = await isDegraded();
   // §5 step 3: degraded mode serves ctx_doctor only (PRD §13).
-  const tools = degraded ? TOOLS.filter((t) => t.name === "ctx_doctor") : TOOLS;
+  // ctx_index is served by the native binary's MCP server; this bundle keeps it for the in-process
+  // host entries (OpenCode, Pi, OMP) only, not on its own MCP surface.
+  const tools = degraded ? TOOLS.filter((t) => t.name === "ctx_doctor") : TOOLS.filter((t) => t.name !== "ctx_index");
 
   // The server's own DB handles, one per project it has written to, opened on the first call for
   // that project (§5 step 6, 00 §5.1 step 5) and closed at shutdown (§5 step 9a). These hold
@@ -413,6 +416,7 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
 
   // §5 step 4. One factory serves both eras through the SDK's own negotiation: initialize (2025-xx)
   // and server/discover (2026-07-28) answer from the same INSTRUCTIONS bytes (ADR-0007 d3, GS9).
+  const HOOK_RESULT = z.object({ stdout: z.string(), exitCode: z.number() });
   function createServer(): McpServer {
     const server = new McpServer(
       { name: SERVER_KEY, version: "dev" }, // DEVIATIONS: no version constant in contracts yet
@@ -438,6 +442,13 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
         dispatch(server, tool),
       );
     }
+    // Hidden hook method for the in-process hosts: the native binary answers the events it owns and
+    // forwards the rest here, where dispatch.ts owns the remaining events.
+    server.server.setRequestHandler("hooks/event", { params: z.unknown(), result: HOOK_RESULT }, async (params) => {
+      const agent = resolveAgent(argv, env);
+      if (agent === undefined) return { stdout: "", exitCode: 0 };
+      return handleHook(agent, params, env);
+    });
     return server;
   }
 

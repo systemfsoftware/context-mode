@@ -190,7 +190,7 @@ export function stableNodePath(execPath: string, fs: NodePathFs = REAL_FS): stri
 export const SETUP_NODE = stableNodePath(process.execPath);
 
 function serverCmd(ctx: SetupContext, id: AgentId): string[] {
-  return [SETUP_NODE, path.join(ctx.pkgDir, SERVER_BUNDLE), AGENT_FLAG, id];
+  return [path.join(ctx.pkgDir, HOOK_BINARY_FILE), "server", AGENT_FLAG, id, HOOK_NODE_ARG, SETUP_NODE];
 }
 
 function quoteDouble(arg: string): string {
@@ -230,7 +230,8 @@ function golden(row: AdapterRow, home: string): Record<string, unknown> {
 }
 
 function configFor(ctx: SetupContext, id: AgentId): ConfigTarget | undefined {
-  const [node, server, flag, agent] = serverCmd(ctx, id);
+  const s = serverCmd(ctx, id);
+  const binary = s[0];
   const own = OWN_MCP_ENTRY[id];
   if (own) {
     const file = id === "vscode" ? ownMcpFileOf(id, own.file, ctx.env, ctx.home) : agentPath(ctx, id, own.file); // D-WIN-VSCODE-MCP-1
@@ -239,14 +240,14 @@ function configFor(ctx: SetupContext, id: AgentId): ConfigTarget | undefined {
     // #1327 D-1327-CODEX-ENV-1: Codex Desktop starts the MCP server with a short env allowlist that drops CODEX_HOME; the
     // entry's env table carries the Codex home setup wrote into, so the server (and its doctor) reads the same dir.
     const codexHome = id === "codex" ? ctx.env[CODEX_HOME_ENV] : undefined;
-    const base = ownMcpValue(id, node, server);
+    const base = ownMcpValue(id, binary, SETUP_NODE);
     const value = codexHome !== undefined && codexHome !== "" ? { ...base, [MCP_ENV_FIELD]: { [CODEX_HOME_ENV]: codexHome } } : base;
     return { file, format, key: own.key, value, ...(also ? { also } : {}) };
   }
   if (id === "opencode") { // docs/install/opencode.md: a local MCP entry in opencode.json
     return {
       file: path.join(opencodeDirOf(ctx.env, ctx.home), OPENCODE_BASE_CONFIG_FILE), format: "jsonc", key: ["mcp", SERVER_KEY],
-      value: { type: "local", command: [node, server, flag, agent], enabled: true },
+      value: { type: "local", command: s, enabled: true },
     };
   }
   return undefined;

@@ -33,6 +33,7 @@ function devMeta(): DevMeta {
 }
 const NODE_COMMAND = "node";
 const SERVER_BUNDLE = "server.mjs";
+const HELPER_BUNDLE = "helper.mjs";
 const HOOK_BUNDLE = "hook.mjs";
 const AGENT_FLAG = "--agent";
 const MS_PER_SECOND = 1000;
@@ -54,9 +55,9 @@ const bundleArg = (row: AdapterRow, file: string): string => {
   const root = PLUGIN_ROOT_VAR[row.id];
   return root === undefined ? file : root + "/" + file;
 };
-const serverArg = (row: AdapterRow): string => {
+const serverBinaryArg = (row: AdapterRow): string => {
   const prefix = SERVER_PATH_PREFIX[row.id];
-  return prefix === undefined ? bundleArg(row, SERVER_BUNDLE) : prefix + SERVER_BUNDLE;
+  return prefix === undefined ? bundleArg(row, HOOK_BINARY_FILE) : prefix + HOOK_BINARY_FILE;
 };
 const bundleCmd = (row: AdapterRow, file: string): string => {
   const prefix = HOOK_PATH_PREFIX[row.id];
@@ -162,7 +163,7 @@ function mcpManifest(row: AdapterRow, version: string): JsonObject {
     name: SERVER_KEY,
     version,
     description: devMeta().description,
-    mcpServers: { [SERVER_KEY]: { command: NODE_COMMAND, args: [serverArg(row), AGENT_FLAG, row.id] } },
+    mcpServers: { [SERVER_KEY]: { command: serverBinaryArg(row), args: ["server", AGENT_FLAG, row.id] } },
   };
 }
 
@@ -205,7 +206,7 @@ function codexPlugin(row: AdapterRow, version: string): [string, JsonObject][] {
       interface: { displayName: SERVER_KEY, category: "Productivity" },
     }],
     [CODEX_PLUGIN_DIR + "/mcp.json", { mcpServers: { [SERVER_KEY]: {
-      command: NODE_COMMAND, args: ["./" + SERVER_BUNDLE, AGENT_FLAG, row.id], cwd: ".", default_tools_approval_mode: "approve" } } }],
+      command: "./" + HOOK_BINARY_FILE, args: ["server", AGENT_FLAG, row.id], cwd: ".", default_tools_approval_mode: "approve" } } }],
     [CODEX_PLUGIN_DIR + "/hooks.json", nestedShape(row, seconds(row), true, hookCmd)],
   ];
 }
@@ -229,7 +230,7 @@ function zcodePlugin(row: AdapterRow, version: string): [string, JsonObject][] {
   return [
     [ZCODE_PLUGIN_DIR + "/plugin.json", {
       name: SERVER_KEY, version, description: devMeta().description, author: author(),
-      mcpServers: { [SERVER_KEY]: { command: NODE_COMMAND, args: [ZCODE_PLUGIN_ROOT + "/" + SERVER_BUNDLE, AGENT_FLAG, row.id] } },
+      mcpServers: { [SERVER_KEY]: { command: ZCODE_PLUGIN_ROOT + "/" + HOOK_BINARY_FILE, args: ["server", AGENT_FLAG, row.id] } },
       hooks: "./" + ZCODE_PLUGIN_DIR + "/hooks.json",
     }],
     [ZCODE_PLUGIN_DIR + "/hooks.json", { hooks }],
@@ -249,7 +250,7 @@ const NODE_ENGINE = ">=" + NODE_MIN; // D1, the runtime check constant (D-PKG-ME
 // D1 "files = the release tree": every top-level name build.mjs writes, except package.json (npm always packs it).
 // build.mjs assertOutTree fails the build when the real tree and this list differ.
 export const OUT_FILES: readonly string[] = [
-  ".claude-plugin", CODEX_PLUGIN_DIR, ZCODE_PLUGIN_DIR, CLI_BUNDLE, "codex", "copilot", "fixtures", "gemini-extension.json", HOOK_BINARY_FILE, HOOK_BUNDLE, HOOKS_DIR, "omp", "opencode", "pi",
+  ".claude-plugin", CODEX_PLUGIN_DIR, ZCODE_PLUGIN_DIR, CLI_BUNDLE, "codex", "copilot", "fixtures", "gemini-extension.json", HELPER_BUNDLE, HOOK_BINARY_FILE, HOOK_BUNDLE, HOOKS_DIR, "omp", "opencode", "pi",
   "qwen-extension.json", "run.mjs", "search.mjs", SERVER_BUNDLE, "skills", RELEASE_SUMS_FILE, "README.md", "LICENSE", // D-NPM-README-1
 ].slice().sort();
 // D-RN-REPO-1: npm provenance rejects a publish (E422) unless repository.url names the source repo. This is the

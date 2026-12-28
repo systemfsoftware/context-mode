@@ -1,11 +1,13 @@
 Package {
     name: "context_mode_hook"
     entry: "context_mode_hook.main"
-    caps: [.Fs, .Env, .Stdio, .Process, .Clock]
+    caps: [.Fs, .Env, .Stdio, .Process, .Clock, .Scheduler]
     ffi: Ffi {
         symbols: ["cm_*"]
         common: Link {
-            c_sources: ["src/host/shim.c"]
+            c_sources: ["src/host/shim.c", "src/host/sqlite.c"]
+            c_flags: ["-DSQLITE_ENABLE_FTS5", "-DSQLITE_THREADSAFE=2", "-DSQLITE_OMIT_LOAD_EXTENSION", "-w"]
         }
+        linux: Link { libs: ["m"] }
     }
 }

@@ -9,11 +9,13 @@ and keep the rest. These paths are for this machine.)
         "type": "stdio",
         "enabled": true,
         "timeoutMs": 600000,
-        "command": "<NODE>",
+        "command": "<PKG>/hook",
         "args": [
-          "<PKG>/server.mjs",
+          "server",
           "--agent",
-          "zcode"
+          "zcode",
+          "--node",
+          "<NODE>"
         ]
       }
     }

@@ -1,6 +1,6 @@
 Manual setup for copilot-cli. Run:
 
-copilot mcp add context-mode -- <NODE> <PKG>/server.mjs --agent copilot-cli
+copilot mcp add context-mode -- <PKG>/hook server --agent copilot-cli --node <NODE>
 
 Hooks: add the hook block from `context-mode setup --print copilot-cli --json` to <HOME>/.copilot/hooks/context-mode.json
 (keep your own entries).

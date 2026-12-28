@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { getStaticTOMLValue, parseTOML } from "toml-eslint-parser";
 import type { AST } from "toml-eslint-parser";
 import {
-  AGENT_ARG, HOST_CONFIG_TEXT_PATH, HOST_NODE_COMMAND, JSON_INDENT_UNIT, JSONC_EXT,
+  AGENT_ARG, HOOK_BINARY_FILE, HOST_CONFIG_TEXT_PATH, HOST_NODE_COMMAND, JSON_INDENT_UNIT, JSONC_EXT,
   MCP_ARGS_FIELD, MCP_COMMAND_FIELD, NPM_VERSION_SEP, OPENCODE_CONFIG_FILES, OPENCODE_GIT_SPEC, OPENCODE_NPM_LATEST,
   OPENCODE_NPM_SPEC_PREFIX, OPENCODE_PACKAGE_FIELD, OPENCODE_PLUGIN_KEY, OWN_MCP_ENTRY, PI_GIT_PACKAGE, PI_NPM_LATEST,
   PI_PACKAGE_SOURCE_KEY, PI_PACKAGES_KEY, SERVER_ENTRY_FILE, TOML_EXT, V1_PATH_SEPS, V1_PI_PACKAGE,
@@ -434,9 +434,30 @@ function setText(agent: AgentId, path: string, text: string, format: HostConfigF
 
 interface OwnTarget { key: KeyPath; next(current: unknown): unknown; }
 
-// The bundle dir of the running server: the same anchor hook dispatch uses (D-M3-arch-3, D-M5-O1-4).
-function serverScript(): string {
-  return join(dirname(process.argv[1] ?? ""), SERVER_ENTRY_FILE);
+// The hook binary beside the running server bundle: the same anchor hook dispatch uses (D-M3-arch-3, D-M5-O1-4).
+function serverBinary(): string {
+  return join(dirname(process.argv[1] ?? ""), HOOK_BINARY_FILE);
+}
+
+/** D-DOC-RT-1: true when `command` runs the native hook binary. */
+export function isHookBinaryCommand(command: unknown): command is string {
+  if (typeof command !== "string") return false;
+  let at = -1;
+  for (const sep of V1_PATH_SEPS) at = Math.max(at, command.lastIndexOf(sep));
+  const exe = command.slice(at + 1).toLowerCase();
+  return exe === HOOK_BINARY_FILE || exe === HOOK_BINARY_FILE + EXE_SUFFIX;
+}
+
+/** D-DOC-RT-1: the ONE shape of an agent's MCP server entry. Setup writes it with the package's native
+ *  binary; ctx_upgrade writes it with the running binary; doctor D3 compares against it. */
+export function ownMcpValue(agent: AgentId, binary: string, node?: string): Record<string, unknown> | undefined {
+  const mcp = OWN_MCP_ENTRY[agent];
+  if (mcp === undefined) return undefined;
+  // D-VSCODE-ROOTS-1: the user mcp.json has no folder scope, so VS Code cannot expand ${workspaceFolder} there; the
+  // vscode server reads the workspace from MCP roots/list instead, and the entry carries no workspace arg.
+  const args = ["server", AGENT_ARG, agent];
+  if (node !== undefined) args.push("--node", node);
+  return { ...mcp.fields, [MCP_COMMAND_FIELD]: binary, [MCP_ARGS_FIELD]: args };
 }
 
 /** D-DOC-RT-1: true when `command` runs node: its last path segment is `node` or `node.exe` (any case on Windows). */
@@ -446,16 +467,6 @@ export function isNodeCommand(command: unknown): command is string {
   for (const sep of V1_PATH_SEPS) at = Math.max(at, command.lastIndexOf(sep));
   const exe = command.slice(at + 1).toLowerCase();
   return exe === HOST_NODE_COMMAND || exe === HOST_NODE_COMMAND + EXE_SUFFIX;
-}
-
-/** D-DOC-RT-1: the ONE shape of an agent's MCP server entry. Setup writes it with the node it runs and the package
- *  server bundle; ctx_upgrade writes it with bare `node` and the running bundle; doctor D3 compares against it. */
-export function ownMcpValue(agent: AgentId, node: string, server: string): Record<string, unknown> | undefined {
-  const mcp = OWN_MCP_ENTRY[agent];
-  if (mcp === undefined) return undefined;
-  // D-VSCODE-ROOTS-1: the user mcp.json has no folder scope, so VS Code cannot expand ${workspaceFolder} there; the
-  // vscode server reads the workspace from MCP roots/list instead, and the entry carries no workspace arg.
-  return { ...mcp.fields, [MCP_COMMAND_FIELD]: node, [MCP_ARGS_FIELD]: [server, AGENT_ARG, agent] };
 }
 
 /** What doctor D3 accepts beyond the exact ctx_upgrade form: the entry setup wrote (D-DOC-RT-1). */
@@ -500,8 +511,11 @@ function ownTargets(agent: AgentId, accept: OwnAccept): OwnTarget[] {
       key: mcp.key,
       next(current) {
         const keep = isPlainObject(current) ? current : {};
-        const node = accept.nodePath === true && isNodeCommand(keep[MCP_COMMAND_FIELD]) ? keep[MCP_COMMAND_FIELD] : HOST_NODE_COMMAND;
-        return { ...keep, ...ownMcpValue(agent, node, serverScript()) };
+        const binary = accept.nodePath === true && isHookBinaryCommand(keep[MCP_COMMAND_FIELD]) ? keep[MCP_COMMAND_FIELD] : serverBinary();
+        const args = Array.isArray(keep[MCP_ARGS_FIELD]) ? keep[MCP_ARGS_FIELD] as unknown[] : [];
+        const ni = args.indexOf("--node");
+        const node = ni >= 0 && typeof args[ni + 1] === "string" ? args[ni + 1] as string : undefined;
+        return { ...keep, ...ownMcpValue(agent, binary, node) };
       },
     }, ...(mcp.also ?? []).map(([key, value]): OwnTarget => ({ key, next: () => value }))];
   }

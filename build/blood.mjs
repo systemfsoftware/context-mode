@@ -94,8 +94,8 @@ export async function buildHookBinary(outDir, options = {}) {
   });
   if (r.error) throw new Error(`Blood hook build failed: ${r.error.message}`);
   if (r.status !== 0) {
-    const text = `${r.stderr ?? ""}\n${r.stdout ?? ""}`.trim().split("\n").filter(Boolean);
-    throw new Error(`Blood hook build failed${text.length ? ": " + text[text.length - 1] : ""}`);
+    const text = `${r.stderr ?? ""}\n${r.stdout ?? ""}`.trim();
+    throw new Error(`Blood hook build failed${text ? ":\n" + text : ""}`);
   }
   if (!existsSync(outFile)) throw new Error(`Blood hook build wrote no binary at ${outFile}`);
   chmodSync(outFile, 0o755);

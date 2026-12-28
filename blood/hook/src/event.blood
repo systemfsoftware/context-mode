@@ -119,15 +119,3 @@ pub fn valid_json_root(bytes: [u8]) -> Option<std.json.Cursor> {
     }
 }
 
-pub fn is_codex_stop(agent: str, root: Option<std.json.Cursor>) -> bool {
-    if agent != "codex" {
-        return false
-    }
-    match root {
-        .None => false,
-        .Some(c) => match field_str(c, "hook_event_name") {
-            .Some(v) => v == "Stop",
-            .None => false,
-        },
-    }
-}
