@@ -49,6 +49,10 @@ const ERR_DB_GONE: i64 = 1i64
 const ERR_DB_CORRUPT: i64 = 2i64
 const ERR_SCHEMA_STALE: i64 = 3i64
 const ERR_IO: i64 = 4i64
+const MS_PER_DAY: i64 = 86_400_000i64
+const RETENTION_IDLE_DAYS: i64 = 30i64
+const RETENTION_SIZE_CAP_BYTES: i64 = 524288000i64
+const PROJECT_DEAD_IDLE_DAYS: i64 = 14i64
 
 const PRAGMAS: str = r#"PRAGMA busy_timeout = 5000;
 PRAGMA journal_mode = WAL;
@@ -849,19 +853,247 @@ fn store_rmtree(path: str) needs { std.sys.Fs, Shim } {
     let _ = Shim.rmdir(b.view_of())
 }
 
-fn store_last_access(db: u64) -> i64 needs { Sqlite } {
-    let stmt = match db_prepare(db, "SELECT MAX(COALESCE((SELECT MAX(accessed_ts) FROM sources), 0), COALESCE((SELECT MAX(created_at) FROM events), 0))") {
-        .Ok(s) => s,
-        .Err(_) => return 0i64,
-    }
-    let rc = Sqlite.step(stmt)
-    let value = if rc == SQLITE_ROW { Sqlite.column_int64(stmt, 0i32) } else { 0i64 }
-    let _ = Sqlite.finalize(stmt)
-    value
+struct CleanupUnit {
+    source_id: i64
+    bytes: i64
 }
 
-/// Delete whole projects with no live owner and no access for 14 days. Safe to run once per process.
-pub fn store_sweep_dead_projects(config_dir: str) needs { Sqlite, std.sys.Fs, std.sys.Clock, Shim } {
+struct CleanupSizeRow {
+    id: i64
+    bytes: i64
+}
+
+fn db_exec_int(db: u64, sql: str, value: i64) -> Result<i64, StoreError> needs { Sqlite } {
+    let stmt = db_prepare(db, sql)?
+    let brc = Sqlite.bind_int64(stmt, 1i32, value)
+    if brc != 0i32 {
+        let err = sqlite_error(db, brc)
+        stmt_finalize(stmt)
+        return .Err(err)
+    }
+    let rc = Sqlite.step(stmt)
+    if rc != SQLITE_DONE && rc != SQLITE_ROW {
+        let err = sqlite_error(db, rc)
+        stmt_finalize(stmt)
+        return .Err(err)
+    }
+    let changes = Sqlite.changes(db)
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(db, frc)) }
+    .Ok(changes)
+}
+
+fn cleanup_delete_source(db: u64, id: i64) -> Result<(), StoreError> needs { Sqlite } {
+    let _ = db_exec_int(db, "INSERT INTO chunks_tri(chunks_tri, rowid, body, title) SELECT 'delete', rowid, body, title FROM chunks WHERE source_id = ?1", id)?
+    let _ = db_exec_int(db, "DELETE FROM line_units WHERE source_id = ?1", id)?
+    let _ = db_exec_int(db, "UPDATE sources SET unit_lo = NULL, unit_hi = NULL WHERE id = ?1", id)?
+    let _ = db_exec_int(db, "DELETE FROM chunks WHERE source_id = ?1", id)?
+    let _ = db_exec_int(db, "DELETE FROM sources WHERE id = ?1", id)?
+    .Ok(())
+}
+
+fn cleanup_old_source_ids(db: u64, cutoff: i64) -> Result<Vec<i64>, StoreError> needs { Sqlite } {
+    let out: Vec<i64> = []
+    let stmt = db_prepare(db, "SELECT id FROM sources WHERE accessed_ts < ?1")?
+    let brc = Sqlite.bind_int64(stmt, 1i32, cutoff)
+    if brc != 0i32 {
+        let err = sqlite_error(db, brc)
+        stmt_finalize(stmt)
+        return .Err(err)
+    }
+    loop {
+        let rc = Sqlite.step(stmt)
+        if rc == SQLITE_ROW {
+            out.push(Sqlite.column_int64(stmt, 0i32))
+        } else if rc == SQLITE_DONE {
+            break
+        } else {
+            let err = sqlite_error(db, rc)
+            stmt_finalize(stmt)
+            return .Err(err)
+        }
+    }
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(db, frc)) }
+    .Ok(out)
+}
+
+fn cleanup_query_i64(db: u64, sql: str) -> Result<i64, StoreError> needs { Sqlite } {
+    let stmt = db_prepare(db, sql)?
+    let rc = Sqlite.step(stmt)
+    if rc != SQLITE_ROW {
+        let err = sqlite_error(db, rc)
+        stmt_finalize(stmt)
+        return .Err(err)
+    }
+    let value = Sqlite.column_int64(stmt, 0i32)
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(db, frc)) }
+    .Ok(value)
+}
+
+fn cleanup_unit_rows(db: u64) -> Result<Vec<CleanupUnit>, StoreError> needs { Sqlite } {
+    let out: Vec<CleanupUnit> = []
+    let stmt = db_prepare(db, "SELECT source_id, COALESCE(SUM(LENGTH(CAST(body AS BLOB))), 0) FROM line_units GROUP BY source_id")?
+    loop {
+        let rc = Sqlite.step(stmt)
+        if rc == SQLITE_ROW {
+            out.push(CleanupUnit { source_id: Sqlite.column_int64(stmt, 0i32), bytes: Sqlite.column_int64(stmt, 1i32) })
+        } else if rc == SQLITE_DONE {
+            break
+        } else {
+            let err = sqlite_error(db, rc)
+            stmt_finalize(stmt)
+            return .Err(err)
+        }
+    }
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(db, frc)) }
+    .Ok(out)
+}
+
+fn cleanup_size_rows(db: u64) -> Result<Vec<CleanupSizeRow>, StoreError> needs { Sqlite } {
+    let out: Vec<CleanupSizeRow> = []
+    let stmt = db_prepare(db, "SELECT id, bytes_total FROM sources ORDER BY accessed_ts ASC, id ASC")?
+    loop {
+        let rc = Sqlite.step(stmt)
+        if rc == SQLITE_ROW {
+            out.push(CleanupSizeRow { id: Sqlite.column_int64(stmt, 0i32), bytes: Sqlite.column_int64(stmt, 1i32) })
+        } else if rc == SQLITE_DONE {
+            break
+        } else {
+            let err = sqlite_error(db, rc)
+            stmt_finalize(stmt)
+            return .Err(err)
+        }
+    }
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(db, frc)) }
+    .Ok(out)
+}
+
+fn cleanup_project_tx(db: u64, config_dir: str, project_key: str, now_ms: i64) -> Result<i64, StoreError> needs { Sqlite, std.sys.Fs, Shim } {
+    if store_list_live_owners(config_dir, project_key).len() > 0u64 {
+        return .Ok(0i64)
+    }
+    let cutoff = now_ms - RETENTION_IDLE_DAYS * MS_PER_DAY
+    let old = cleanup_old_source_ids(db, cutoff)?
+    let deleted: i64 = 0i64
+    let oi: u64 = 0u64
+    while oi < old.len() {
+        cleanup_delete_source(db, old[oi])?
+        deleted = deleted + 1i64
+        oi = oi + 1u64
+    }
+    let total = cleanup_query_i64(db, "SELECT COALESCE(SUM(bytes_total), 0) FROM sources")?
+    let units = cleanup_unit_rows(db)?
+    let ui: u64 = 0u64
+    while ui < units.len() {
+        total = total + units[ui].bytes
+        ui = ui + 1u64
+    }
+    if total > RETENTION_SIZE_CAP_BYTES {
+        let rows = cleanup_size_rows(db)?
+        let ri: u64 = 0u64
+        while ri < rows.len() && total > RETENTION_SIZE_CAP_BYTES {
+            let row_id = rows[ri].id.clone()
+            let row_bytes = rows[ri].bytes.clone()
+            cleanup_delete_source(db, row_id)?
+            let unit_bytes: i64 = 0i64
+            let uk: u64 = 0u64
+            while uk < units.len() {
+                if units[uk].source_id == row_id {
+                    unit_bytes = unit_bytes + units[uk].bytes
+                }
+                uk = uk + 1u64
+            }
+            total = total - row_bytes - unit_bytes
+            deleted = deleted + 1i64
+            ri = ri + 1u64
+        }
+    }
+    .Ok(deleted)
+}
+
+/// Row-level retention and the 500 MB size cap inside one write transaction, skipped when another
+/// live server owns the project. Returns the number of deleted sources.
+pub fn store_cleanup_project(store: Shared<Mutex<u64>>, config_dir: str, project_key: str) -> Result<i64, StoreError> needs { Sqlite, std.sys.Fs, std.sys.Clock, Shim } {
+    let now_ms = std.time.wall_ns() / 1_000_000i64
+    store.with_mutex({ mut h =>
+        let db = h
+        match db_exec(db, "BEGIN IMMEDIATE") {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e),
+        }
+        let result = cleanup_project_tx(db, config_dir.clone(), project_key.clone(), now_ms)
+        match result {
+            .Ok(v) => match db_exec(db, "COMMIT") {
+                .Ok(_) => .Ok(v),
+                .Err(e) => {
+                    let _ = db_exec(db, "ROLLBACK")
+                    .Err(e)
+                }
+            },
+            .Err(e) => {
+                let _ = db_exec(db, "ROLLBACK")
+                .Err(e)
+            }
+        }
+    })
+}
+
+fn store_last_access(db: u64) -> Result<i64, StoreError> needs { Sqlite } {
+    let stmt = db_prepare(db, "SELECT MAX(COALESCE((SELECT MAX(accessed_ts) FROM sources), 0), COALESCE((SELECT MAX(created_at) FROM events), 0))")?
+    let rc = Sqlite.step(stmt)
+    if rc != SQLITE_ROW {
+        let err = sqlite_error(db, rc)
+        stmt_finalize(stmt)
+        return .Err(err)
+    }
+    let value = Sqlite.column_int64(stmt, 0i32)
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(db, frc)) }
+    .Ok(value)
+}
+
+fn sweep_one_tx(db: u64, config_dir: str, project_key: str, cutoff: i64) -> Result<bool, StoreError> needs { Sqlite, std.sys.Fs, Shim } {
+    if store_list_live_owners(config_dir, project_key).len() != 0u64 {
+        return .Ok(false)
+    }
+    let access = store_last_access(db)?
+    .Ok(access < cutoff)
+}
+
+fn sweep_one_project(db_path: str, config_dir: str, project_key: str, cutoff: i64) -> Result<bool, StoreError> needs { Sqlite, std.sys.Fs, std.sys.Clock, Shim } {
+    let st = open_store(db_path)?
+    let result = st.with_mutex({ mut h =>
+        let db = h
+        match db_exec(db, "BEGIN IMMEDIATE") {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e),
+        }
+        let inner = sweep_one_tx(db, config_dir.clone(), project_key.clone(), cutoff)
+        match inner {
+            .Ok(dead) => match db_exec(db, "COMMIT") {
+                .Ok(_) => .Ok(dead),
+                .Err(e) => {
+                    let _ = db_exec(db, "ROLLBACK")
+                    .Err(e)
+                }
+            },
+            .Err(e) => {
+                let _ = db_exec(db, "ROLLBACK")
+                .Err(e)
+            }
+        }
+    })
+    close_store(move st)
+    result
+}
+
+/// Delete whole projects with no live owner and no access for 14 days. Any open, prepare, step or
+/// busy error skips that project; the live-owner and age checks run inside BEGIN IMMEDIATE.
+pub fn store_sweep_dead_projects(config_dir: str) needs { Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Stdio, Shim } {
     let projects = std.path.join(config_dir.clone(), "projects")
     let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { std.sys.Fs.list(projects.clone())? }
     let entries = match listed {
@@ -869,25 +1101,22 @@ pub fn store_sweep_dead_projects(config_dir: str) needs { Sqlite, std.sys.Fs, st
         .Err(_) => return,
     }
     let now = std.time.wall_ns() / 1_000_000i64
-    let cutoff = now - 14i64 * 86_400_000i64
+    let cutoff = now - PROJECT_DEAD_IDLE_DAYS * MS_PER_DAY
     let i: u64 = 0u64
     while i < entries.len() {
         if entries[i].kind is .Dir {
             let key = entries[i].name.clone()
             let dir = std.path.join(projects.clone(), key.clone())
             let db_path = std.path.join(dir.clone(), "context.db")
-            if pt_exists(db_path.clone()) {
-                if store_list_live_owners(config_dir.clone(), key.clone()).len() == 0u64 {
-                    match open_store(db_path) {
-                        .Ok(st) => {
-                            let access = st.with_mutex({ h => store_last_access(h) })
-                            close_store(move st)
-                            if access < cutoff {
-                                store_rmtree(dir)
-                            }
-                        },
-                        .Err(_) => {}
+            match sweep_one_project(db_path, config_dir.clone(), key.clone(), cutoff) {
+                .Ok(dead) => {
+                    if dead {
+                        store_rmtree(dir)
                     }
+                },
+                .Err(e) => {
+                    let message = if e.message.len() > 0u64 { e.message.clone() } else { "store error".clone() }
+                    std.sys.Stdio.eprintln("context-mode: cleanup skipped project ${key}: ${message}")
                 }
             }
         }

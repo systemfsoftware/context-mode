@@ -453,7 +453,7 @@ pub fn idx_store_error_line(e: StoreError) -> str {
     else { idx_err_internal() }
 }
 
-pub fn idx_write_owner(config_dir: str, project_key: str, server_id: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Shim, Sqlite } {
+pub fn idx_write_owner(config_dir: str, project_key: str, server_id: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, Shim, Sqlite } {
     let dir = std.path.join(std.path.join(std.path.join(config_dir.clone(), "projects"), project_key), "owners")
     let owner_file = std.path.join(dir.clone(), "${server_id}.pid")
     let first = !pt_exists(owner_file.clone())
@@ -596,7 +596,7 @@ fn idx_journal_toolerr(
     call_id: Option<str>,
     store: Shared<Mutex<u64>>,
     store_paths: Vec<str>
-) -> IndexReply needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, Shim } {
+) -> IndexReply needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, Shim } {
     if !reply.is_error {
         return idx_reply_copy(reply)
     }
@@ -608,6 +608,10 @@ fn idx_journal_toolerr(
     match idx_ensure_store(store, mut journal_paths, project.db_path.clone()) {
         .Some(err) => return idx_error_reply(idx_store_error_line(err)),
         .None => {}
+    }
+    match store_cleanup_project(store, project.config_dir.clone(), project.project_key.clone()) {
+        .Ok(_) => {}
+        .Err(_) => return idx_error_reply(idx_err_internal()),
     }
     if !idx_write_owner(project.config_dir.clone(), project.project_key.clone(), server_id) {
         // owner write is part of opening the store; a failure is the internal line
@@ -802,7 +806,7 @@ pub fn idx_ctx_index_content(
     node: str,
     store: Shared<Mutex<u64>>,
     mut store_paths: Vec<str>
-) -> IndexReply needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, Shim } {
+) -> IndexReply needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, Shim } {
     let args_raw = idx_parse_args(params_raw.clone())
     let ab = std.bytes.of_str(args_raw.clone())
     let ac = std.json.Cursor.new(ab.view_of())
@@ -860,6 +864,10 @@ pub fn idx_ctx_index_content(
         .Some(err) => return idx_error_reply(idx_ensure_error_line(err)),
         .None => {}
     }
+    match store_cleanup_project(store, project.config_dir.clone(), project.project_key.clone()) {
+        .Ok(_) => {}
+        .Err(_) => return idx_error_reply(idx_err_internal()),
+    }
     if !idx_write_owner(project.config_dir.clone(), project.project_key.clone(), server_id.clone()) {
         return idx_error_reply(idx_err_internal())
     }
@@ -912,7 +920,7 @@ pub fn idx_ctx_index_url(
     store: Shared<Mutex<u64>>,
     mut store_paths: Vec<str>,
     url: str
-) -> IndexReply needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, Shim } {
+) -> IndexReply needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, Shim } {
     let meta_raw = idx_meta_raw_of(params_raw.clone())
     let session_id = session_id_of(meta_raw.clone(), agent.clone(), server_id.clone())
     let turn = meta_turn(meta_raw.clone())
@@ -970,6 +978,10 @@ pub fn idx_ctx_index_url(
     match idx_ensure_store(store, mut store_paths, project.db_path.clone()) {
         .Some(err) => return idx_error_reply(idx_ensure_error_line(err)),
         .None => {}
+    }
+    match store_cleanup_project(store, project.config_dir.clone(), project.project_key.clone()) {
+        .Ok(_) => {}
+        .Err(_) => return idx_error_reply(idx_err_internal()),
     }
     if !idx_write_owner(project.config_dir.clone(), project.project_key.clone(), server_id.clone()) {
         return idx_error_reply(idx_err_internal())
@@ -1708,7 +1720,7 @@ pub fn idx_ctx_index_path(
     mut store_paths: Vec<str>,
     path_input: str,
     source_opt: Option<str>
-) -> IndexReply needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, Shim } {
+) -> IndexReply needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, Shim } {
     let meta_raw = idx_meta_raw_of(params_raw.clone())
     let session_id = session_id_of(meta_raw.clone(), agent.clone(), server_id.clone())
     let turn = meta_turn(meta_raw.clone())
@@ -1798,6 +1810,10 @@ pub fn idx_ctx_index_path(
     match idx_ensure_store(store, mut store_paths, project.db_path.clone()) {
         .Some(err) => return idx_error_reply(idx_ensure_error_line(err)),
         .None => {}
+    }
+    match store_cleanup_project(store, project.config_dir.clone(), project.project_key.clone()) {
+        .Ok(_) => {}
+        .Err(_) => return idx_error_reply(idx_err_internal()),
     }
     if !idx_write_owner(project.config_dir.clone(), project.project_key.clone(), server_id.clone()) {
         return idx_error_reply(idx_err_internal())

@@ -200,16 +200,23 @@ fn inject_session_id(params_raw: str, sid: str) -> str {
 
 const CAPS_JSON: str = "{\"experimental\":{\"codex/sandbox-state-meta\":{}},\"tools\":{\"listChanged\":true}}"
 const SERVER_INFO_JSON: str = "{\"name\":\"context-mode\",\"version\":\"dev\"}"
-const SERVER_INFO_META_JSON: str = "{\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"context-mode\",\"version\":\"dev\"}}}"
+const SERVER_INFO_META_JSON: str = "\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"context-mode\",\"version\":\"dev\"}}"
 
-fn params_is_modern(params_raw: str) -> bool {
+fn params_meta_protocol(params_raw: str) -> Option<str> {
     let bytes = std.bytes.of_str(params_raw)
     let c = std.json.Cursor.new(bytes.view_of())
     match pt_jc_field(c, "_meta") {
         .Some(meta) => match pt_jc_field(meta, "io.modelcontextprotocol/protocolVersion") {
-            .Some(v) => pt_jc_as_str(v) is .Some(_),
-            .None => false,
+            .Some(v) => pt_jc_as_str(v),
+            .None => .None,
         },
+        .None => .None,
+    }
+}
+
+fn params_is_modern(params_raw: str) -> bool {
+    match params_meta_protocol(params_raw) {
+        .Some(_) => true,
         .None => false,
     }
 }
@@ -229,9 +236,14 @@ fn client_name_of(client_raw: str) -> str {
 fn handle_initialize(lock: Shared<Mutex<u64>>, id_raw: str, params_raw: str, mut state: Vec<str>) -> () needs { std.sys.Stdio } {
     let bytes = std.bytes.of_str(params_raw)
     let c = std.json.Cursor.new(bytes.view_of())
-    let proto = match str_field(c, "protocolVersion") {
+    let requested = match str_field(c, "protocolVersion") {
         .Some(v) => v,
         .None => "2024-11-05".clone(),
+    }
+    let proto = if requested == "2025-11-25" || requested == "2025-06-18" || requested == "2024-11-05" {
+        requested.clone()
+    } else {
+        "2025-11-25".clone()
     }
     let client_raw = match raw_field(c, "clientInfo") {
         .Some(v) => v,
@@ -246,7 +258,20 @@ fn handle_initialize(lock: Shared<Mutex<u64>>, id_raw: str, params_raw: str, mut
     write_json_line(lock, "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result}")
 }
 
-fn handle_server_discover(lock: Shared<Mutex<u64>>, id_raw: str) -> () needs { std.sys.Stdio } {
+fn handle_server_discover(lock: Shared<Mutex<u64>>, id_raw: str, params_raw: str) -> () needs { std.sys.Stdio } {
+    let requested = match params_meta_protocol(params_raw) {
+        .Some(v) => v,
+        .None => {
+            emit_error(lock, id_raw, -32601i64, "Method not found")
+            return
+        },
+    }
+    if requested != "2026-07-28" {
+        let message = "Unsupported protocol version: ${requested}"
+        let line = "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":-32022,\"message\":${quote_json(message)},\"data\":{\"requested\":${quote_json(requested)},\"supported\":[\"2026-07-28\"]}}}"
+        write_json_line(lock, line)
+        return
+    }
     let result = "{\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":${CAPS_JSON},\"instructions\":${quote_json(INSTRUCTIONS)},\"resultType\":\"complete\",\"ttlMs\":3600000,\"cacheScope\":\"public\",${SERVER_INFO_META_JSON}}"
     write_json_line(lock, "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result}")
 }
@@ -317,7 +342,7 @@ fn maybe_stop_for_marker(server_id: str) needs { std.sys.Env, std.sys.Fs, std.sy
 }
 
 fn is_hook_method(method: str) -> bool {
-    method == "hooks/event" || method == "hooks/call" || method == "hooks/run" || method == "hook" || method == "context-mode/hook"
+    method == "hooks/event"
 }
 
 fn hook_event_name(params_raw: str) -> str {
@@ -386,7 +411,11 @@ priv fn handle_request(lock: Shared<Mutex<u64>>, ctl: std.sync.Sink<str>, agent:
     }
     if msg.method == "ping" {
         if msg.has_id {
-            write_json_line(lock, "{\"jsonrpc\":\"2.0\",\"id\":${msg.id_raw},\"result\":{}}")
+            if params_is_modern(msg.params_raw.clone()) {
+                emit_error(lock, msg.id_raw, -32601i64, "Method not found")
+            } else {
+                write_json_line(lock, "{\"jsonrpc\":\"2.0\",\"id\":${msg.id_raw},\"result\":{}}")
+            }
         }
         return
     }
@@ -399,7 +428,7 @@ priv fn handle_request(lock: Shared<Mutex<u64>>, ctl: std.sync.Sink<str>, agent:
     }
     if msg.method == "server/discover" {
         if msg.has_id {
-            handle_server_discover(lock, msg.id_raw)
+            handle_server_discover(lock, msg.id_raw, msg.params_raw)
         }
         return
     }
