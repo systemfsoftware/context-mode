@@ -1,0 +1,12 @@
+namespace context_mode_hook
+
+/// Events the binary owns. None means the event still goes to the TypeScript hook handler.
+pub fn hook_answer(agent: str, root: std.json.Cursor) -> Option<Answer> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if agent == "codex" && first_string(root, EVENT_KEYS) == "Stop" {
+        return Option.Some(allow_answer())
+    }
+    match ptu_answer(agent, root) {
+        .Some(ans) => Option.Some(ans),
+        .None => Option.None,
+    }
+}

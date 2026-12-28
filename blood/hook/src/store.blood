@@ -1,6 +1,6 @@
 namespace context_mode_hook
 
-// SQLite 3.55.0 store shared by the native server. One handle lives in a process-wide Shared<Mutex<u64>>.
+// SQLite 3.55.0 store owned by the native index loop, one open handle per project store.
 // The C host is a generic SQLite binding only; schema, migrations, publish rules and every write live here.
 
 pub shareable extern service Sqlite {
@@ -28,7 +28,16 @@ pub shareable extern service Sqlite {
     fn errmsg(db: u64, mut out: [u8]) -> i64 = "cm_sqlite_errmsg"
 }
 
+pub enum StoreErrorKind {
+    DbGone,
+    DbCorrupt,
+    SchemaStale,
+    Io,
+    Sqlite,
+}
+
 pub struct StoreError {
+    pub kind: StoreErrorKind
     pub code: i64
     pub message: str
     pub found: i64 = 0
@@ -40,15 +49,11 @@ pub struct StoreChunk {
     pub title: str
 }
 
-const SCHEMA_VERSION: i64 = 9i64
+pub const SCHEMA_VERSION: i64 = 9i64
 const DB_TIMEOUT_MS: i32 = 5000i32
 const DB_BUSY_SLEEP_MS: i64 = 5i64
 const SQLITE_ROW: i32 = 100i32
 const SQLITE_DONE: i32 = 101i32
-const ERR_DB_GONE: i64 = 1i64
-const ERR_DB_CORRUPT: i64 = 2i64
-const ERR_SCHEMA_STALE: i64 = 3i64
-const ERR_IO: i64 = 4i64
 const MS_PER_DAY: i64 = 86_400_000i64
 const RETENTION_IDLE_DAYS: i64 = 30i64
 const RETENTION_SIZE_CAP_BYTES: i64 = 524288000i64
@@ -213,7 +218,11 @@ fn sqlite_errmsg(db: u64) -> str needs { Sqlite } {
 fn sqlite_error(db: u64, fallback_rc: i32) -> StoreError needs { Sqlite } {
     let raw = Sqlite.errcode(db)
     let code = if raw > 0i32 { (raw & 255i32).to_i64() } else { fallback_rc.to_i64() }
-    StoreError { code, message: sqlite_errmsg(db), found: 0i64 }
+    StoreError { kind: .Sqlite, code, message: sqlite_errmsg(db), found: 0i64 }
+}
+
+fn io_error(message: str) -> StoreError {
+    StoreError { kind: .Io, code: 0i64, message: message.clone(), found: 0i64 }
 }
 
 fn db_exec(db: u64, sql: str) -> Result<(), StoreError> needs { Sqlite } {
@@ -263,7 +272,8 @@ fn apply_migrations(db: u64, from_version: i64) -> Result<(), StoreError> needs 
     if from_version == SCHEMA_VERSION { return .Ok(()) }
     if from_version > SCHEMA_VERSION {
         return .Err(StoreError {
-            code: ERR_SCHEMA_STALE,
+            kind: .SchemaStale,
+            code: 0i64,
             message: "context.db schema is newer than this build",
             found: from_version,
         })
@@ -276,7 +286,23 @@ fn apply_migrations(db: u64, from_version: i64) -> Result<(), StoreError> needs 
         .Ok(_) => {}
         .Err(e) => return .Err(e),
     }
-    let v = from_version + 1i64
+    let locked_version = match read_user_version(db) {
+        .Ok(v) => v,
+        .Err(e) => {
+            let _ = db_exec(db, "ROLLBACK")
+            return .Err(e)
+        },
+    }
+    if locked_version > SCHEMA_VERSION {
+        let _ = db_exec(db, "ROLLBACK")
+        return .Err(StoreError {
+            kind: .SchemaStale,
+            code: 0i64,
+            message: "context.db schema is newer than this build",
+            found: locked_version,
+        })
+    }
+    let v = locked_version + 1i64
     while v <= SCHEMA_VERSION {
         match migration_sql(v) {
             .Some(sql) => {
@@ -292,7 +318,7 @@ fn apply_migrations(db: u64, from_version: i64) -> Result<(), StoreError> needs 
         }
         v = v + 1i64
     }
-    let set_rc = db_exec(db, "PRAGMA user_version = 9")
+    let set_rc = db_exec(db, "PRAGMA user_version = ${SCHEMA_VERSION}")
     match set_rc {
         .Ok(_) => {}
         .Err(e) => {
@@ -324,9 +350,9 @@ fn ensure_dir(dir: str) -> Result<(), StoreError> needs { std.sys.Fs } {
         .Ok(_) => .Ok(()),
         .Err(e) => match e.kind {
             .Exists => .Ok(()),
-            .NotPermitted => .Err(StoreError { code: ERR_IO, message: "create project directory: permission denied", found: 0i64 }),
-            .Denied => .Err(StoreError { code: ERR_IO, message: "create project directory: permission denied", found: 0i64 }),
-            _ => .Err(StoreError { code: ERR_IO, message: "create project directory failed", found: 0i64 }),
+            .NotPermitted => .Err(io_error("create project directory: permission denied")),
+            .Denied => .Err(io_error("create project directory: permission denied")),
+            _ => .Err(io_error("create project directory failed")),
         },
     }
 }
@@ -361,7 +387,7 @@ fn publish_without_link(tmp: str, path: str) -> Result<(), StoreError> needs { s
                     let mv = ShimSafe.rename(tmp_bytes.view_of(), path_bytes.view_of())
                     if mv != 0i32 {
                         remove_dir_quiet(claim)
-                        return .Err(StoreError { code: ERR_IO, message: "publish context.db: rename failed", found: 0i64 })
+                        return .Err(io_error("publish context.db: rename failed"))
                     }
                 }
                 remove_dir_quiet(claim)
@@ -370,7 +396,7 @@ fn publish_without_link(tmp: str, path: str) -> Result<(), StoreError> needs { s
             .Err(e) => match e.kind {
                 .Exists => {}
                 .NotPermitted => {}
-                _ => return .Err(StoreError { code: ERR_IO, message: "publish context.db: claim failed", found: 0i64 }),
+                _ => return .Err(io_error("publish context.db: claim failed")),
             },
         }
         let now = std.time.wall_ns()
@@ -383,7 +409,7 @@ fn publish_without_link(tmp: str, path: str) -> Result<(), StoreError> needs { s
                 std.sys.IoError { .. } => false,
             }
             if stale { remove_dir_quiet(claim) }
-            return .Err(StoreError { code: ERR_IO, message: "context.db was not published within 5000 ms: publish claim was held; open again", found: 0i64 })
+            return .Err(io_error("context.db was not published within 5000 ms: publish claim was held; open again"))
         }
         std.time.sleep(std.time.millis(DB_BUSY_SLEEP_MS))
     }
@@ -396,7 +422,7 @@ fn create_atomically(path: str) -> Result<(), StoreError> needs { Sqlite, std.sy
     let db = Sqlite.open(tmp_bytes.view_of(), mut ebuf.items.slice_mut(0u64, 512u64))
     if db == 0u64 {
         cleanup_temp(tmp)
-        return .Err(StoreError { code: ERR_IO, message: err_buffer_text(ebuf), found: 0i64 })
+        return .Err(io_error(err_buffer_text(ebuf)))
     }
     let _ = Sqlite.busy_timeout(db, DB_TIMEOUT_MS)
     let migrated = apply_migrations(db, 0i64)
@@ -410,7 +436,7 @@ fn create_atomically(path: str) -> Result<(), StoreError> needs { Sqlite, std.sy
     }
     if close_rc != 0i32 {
         cleanup_temp(tmp)
-        return .Err(StoreError { code: ERR_IO, message: "close context.db temp failed", found: 0i64 })
+        return .Err(io_error("close context.db temp failed"))
     }
     let tmp_bytes2 = std.bytes.of_str(tmp)
     let path_bytes = std.bytes.of_str(path)
@@ -429,14 +455,14 @@ fn create_atomically(path: str) -> Result<(), StoreError> needs { Sqlite, std.sy
 }
 
 fn map_open_error(err: StoreError) -> StoreError {
-    if err.code == 11i64 || err.code == 26i64 {
-        StoreError { code: ERR_DB_CORRUPT, message: "database disk image is malformed", found: 0i64 }
+    if err.kind is .Sqlite && (err.code == 11i64 || err.code == 26i64) {
+        StoreError { kind: .DbCorrupt, code: 0i64, message: "database disk image is malformed", found: 0i64 }
     } else {
         err
     }
 }
 
-pub fn open_store(path: str) -> Result<Shared<Mutex<u64>>, StoreError>
+pub fn open_store(path: str) -> Result<u64, StoreError>
     needs { Sqlite, std.sys.Fs, std.sys.Clock, ShimSafe } {
     let parent: str = try { std.path.parent(path.clone())? } catch {
         _ => "",
@@ -452,7 +478,7 @@ pub fn open_store(path: str) -> Result<Shared<Mutex<u64>>, StoreError>
         let wal_exists = pt_exists("${path}-wal")
         let shm_exists = pt_exists("${path}-shm")
         if wal_exists || shm_exists {
-            return .Err(StoreError { code: ERR_DB_GONE, message: "context.db is missing but its WAL/SHM sibling remains", found: 0i64 })
+            return .Err(StoreError { kind: .DbGone, code: 0i64, message: "context.db is missing but its WAL/SHM sibling remains", found: 0i64 })
         }
         match create_atomically(path.clone()) {
             .Ok(_) => {}
@@ -463,7 +489,7 @@ pub fn open_store(path: str) -> Result<Shared<Mutex<u64>>, StoreError>
     let ebuf: Vec<u8> = Vec.filled<u8>(512u64, 0u8)
     let db = Sqlite.open(path_bytes.view_of(), mut ebuf.items.slice_mut(0u64, 512u64))
     if db == 0u64 {
-        return .Err(StoreError { code: ERR_IO, message: err_buffer_text(ebuf), found: 0i64 })
+        return .Err(io_error(err_buffer_text(ebuf)))
     }
     let _ = Sqlite.busy_timeout(db, DB_TIMEOUT_MS)
     let version = match read_user_version(db) {
@@ -480,29 +506,21 @@ pub fn open_store(path: str) -> Result<Shared<Mutex<u64>>, StoreError>
             return .Err(map_open_error(e))
         }
     }
-    .Ok(Shared.new_mutex<u64>(db))
+    .Ok(db)
 }
 
-pub fn close_store(move store: Shared<Mutex<u64>>) needs { Sqlite } {
-    let _ = store.with_mutex({ mut h =>
-        let db = h
-        let _ = Sqlite.close(db)
-    })
-    Shared.release_mutex(move store)
+pub fn close_store(store: u64) needs { Sqlite } {
+    let _ = Sqlite.close(store)
 }
 
-pub fn store_user_version(store: Shared<Mutex<u64>>) -> i64 needs { Sqlite } {
-    store.with_mutex({ mut h =>
-        let db = h
-        match read_user_version(db) {
-            .Ok(v) => v,
-            .Err(_) => -1i64,
-        }
-    })
+pub fn store_user_version(store: u64) -> i64 needs { Sqlite } {
+    match read_user_version(store) {
+        .Ok(v) => v,
+        .Err(_) => -1i64,
+    }
 }
 
-// A transaction body runs only after store.with_mutex holds the one connection lock; the caller
-// rolls it back on any Err before releasing that lock.
+// A transaction body runs on the loop-owned connection; the caller rolls it back on any Err.
 fn index_text_tx(
     db: u64,
     session_id: str,
@@ -627,7 +645,7 @@ fn store_chunk_bytes(body: str) -> i64 {
 }
 
 pub fn store_index_text(
-    store: Shared<Mutex<u64>>,
+    store: u64,
     session_id: str,
     worktree: str,
     agent: str,
@@ -643,27 +661,25 @@ pub fn store_index_text(
         bytes_total = bytes_total + store_chunk_bytes(chunks[ci].body.clone())
         ci = ci + 1u64
     }
-    store.with_mutex({ mut h =>
-        let db = h
-        match db_exec(db, "BEGIN IMMEDIATE") {
-            .Ok(_) => {}
-            .Err(e) => return .Err(e),
-        }
-        let result = index_text_tx(db, session_id, worktree, agent, kind, label, bytes_total, created_ms, chunks)
-        match result {
-            .Ok(v) => match db_exec(db, "COMMIT") {
-                .Ok(_) => .Ok(v),
-                .Err(e) => {
-                    let _ = db_exec(db, "ROLLBACK")
-                    .Err(e)
-                }
-            },
+    let db = store
+    match db_exec(db, "BEGIN IMMEDIATE") {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    let result = index_text_tx(db, session_id, worktree, agent, kind, label, bytes_total, created_ms, chunks)
+    match result {
+        .Ok(v) => match db_exec(db, "COMMIT") {
+            .Ok(_) => .Ok(v),
+            .Err(e) => {
+                let _ = db_exec(db, "ROLLBACK")
+                .Err(e)
+            }
+        },
         .Err(e) => {
             let _ = db_exec(db, "ROLLBACK")
             .Err(e)
         }
     }
-  })
 }
 
 pub struct JournalRow {
@@ -687,28 +703,26 @@ pub struct JournalRow {
 const INSERT_JOURNAL: str = "INSERT INTO events(session_id, worktree, agent, kind, tool, key, path, ok, exit_code, bytes, body, turn, sandbox_bytes, returned_bytes, created_at, accessed_at, subagent, call_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11, ?12, ?13, ?14, ?14, NULL, ?15)"
 
 /// One ctx_* call's journal row, written in its own transaction like src/core/journal/append.ts.
-pub fn store_append_call(store: Shared<Mutex<u64>>, row: JournalRow) -> Result<i64, StoreError> needs { Sqlite } {
-    store.with_mutex({ mut h =>
-        let db = h
-        match db_exec(db, "BEGIN IMMEDIATE") {
-            .Ok(_) => {}
-            .Err(e) => return .Err(e),
-        }
-        let result = append_call_tx(db, row)
-        match result {
-            .Ok(v) => match db_exec(db, "COMMIT") {
-                .Ok(_) => .Ok(v),
-                .Err(e) => {
-                    let _ = db_exec(db, "ROLLBACK")
-                    .Err(e)
-                }
-            },
+pub fn store_append_call(store: u64, row: JournalRow) -> Result<i64, StoreError> needs { Sqlite } {
+    let db = store
+    match db_exec(db, "BEGIN IMMEDIATE") {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    let result = append_call_tx(db, row)
+    match result {
+        .Ok(v) => match db_exec(db, "COMMIT") {
+            .Ok(_) => .Ok(v),
             .Err(e) => {
                 let _ = db_exec(db, "ROLLBACK")
                 .Err(e)
             }
+        },
+        .Err(e) => {
+            let _ = db_exec(db, "ROLLBACK")
+            .Err(e)
         }
-    })
+    }
 }
 
 fn append_call_tx(db: u64, row: JournalRow) -> Result<i64, StoreError> needs { Sqlite } {
@@ -1017,29 +1031,27 @@ fn cleanup_project_tx(db: u64, config_dir: str, project_key: str, now_ms: i64) -
 
 /// Row-level retention and the 500 MB size cap inside one write transaction, skipped when another
 /// live server owns the project. Returns the number of deleted sources.
-pub fn store_cleanup_project(store: Shared<Mutex<u64>>, config_dir: str, project_key: str) -> Result<i64, StoreError> needs { Sqlite, std.sys.Fs, std.sys.Clock, ShimSafe } {
+pub fn store_cleanup_project(store: u64, config_dir: str, project_key: str) -> Result<i64, StoreError> needs { Sqlite, std.sys.Fs, std.sys.Clock, ShimSafe } {
     let now_ms = std.time.wall_ns() / 1_000_000i64
-    store.with_mutex({ mut h =>
-        let db = h
-        match db_exec(db, "BEGIN IMMEDIATE") {
-            .Ok(_) => {}
-            .Err(e) => return .Err(e),
-        }
-        let result = cleanup_project_tx(db, config_dir.clone(), project_key.clone(), now_ms)
-        match result {
-            .Ok(v) => match db_exec(db, "COMMIT") {
-                .Ok(_) => .Ok(v),
-                .Err(e) => {
-                    let _ = db_exec(db, "ROLLBACK")
-                    .Err(e)
-                }
-            },
+    let db = store
+    match db_exec(db, "BEGIN IMMEDIATE") {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    let result = cleanup_project_tx(db, config_dir.clone(), project_key.clone(), now_ms)
+    match result {
+        .Ok(v) => match db_exec(db, "COMMIT") {
+            .Ok(_) => .Ok(v),
             .Err(e) => {
                 let _ = db_exec(db, "ROLLBACK")
                 .Err(e)
             }
+        },
+        .Err(e) => {
+            let _ = db_exec(db, "ROLLBACK")
+            .Err(e)
         }
-    })
+    }
 }
 
 fn store_last_access(db: u64) -> Result<i64, StoreError> needs { Sqlite } {
@@ -1066,28 +1078,29 @@ fn sweep_one_tx(db: u64, config_dir: str, project_key: str, cutoff: i64) -> Resu
 
 fn sweep_one_project(db_path: str, config_dir: str, project_key: str, cutoff: i64) -> Result<bool, StoreError> needs { Sqlite, std.sys.Fs, std.sys.Clock, ShimSafe } {
     let st = open_store(db_path)?
-    let result = st.with_mutex({ mut h =>
-        let db = h
-        match db_exec(db, "BEGIN IMMEDIATE") {
-            .Ok(_) => {}
-            .Err(e) => return .Err(e),
-        }
-        let inner = sweep_one_tx(db, config_dir.clone(), project_key.clone(), cutoff)
-        match inner {
-            .Ok(dead) => match db_exec(db, "COMMIT") {
-                .Ok(_) => .Ok(dead),
-                .Err(e) => {
-                    let _ = db_exec(db, "ROLLBACK")
-                    .Err(e)
-                }
-            },
+    let db = st
+    match db_exec(db, "BEGIN IMMEDIATE") {
+        .Ok(_) => {}
+        .Err(e) => {
+            close_store(st)
+            return .Err(e)
+        },
+    }
+    let inner = sweep_one_tx(db, config_dir.clone(), project_key.clone(), cutoff)
+    let result = match inner {
+        .Ok(dead) => match db_exec(db, "COMMIT") {
+            .Ok(_) => .Ok(dead),
             .Err(e) => {
                 let _ = db_exec(db, "ROLLBACK")
                 .Err(e)
             }
+        },
+        .Err(e) => {
+            let _ = db_exec(db, "ROLLBACK")
+            .Err(e)
         }
-    })
-    close_store(move st)
+    }
+    close_store(st)
     result
 }
 
@@ -1110,7 +1123,7 @@ pub fn store_sweep_dead_projects(config_dir: str) needs { Sqlite, std.sys.Fs, st
             let db_path = std.path.join(dir.clone(), "context.db")
             match sweep_one_project(db_path, config_dir.clone(), key.clone(), cutoff) {
                 .Ok(dead) => {
-                    if dead {
+                    if dead && store_list_live_owners(config_dir.clone(), key.clone()).len() == 0u64 {
                         store_rmtree(dir)
                     }
                 },
@@ -1132,7 +1145,7 @@ pub struct StoredSource {
 /// Chunk `text` the way src/core/index/text.ts storeText does and write its source and
 /// chunk rows in one transaction. matches TypeScript rows for the same input.
 pub fn store_text(
-    store: Shared<Mutex<u64>>,
+    store: u64,
     session_id: str,
     worktree: str,
     agent: str,

@@ -67,6 +67,7 @@ int32_t cm_sqlite_exec(uint64_t handle, const uint8_t *sql_data, size_t sql_len)
 uint64_t cm_sqlite_prepare(uint64_t handle, const uint8_t *sql_data, size_t sql_len) {
     if (handle == 0) return 0;
     if (sql_data == NULL && sql_len != 0) return 0;
+    if (sql_len > 2147483647u) return 0;
     sqlite3_stmt *stmt = NULL;
     const char *sql = sql_data == NULL ? "" : (const char *)sql_data;
     int rc = sqlite3_prepare_v2(cm_db(handle), sql, (int)sql_len, &stmt, NULL);

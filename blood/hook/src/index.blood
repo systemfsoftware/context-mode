@@ -477,40 +477,13 @@ pub fn idx_project_error_line(e: IdxProjectErr) -> str {
 
 // ---- store holder ----------------------------------------------------------------
 
-/// Ensure the single shared store handle is open for `db_path`. Returns None on success.
-pub fn idx_ensure_store(store: Shared<Mutex<u64>>, mut paths: Vec<str>, db_path: str) -> Option<StoreError> needs { Sqlite, std.sys.Fs, std.sys.Clock, ShimSafe } {
-    let current = store.with_mutex({ h => h })
-    if current != 0u64 {
-        if paths.len() > 0 && paths[0] != db_path {
-            return .Some(StoreError { code: 4i64, message: "context.db differs for this server".clone(), found: 0i64 })
-        }
-        return .None
-    }
-    if paths.len() > 0 {
-        if paths[0] != db_path {
-            return .Some(StoreError { code: 4i64, message: "context.db differs for this server".clone(), found: 0i64 })
-        }
-    } else {
-        paths.push(db_path.clone())
-    }
-    match open_store(db_path) {
-        .Ok(opened) => {
-            let db = opened.with_mutex({ h => h })
-            Shared.release_mutex(move opened)
-            store.with_mutex({ mut h =>
-                let _ = std.mem.replace(mut h, db)
-            })
-            .None
-        },
-        .Err(e) => .Some(e),
-    }
-}
-
 pub fn idx_store_error_line(e: StoreError) -> str {
-    if e.code == 1i64 { idx_err_db_gone() }
-    else if e.code == 2i64 { idx_err_db_corrupt() }
-    else if e.code == 3i64 { "context.db schema is version ${e.found}, expected 9. Fix: run ctx_doctor." }
-    else { idx_err_internal() }
+    match e.kind {
+        .DbGone => idx_err_db_gone(),
+        .DbCorrupt => idx_err_db_corrupt(),
+        .SchemaStale => "context.db schema is version ${e.found}, expected ${SCHEMA_VERSION}. Fix: run ctx_doctor.",
+        _ => idx_err_internal(),
+    }
 }
 
 pub fn idx_write_owner(config_dir: str, project_key: str, server_id: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ShimSafe, Sqlite } {
@@ -651,9 +624,8 @@ fn idx_journal_toolerr(
     session_id: str,
     turn: i64,
     call_id: Option<str>,
-    store: Shared<Mutex<u64>>,
-    store_paths: Vec<str>
-) -> IndexReply needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ShimSafe } {
+    store: u64
+) -> IndexReply needs { Sqlite, std.sys.Clock } {
     if !reply.is_error {
         return idx_reply_copy(reply)
     }
@@ -661,19 +633,6 @@ fn idx_journal_toolerr(
         return idx_reply_copy(reply)
     }
     let project = project_res.project.clone()
-    let journal_paths = idx_clone_strs(store_paths)
-    match idx_ensure_store(store, mut journal_paths, project.db_path.clone()) {
-        .Some(err) => return idx_error_reply(idx_store_error_line(err)),
-        .None => {}
-    }
-    match store_cleanup_project(store, project.config_dir.clone(), project.project_key.clone()) {
-        .Ok(_) => {}
-        .Err(_) => return idx_error_reply(idx_err_internal()),
-    }
-    if !idx_write_owner(project.config_dir.clone(), project.project_key.clone(), server_id) {
-        // owner write is part of opening the store; a failure is the internal line
-        return idx_error_reply(idx_err_internal())
-    }
     let text = reply.text.clone()
     let row = JournalRow {
         session_id: session_id.clone(),
@@ -803,6 +762,8 @@ fn idx_readable_from_result(c: std.json.Cursor) -> Option<IdxReadable> {
     idx_readable_from_cursor(c)
 }
 
+const HELPER_TIMEOUT_NS: i64 = 60_000_000_000i64;
+
 /// Start the short-lived TypeScript helper, sending its request as the first stdin line.
 /// The parent keeps stdin open while the helper runs; closing it ends the helper even on SIGKILL.
 pub fn idx_helper_spawn(node: str, request: str) -> Option<std.sys.IoChild> needs { std.sys.Fs, std.sys.Process } {
@@ -848,11 +809,17 @@ pub fn idx_helper_spawn(node: str, request: str) -> Option<std.sys.IoChild> need
     }
 }
 
-fn idx_helper_collect(move child: std.sys.IoChild) -> str needs { std.sys.Process } {
+fn idx_helper_collect(move child: std.sys.IoChild) -> str needs { std.sys.Process, std.sys.Clock } {
+    let started = std.time.wall_ns()
     let out = std.bytes.Bytes.new()
     let chunk = std.bytes.Bytes.with_capacity(65536)
     let exited = false
     while !exited {
+        if std.time.wall_ns() - started >= HELPER_TIMEOUT_NS {
+            child.close_stdin()
+            child.abort()
+            return "".clone()
+        }
         chunk.clear()
         let n = match (try { child.read_stdout_within(mut chunk, 50_000_000u64)? }) {
             .Ok(v) => v,
@@ -871,8 +838,13 @@ fn idx_helper_collect(move child: std.sys.IoChild) -> str needs { std.sys.Proces
     }
     // Drain bytes that reached the pipe after the exit was observed.
     loop {
+        if std.time.wall_ns() - started >= HELPER_TIMEOUT_NS {
+            child.close_stdin()
+            child.abort()
+            return "".clone()
+        }
         chunk.clear()
-        let n = match (try { child.read_stdout_within(mut chunk, 1_000_000u64)? }) {
+        let n = match (try { child.read_stdout_within(mut chunk, 50_000_000u64)? }) {
             .Ok(v) => v,
             .Err(_) => 0u64,
         }
@@ -889,7 +861,7 @@ fn idx_helper_collect(move child: std.sys.IoChild) -> str needs { std.sys.Proces
     out.to_str() ?? ""
 }
 
-fn idx_helper_call(node: str, request: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+fn idx_helper_call(node: str, request: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     match idx_helper_spawn(node, request) {
         .Some(child) => {
             let stdout = idx_helper_collect(move child)
@@ -915,8 +887,7 @@ pub fn idx_ctx_index_content(
     project_res: IdxProjectResult,
     session_id: str,
     node: str,
-    store: Shared<Mutex<u64>>,
-    mut store_paths: Vec<str>
+    store: u64
 ) -> IndexReply needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ShimSafe } {
     let args_raw = idx_parse_args(params_raw.clone())
     let ab = std.bytes.of_str(args_raw.clone())
@@ -928,7 +899,7 @@ pub fn idx_ctx_index_content(
     if issues.len() > 0u64 {
         let line = idx_invalid_call_line("ctx_index", "ctx_index({path:\"docs/api.md\"})", issues, pt_jc_is_obj(ac))
         let reply = idx_error_reply(line)
-        return idx_journal_toolerr(reply, project_res.clone(), server_id.clone(), session_id.clone(), turn, call_id.clone(), store, idx_clone_strs(store_paths))
+        return idx_journal_toolerr(reply, project_res.clone(), server_id.clone(), session_id.clone(), turn, call_id.clone(), store)
     }
     let has_path = pt_jc_has(ac, "path")
     let has_content = pt_jc_has(ac, "content")
@@ -939,7 +910,7 @@ pub fn idx_ctx_index_content(
     if has_url { mut_given = mut_given + 1i64 }
     if mut_given != 1i64 {
         let reply = idx_error_reply("Pass exactly one of path, content, url. Fix: drop the extra field.")
-        return idx_journal_toolerr(reply, project_res.clone(), server_id.clone(), session_id.clone(), turn, call_id.clone(), store, idx_clone_strs(store_paths))
+        return idx_journal_toolerr(reply, project_res.clone(), server_id.clone(), session_id.clone(), turn, call_id.clone(), store)
     }
     if has_path {
         let path = match pt_jc_str(ac, "path") {
@@ -947,23 +918,11 @@ pub fn idx_ctx_index_content(
             .None => return idx_error_reply("ctx_index: Invalid input: expected string for path. Correct call: ctx_index({path:\"file.md\"})"),
         }
         let source_opt = pt_jc_str(ac, "source")
-        let path_store_paths = idx_clone_strs(store_paths.clone())
-        let reply = idx_ctx_index_path(params_raw, agent.clone(), server_id.clone(), project_res.clone(), session_id.clone(), node, store, mut path_store_paths, path, source_opt)
+        let reply = idx_ctx_index_path(params_raw, agent.clone(), server_id.clone(), project_res.clone(), session_id.clone(), node, store, path, source_opt)
         if reply.is_error {
-            return idx_journal_toolerr(reply, project_res.clone(), server_id.clone(), session_id.clone(), turn, call_id.clone(), store, idx_clone_strs(store_paths))
+            return idx_journal_toolerr(reply, project_res.clone(), server_id.clone(), session_id.clone(), turn, call_id.clone(), store)
         }
         return reply
-    }
-    if has_url {
-        let url = match pt_jc_str(ac, "url") {
-            .Some(v) => v,
-            .None => return idx_error_reply("ctx_index: Invalid input: expected string for url. Correct call: ctx_index({url:\"https://example.com\"})"),
-        }
-        let req = idx_fetch_request(url.clone())
-        return match idx_helper_call(node, req) {
-            .Some(helper_out) => idx_ctx_index_url_finish(params_raw, agent, server_id, project_res, session_id, url, helper_out, store, mut store_paths),
-            .None => idx_ctx_index_url_start_failed(params_raw, agent, server_id, project_res, session_id, store, mut store_paths),
-        }
     }
     let content = match pt_jc_str(ac, "content") {
         .Some(v) => v,
@@ -974,17 +933,6 @@ pub fn idx_ctx_index_content(
         return idx_error_reply(project_res.error_line.clone())
     }
     let project = project_res.project.clone()
-    match idx_ensure_store(store, mut store_paths, project.db_path.clone()) {
-        .Some(err) => return idx_error_reply(idx_ensure_error_line(err)),
-        .None => {}
-    }
-    match store_cleanup_project(store, project.config_dir.clone(), project.project_key.clone()) {
-        .Ok(_) => {}
-        .Err(_) => return idx_error_reply(idx_err_internal()),
-    }
-    if !idx_write_owner(project.config_dir.clone(), project.project_key.clone(), server_id.clone()) {
-        return idx_error_reply(idx_err_internal())
-    }
     let label = idx_user_label(match source_opt.clone() {
         .Some(v) => v,
         .None => "content".clone(),
@@ -1057,14 +1005,13 @@ pub fn idx_ctx_index_url_start_failed(
     server_id: str,
     project_res: IdxProjectResult,
     session_id: str,
-    store: Shared<Mutex<u64>>,
-    mut store_paths: Vec<str>
-) -> IndexReply needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ShimSafe } {
+    store: u64
+) -> IndexReply needs { Sqlite, std.sys.Clock } {
     let meta_raw = idx_meta_raw_of(params_raw.clone())
     let turn = meta_turn(meta_raw.clone())
     let call_id = meta_call_id(meta_raw.clone(), agent.clone())
     let reply = idx_error_reply(idx_err_internal())
-    idx_journal_toolerr(reply, project_res, server_id, session_id, turn, call_id, store, store_paths)
+    idx_journal_toolerr(reply, project_res, server_id, session_id, turn, call_id, store)
 }
 
 pub fn idx_ctx_index_url_finish(
@@ -1075,8 +1022,7 @@ pub fn idx_ctx_index_url_finish(
     session_id: str,
     url: str,
     helper_out: str,
-    store: Shared<Mutex<u64>>,
-    mut store_paths: Vec<str>
+    store: u64
 ) -> IndexReply needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ShimSafe } {
     let meta_raw = idx_meta_raw_of(params_raw.clone())
     let turn = meta_turn(meta_raw.clone())
@@ -1096,7 +1042,7 @@ pub fn idx_ctx_index_url_finish(
             .None => idx_err_internal(),
         }
         let reply = idx_error_reply(msg)
-        return idx_journal_toolerr(reply, project_res.clone(), server_id, session_id.clone(), turn, call_id.clone(), store, idx_clone_strs(store_paths))
+        return idx_journal_toolerr(reply, project_res.clone(), server_id, session_id.clone(), turn, call_id.clone(), store)
     }
     let final_url = match pt_jc_str(hc, "finalUrl") {
         .Some(v) => v,
@@ -1123,17 +1069,6 @@ pub fn idx_ctx_index_url_finish(
         return idx_error_reply(project_res.error_line.clone())
     }
     let project = project_res.project.clone()
-    match idx_ensure_store(store, mut store_paths, project.db_path.clone()) {
-        .Some(err) => return idx_error_reply(idx_ensure_error_line(err)),
-        .None => {}
-    }
-    match store_cleanup_project(store, project.config_dir.clone(), project.project_key.clone()) {
-        .Ok(_) => {}
-        .Err(_) => return idx_error_reply(idx_err_internal()),
-    }
-    if !idx_write_owner(project.config_dir.clone(), project.project_key.clone(), server_id.clone()) {
-        return idx_error_reply(idx_err_internal())
-    }
     let label = idx_user_label(final_url)
     let created_ms = idx_now_ms()
     let sources: i64 = 0i64
@@ -1212,10 +1147,6 @@ pub fn idx_ctx_index_url_finish(
         .Err(e) => return idx_error_reply(idx_store_error_line(e)),
     }
     IndexReply { text, is_error: false, sandbox_bytes, outside_root: false }
-}
-
-fn idx_ensure_error_line(e: StoreError) -> str {
-    idx_store_error_line(e)
 }
 
 // ---- path branch and .gitignore walker --------------------------------------------
@@ -1864,8 +1795,7 @@ pub fn idx_ctx_index_path(
     project_res: IdxProjectResult,
     session_id: str,
     node: str,
-    store: Shared<Mutex<u64>>,
-    mut store_paths: Vec<str>,
+    store: u64,
     path_input: str,
     source_opt: Option<str>
 ) -> IndexReply needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ShimSafe } {
@@ -1898,14 +1828,18 @@ pub fn idx_ctx_index_path(
     let from = idx_user_label(raw_from)
     let got_file: Option<str> = if items.len() == 1u64 { items[0].file.clone() } else { .None }
     // One helper process per call for every HTML file in a folder; a non-HTML path starts no node.
+    // Each file is read once and its text is kept for both the helper and the store rows.
     let readables: Vec<Option<IdxReadable>> = []
+    let file_texts: Vec<Option<str>> = []
     let html_pos: Vec<u64> = []
     let html_texts: Vec<str> = []
     let hpre: u64 = 0u64
     while hpre < items.len() {
         readables.push(.None)
+        let read_opt = idx_read_utf8(items[hpre].abs_path.clone())
+        file_texts.push(match read_opt.clone() { .Some(v) => .Some(v), .None => .None })
         if items[hpre].kind == "html" {
-            match idx_read_utf8(items[hpre].abs_path.clone()) {
+            match read_opt {
                 .Some(t) => {
                     html_pos.push(hpre)
                     html_texts.push(t)
@@ -1954,17 +1888,6 @@ pub fn idx_ctx_index_path(
             .None => {}
         }
     }
-    match idx_ensure_store(store, mut store_paths, project.db_path.clone()) {
-        .Some(err) => return idx_error_reply(idx_ensure_error_line(err)),
-        .None => {}
-    }
-    match store_cleanup_project(store, project.config_dir.clone(), project.project_key.clone()) {
-        .Ok(_) => {}
-        .Err(_) => return idx_error_reply(idx_err_internal()),
-    }
-    if !idx_write_owner(project.config_dir.clone(), project.project_key.clone(), server_id.clone()) {
-        return idx_error_reply(idx_err_internal())
-    }
     let sources: i64 = 0i64
     let chunks: i64 = 0i64
     let total_bytes: i64 = 0i64
@@ -1972,10 +1895,9 @@ pub fn idx_ctx_index_path(
     let notes: Vec<str> = []
     let i: u64 = 0u64
     while i < items.len() {
-        let abs_path = items[i].abs_path.clone()
         let item_label = items[i].label.clone()
         let item_kind = items[i].kind.clone()
-        let text = match idx_read_utf8(abs_path) {
+        let text = match file_texts[i].clone() {
             .Some(v) => v,
             .None => {
                 i = i + 1u64

@@ -57,8 +57,12 @@ pub fn stdin_failure(agent: str, message: str) -> u8
 pub fn forward(args: Args, bytes: [u8], raw: Option<std.json.Cursor>) -> u8
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Shim } {
     match raw {
-        .Some(root) => match ptu_handle(args.agent.clone(), root) {
-            .Some(code) => return code,
+        .Some(root) => match hook_answer(args.agent.clone(), root) {
+            .Some(ans) => {
+                let code = ans.exit_code
+                emit_answer(ans)
+                return code
+            },
             .None => {},
         },
         .None => {},

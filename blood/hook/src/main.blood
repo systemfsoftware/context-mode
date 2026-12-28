@@ -20,9 +20,6 @@ pub fn main() -> u8 {
         }
         let bytes: [u8] = data.view_of()
         let root = valid_json_root(bytes)
-        if is_codex_stop(args.agent, root) {
-            return 0u8
-        }
         forward(args, bytes, root)
     }
 }

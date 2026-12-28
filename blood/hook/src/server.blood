@@ -344,33 +344,21 @@ fn maybe_stop_for_marker(server_id: str, config_dir: str) needs { std.sys.Fs, st
     }
 }
 
-fn hook_event_name(params_raw: str) -> str {
-    let pb = std.bytes.of_str(params_raw)
-    let pc = std.json.Cursor.new(pb.view_of())
-    first_string(pc, EVENT_KEYS)
-}
-
 fn handle_hook_request(lock: Shared<Mutex<u64>>, id_raw: str, params_raw: str, agent: str, ctl: std.sync.Sink<str>) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let pb = std.bytes.of_str(params_raw.clone())
     let root = valid_json_root(pb.view_of())
     match root {
-        .Some(r) => {
-            if agent == "codex" && hook_event_name(params_raw.clone()) == "Stop" {
-                write_json_line(lock, "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"stdout\":\"\",\"exitCode\":0}}")
+        .Some(r) => match hook_answer(agent.clone(), r) {
+            .Some(ans) => {
+                if ans.stderr.len > 0 {
+                    std.sys.Stdio.eprintln(ans.stderr.clone())
+                }
+                let code: i64 = ans.exit_code.to_i64()
+                let result = "{\"stdout\":${quote_json(ans.stdout)},\"exitCode\":$code}"
+                write_json_line(lock, "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result}")
                 return
-            }
-            match ptu_answer(agent.clone(), r) {
-                .Some(ans) => {
-                    if ans.stderr.len > 0 {
-                        std.sys.Stdio.eprintln(ans.stderr.clone())
-                    }
-                    let code: i64 = ans.exit_code.to_i64()
-                    let result = "{\"stdout\":${quote_json(ans.stdout)},\"exitCode\":$code}"
-                    write_json_line(lock, "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result}")
-                    return
-                },
-                .None => {}
-            }
+            },
+            .None => {},
         },
         .None => {}
     }
@@ -394,7 +382,10 @@ fn handle_cancel(idx_sink: std.sync.Sink<str>, params_raw: str) -> () {
 fn handle_host_reply(ctl: std.sync.Sink<str>, line: [u8]) -> () {
     if bytes_to_str(line) is .Some(text) {
         let msg = "{\"kind\":\"host_reply\",\"line\":${quote_json(text)}}"
-        let _ = ctl.try_send(msg)
+        match ctl.send(msg) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
     }
 }
 
@@ -960,6 +951,55 @@ struct FetchSlot {
     child: std.sys.IoChild
 }
 
+struct StoreEntry {
+    path: str
+    handle: u64
+}
+
+fn close_all_stores(stores: Vec<StoreEntry>) needs { Sqlite } {
+    let i = 0u64
+    while i < stores.len() {
+        let _ = Sqlite.close(stores[i].handle)
+        i = i + 1u64
+    }
+}
+
+fn worker_store_handle(
+    mut stores: Vec<StoreEntry>,
+    project_res: IdxProjectResult,
+    config_dir: str,
+    server_id: str
+) -> Result<u64, StoreError> needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ShimSafe } {
+    if !project_res.ok {
+        return .Ok(0u64)
+    }
+    let project = project_res.project.clone()
+    let i = 0u64
+    while i < stores.len() {
+        if stores[i].path == project.db_path {
+            return .Ok(stores[i].handle)
+        }
+        i = i + 1u64
+    }
+    let db = match open_store(project.db_path.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    match store_cleanup_project(db, config_dir.clone(), project.project_key.clone()) {
+        .Ok(_) => {}
+        .Err(e) => {
+            close_store(db)
+            return .Err(e)
+        },
+    }
+    if !idx_write_owner(config_dir.clone(), project.project_key.clone(), server_id) {
+        close_store(db)
+        return .Err(StoreError { kind: .Io, code: 0i64, message: "owner write failed".clone(), found: 0i64 })
+    }
+    stores.push(StoreEntry { path: project.db_path.clone(), handle: db })
+    .Ok(db)
+}
+
 fn write_tool_reply(lock: Shared<Mutex<u64>>, host_id: str, params: str, reply: IndexReply) -> () needs { std.sys.Stdio } {
     let modern = params_is_modern(params)
     let is_err = if reply.is_error { "true" } else { "false" }
@@ -984,10 +1024,9 @@ fn abort_all_slots(move slots: Vec<FetchSlot>) -> () needs { std.sys.Process } {
 priv fn idx_worker_handle_msg(
     msg: str,
     mut slots: Vec<FetchSlot>,
+    mut stores: Vec<StoreEntry>,
     ctl: std.sync.Sink<str>,
     lock: Shared<Mutex<u64>>,
-    store: Shared<Mutex<u64>>,
-    mut store_paths: Vec<str>,
     agent: str,
     server_id: str,
     node: str,
@@ -1056,7 +1095,15 @@ priv fn idx_worker_handle_msg(
                 },
                 .None => {
                     let project_res = idx_parse_project_result(project_raw)
-                    let reply = idx_ctx_index_url_start_failed(params.clone(), agent.clone(), server_id.clone(), project_res, session_id, store, mut store_paths)
+                    let db = match worker_store_handle(mut stores, project_res.clone(), config_dir.clone(), server_id.clone()) {
+                        .Ok(v) => v,
+                        .Err(e) => {
+                            let reply = idx_error_reply(idx_store_error_line(e))
+                            write_tool_reply(lock, host_id, params, reply)
+                            return true
+                        },
+                    }
+                    let reply = idx_ctx_index_url_start_failed(params.clone(), agent.clone(), server_id.clone(), project_res, session_id, db)
                     write_tool_reply(lock, host_id, params, reply)
                     maybe_stop_for_marker(server_id.clone(), config_dir.clone())
                 },
@@ -1064,7 +1111,15 @@ priv fn idx_worker_handle_msg(
         },
         .None => {
             let project_res = idx_parse_project_result(project_raw)
-            let reply = idx_ctx_index_content(params.clone(), agent.clone(), server_id.clone(), project_res, session_id, node.clone(), store, mut store_paths)
+            let db = match worker_store_handle(mut stores, project_res.clone(), config_dir.clone(), server_id.clone()) {
+                .Ok(v) => v,
+                .Err(e) => {
+                    let reply = idx_error_reply(idx_store_error_line(e))
+                    write_tool_reply(lock, host_id, params, reply)
+                    return true
+                },
+            }
+            let reply = idx_ctx_index_content(params.clone(), agent.clone(), server_id.clone(), project_res, session_id, node.clone(), db)
             write_tool_reply(lock, host_id, params, reply)
             maybe_stop_for_marker(server_id.clone(), config_dir.clone())
         },
@@ -1072,7 +1127,7 @@ priv fn idx_worker_handle_msg(
     true
 }
 
-priv fn idx_worker_run(rx: std.sync.Receiver<str>, lock: Shared<Mutex<u64>>, store: Shared<Mutex<u64>>, ctl: std.sync.Sink<str>) -> () needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, ShimSafe, Sqlite } {
+priv fn idx_worker_run(rx: std.sync.Receiver<str>, lock: Shared<Mutex<u64>>, ctl: std.sync.Sink<str>) -> () needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, ShimSafe, Sqlite } {
     let config_msg = match (try { rx.recv()? }) {
         .Ok(m) => m,
         .Err(_) => return,
@@ -1083,7 +1138,7 @@ priv fn idx_worker_run(rx: std.sync.Receiver<str>, lock: Shared<Mutex<u64>>, sto
     let server_id = match str_field(cc, "serverId") { .Some(v) => v, .None => "".clone() }
     let node = match str_field(cc, "node") { .Some(v) => v, .None => "node".clone() }
     let config_dir = match str_field(cc, "configDir") { .Some(v) => v, .None => "".clone() }
-    let store_paths: Vec<str> = []
+    let stores: Vec<StoreEntry> = []
     let slots: Vec<FetchSlot> = Vec.new_linear<FetchSlot>()
     let chunk = std.bytes.Bytes.with_capacity(65536)
     let running = true
@@ -1094,16 +1149,18 @@ priv fn idx_worker_run(rx: std.sync.Receiver<str>, lock: Shared<Mutex<u64>>, sto
                 .Ok(msg) => {
                     processed = true
                     let hs = ctl.share()
-                    let cont = idx_worker_handle_msg(msg, mut slots, hs, lock, store, mut store_paths, agent.clone(), server_id.clone(), node.clone(), config_dir.clone())
+                    let cont = idx_worker_handle_msg(msg, mut slots, mut stores, hs, lock, agent.clone(), server_id.clone(), node.clone(), config_dir.clone())
                     hs.release()
                     if !cont {
                         abort_all_slots(move slots)
+                        close_all_stores(stores)
                         return
                     }
                 },
                 .Err(.Empty) => break,
                 .Err(.Closed) => {
                     abort_all_slots(move slots)
+                    close_all_stores(stores)
                     let cs = ctl.share()
                     let _ = cs.send("{\"kind\":\"shutdown\"}".clone())
                     cs.release()
@@ -1116,6 +1173,7 @@ priv fn idx_worker_run(rx: std.sync.Receiver<str>, lock: Shared<Mutex<u64>>, sto
                 .Ok(m) => m,
                 .Err(_) => {
                     abort_all_slots(move slots)
+                    close_all_stores(stores)
                     let cs = ctl.share()
                     let _ = cs.send("{\"kind\":\"shutdown\"}".clone())
                     cs.release()
@@ -1123,10 +1181,11 @@ priv fn idx_worker_run(rx: std.sync.Receiver<str>, lock: Shared<Mutex<u64>>, sto
                 },
             }
             let hs = ctl.share()
-            let cont = idx_worker_handle_msg(msg, mut slots, hs, lock, store, mut store_paths, agent.clone(), server_id.clone(), node.clone(), config_dir.clone())
+            let cont = idx_worker_handle_msg(msg, mut slots, mut stores, hs, lock, agent.clone(), server_id.clone(), node.clone(), config_dir.clone())
             hs.release()
             if !cont {
                 abort_all_slots(move slots)
+                close_all_stores(stores)
                 return
             }
         }
@@ -1184,10 +1243,18 @@ priv fn idx_worker_run(rx: std.sync.Receiver<str>, lock: Shared<Mutex<u64>>, sto
                     let session_id = match str_field(jc, "sessionId") { .Some(v) => v, .None => "".clone() }
                     let project_raw = match raw_field(jc, "project") { .Some(v) => v, .None => "{}".clone() }
                     let project_res = idx_parse_project_result(project_raw)
+                    let db = match worker_store_handle(mut stores, project_res.clone(), config_dir.clone(), server_id.clone()) {
+                        .Ok(v) => v,
+                        .Err(e) => {
+                            let reply = idx_error_reply(idx_store_error_line(e))
+                            write_tool_reply(lock, host_id, params, reply)
+                            continue
+                        },
+                    }
                     let reply = if helper_out == "" {
-                        idx_ctx_index_url_start_failed(params.clone(), agent.clone(), server_id.clone(), project_res, session_id, store, mut store_paths)
+                        idx_ctx_index_url_start_failed(params.clone(), agent.clone(), server_id.clone(), project_res, session_id, db)
                     } else {
-                        idx_ctx_index_url_finish(params.clone(), agent.clone(), server_id.clone(), project_res, session_id, url, helper_out, store, mut store_paths)
+                        idx_ctx_index_url_finish(params.clone(), agent.clone(), server_id.clone(), project_res, session_id, url, helper_out, db)
                     }
                     write_tool_reply(lock, host_id, params, reply)
                     maybe_stop_for_marker(server_id.clone(), config_dir.clone())
@@ -1198,14 +1265,14 @@ priv fn idx_worker_run(rx: std.sync.Receiver<str>, lock: Shared<Mutex<u64>>, sto
         }
     }
     abort_all_slots(move slots)
+    close_all_stores(stores)
 }
 
-priv fn idx_worker(move rx: std.sync.Receiver<str>, move lock: Shared<Mutex<u64>>, move store: Shared<Mutex<u64>>, move ctl: std.sync.Sink<str>) -> () needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, ShimSafe, Sqlite } {
-    idx_worker_run(rx, lock, store, ctl)
+priv fn idx_worker(move rx: std.sync.Receiver<str>, move lock: Shared<Mutex<u64>>, move ctl: std.sync.Sink<str>) -> () needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, ShimSafe, Sqlite } {
+    idx_worker_run(rx, lock, ctl)
     rx.release()
     ctl.release()
     Shared.release_mutex(move lock)
-    Shared.release_mutex(move store)
 }
 
 fn args_json(args: Vec<str>) -> str {
@@ -1256,7 +1323,6 @@ pub fn server_main(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
     let idx_ctl = std.sync.Channel.unbounded<str>()
     let idx_sink = idx_ctl.sink()
     let out_lock = Shared.new_mutex<u64>(0)
-    let store_holder = Shared.new_mutex<u64>(0)
     let _ = ctl_sink.try_send(config)
     let worker_config_dir = match idx_config_dir() {
         .Ok(v) => v,
@@ -1270,9 +1336,8 @@ pub fn server_main(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
                 let ol = out_lock.share()
                 let t = fork { child_manager(rx.share(), ol.share()) }
                 let ol2 = out_lock.share()
-                let sh_store = store_holder.share()
                 let wsink = ctl_sink.share()
-                let it = fork { idx_worker(irx.share(), ol2.share(), sh_store.share(), wsink.share()) }
+                let it = fork { idx_worker(irx.share(), ol2.share(), wsink.share()) }
                 let sink = ctl_sink.share()
                 let isink = idx_sink.share()
                 let lock = out_lock.share()
@@ -1284,27 +1349,18 @@ pub fn server_main(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
                 let _ = it.join_ok()
                 Shared.release_mutex(move ol)
                 Shared.release_mutex(move ol2)
-                Shared.release_mutex(move sh_store)
                 wsink.release()
             }
         })
     })
     idx_ctl.release()
     idx_sink.release()
-    let db = store_holder.with_mutex({ h => h })
-    if db != 0u64 {
-        let _ = Sqlite.close(db)
-        store_holder.with_mutex({ mut h =>
-            let _ = std.mem.replace(mut h, 0u64)
-        })
-    }
     match idx_config_dir() {
         .Ok(config_dir) => store_cleanup_server_owners(config_dir, server_id.clone()),
         .Err(_) => {}
     }
     ctl.release()
     ctl_sink.release()
-    Shared.release_mutex(move store_holder)
     Shared.release_mutex(move out_lock)
     0u8
 }
