@@ -2,7 +2,7 @@
   "id": "T-SAVE",
   "kind": "agent",
   "covers": [
-    "src/core/tools/execute.ts",
+    "blood/hook/src/execute.blood",
     "src/core/sandbox/cap.ts",
     "src/core/tools/stats.ts"
   ],

@@ -1,6 +1,6 @@
 namespace context_mode_hook
 
-// ctx_execute in the native binary (ported from src/core/tools/execute.ts).
+// ctx_execute in the native binary.
 // A call becomes an ExecuteJob: start() prepares it, poll() advances the child and returns a
 // reply when done, cancel() requests the kill. No helper in this file blocks the server loop.
 

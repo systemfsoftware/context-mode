@@ -111,7 +111,7 @@ describe("PRD-v2 section 9: output cap", { concurrency: CONC }, () => {
 });
 
 describe("PRD-v2 section 9: ctx_execute", { concurrency: CONC }, () => {
-  // Unit tests for src/core/tools/execute.ts (impl/04 §2). ctx_execute: alwaysLoad tool.
+  // Unit tests for native ctx_execute (impl/04 §2). ctx_execute: alwaysLoad tool.
   // Concurrent: each test makes its own temp root and does not touch process.env or cwd.
   function ctxFor(root) {
     return {

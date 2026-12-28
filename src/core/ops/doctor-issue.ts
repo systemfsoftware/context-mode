@@ -55,7 +55,7 @@ export function maskLine(line: string): string {
 export interface RuntimeInfo { node: string; bun?: string; pathNode?: string | null; }
 
 // #1350: under a Bun-compiled host (OpenCode 2, Pi) process.version is Bun's node-compat version. Those hosts run every hook
-// in the host process (handleHook), so the PATH node is the one ctx_execute javascript runs (execute.ts findRuntime).
+// in the host process (handleHook), so the PATH node is the one ctx_execute javascript runs (blood/hook/src/proc.blood findRuntime).
 // Async (runProcess): doctorReply starts it beside the checks, so a slow node start (#1350: ~600-750 ms) does not add to
 // the reply. Under Bun, D5 times nothing (in-process hosts), so this run does not touch a D5 timing.
 export async function runtimeInfo(env: NodeJS.ProcessEnv, signal: AbortSignal,

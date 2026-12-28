@@ -1,5 +1,5 @@
 // GP4 — ctx_execute / ctx_batch (14-tests.md §4). M2 case.
-// Case source: TECH-SPEC §6.2 GP4 row. covers: src/core/tools/execute.ts, src/core/sandbox/.
+// Case source: TECH-SPEC §6.2 GP4 row. covers: blood/hook/src/execute.blood, src/core/sandbox/.
 // Imports M0 harness files + release-out/server.mjs; fails until those land.
 // M2-M2-E1: ports the 14a GP4 rows from tests/tools/execute.test.mjs,
 // tests/tools/batch.test.mjs and tests/sandbox/env.test.mjs into black-box cases that spawn

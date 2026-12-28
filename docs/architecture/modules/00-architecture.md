@@ -39,7 +39,7 @@ Owner column = module id (§2).
 | `src/core/sandbox/cap.ts` | `capBytes()` code-point safe cut at `OUTPUT_CAP` | sandbox |
 | `src/core/sandbox/fetch.ts` | `safeFetch()` proxy + SSRF per hop | sandbox |
 | `src/core/tools/registry.ts` | `TOOLS` array, fixed order of 9 | server |
-| `src/core/tools/execute.ts` | `ctx_execute` | tools-exec |
+| `blood/hook/src/execute.blood` | `ctx_execute` | tools-exec |
 | `src/core/tools/batch.ts` | `ctx_batch` | tools-exec |
 | `src/core/tools/run-wrapper.ts` | subagent case-B wrapper body (`run.mjs`) | tools-exec |
 | `src/core/tools/index.ts` | `ctx_index` (path, content, url) | tools-index |

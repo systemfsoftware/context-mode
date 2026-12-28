@@ -1,5 +1,5 @@
-// ADR-0017 (v1 retention): v1 vs v2 differential, and the v1 executor, store and Windows build-tool cases ported to v2.
-// Moved from tests/{compat/v1-v2-diff,tools/v1-executor-ported,tools/v1-store-ported,sandbox/win-build-ported}.test.mjs. Names and bodies unchanged.
+// ADR-0017 (v1 retention): v1 vs v2 differential, and the v1 executor and store cases ported to v2.
+// Moved from tests/{compat/v1-v2-diff,tools/v1-executor-ported,tools/v1-store-ported}.test.mjs. Names and bodies unchanged.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, readdirSync } from "node:fs";

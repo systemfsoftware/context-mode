@@ -2939,7 +2939,7 @@ describe("ADR-0010 ctx_doctor agent issue path (D-DOCTOR-ISSUE-1)", { concurrenc
       `Environment: ${os}, host runtime Bun 1.4.4 (node-compat v26.3.0)`,
       "Environment: ctx_execute node v24.22.2 (PATH), shell /bin/sh",
     ]);
-    // execute.ts: findRuntime("javascript") null is NO_RUNTIME, so with no PATH node the line says that, not "host Bun".
+    // native execute: findRuntime("javascript") null is NO_RUNTIME, so with no PATH node the line says that, not "host Bun".
     assert.equal(lines({ node: "v26.3.0", bun: "1.4.4", pathNode: null })[2], "Environment: ctx_execute node: none on PATH, shell /bin/sh");
     for (const l of lines({ node: "v26.3.0", bun: "1.4.4", pathNode: "v24.22.2" })) assert.ok(!l.includes("hook"), l);
     // D-DOCTOR-FIX-1: each line fits 80 columns, also with the Windows shell path.
