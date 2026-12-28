@@ -289,7 +289,7 @@ pub struct Run {
     timeout_ns: u64
     killed: Option<KillReason>
     kill_deadline_ns: Option<u64>
-    stop_deadline_ns: Option<u64>
+    sigkill_sent: bool
     exited: bool
     exit_code: Option<i64>
     idle_deadline_ns: Option<u64>
@@ -306,20 +306,27 @@ pub struct Run {
     final_exit_code: Option<i64>
     final_held: bool
     group_term_sent: bool
-    group_kill_sent: bool
-    group_kill_deadline_ns: Option<u64>
-    group_wait_deadline_ns: Option<u64>
+    group_gone: bool
     failed_start: bool
 }
 
-fn group_signal(pgid: i64, sig: i32) needs { ProcHost } {
-    let _ = ProcHost.kill_group(pgid, sig)
+fn send_group_signal(mut r: Run, sig: i32) needs { ProcHost } {
+    if r.group_gone { return }
+    let _ = ProcHost.kill_group(r.pgid, sig)
 }
 
 fn group_alive(pgid: i64) -> bool needs { ProcHost } {
     if pgid <= 0i64 { return false }
     let rc = ProcHost.kill_group(pgid, 0i32)
     rc == 0 || rc == (0i32 - std.os.EPERM)
+}
+
+fn refresh_group_gone(mut r: Run) needs { ProcHost } {
+    if r.exited && !r.group_gone {
+        if !group_alive(r.pgid) {
+            r.group_gone = true
+        }
+    }
 }
 
 fn exit_code_of(exit: std.sys.Exit) -> Option<i64> {
@@ -338,7 +345,7 @@ fn failed_run(timeout_ns: u64, now: u64) -> Run {
         timeout_ns: timeout_ns
         killed: .None
         kill_deadline_ns: .None
-        stop_deadline_ns: .None
+        sigkill_sent: false
         exited: false
         exit_code: .None
         idle_deadline_ns: .None
@@ -355,9 +362,7 @@ fn failed_run(timeout_ns: u64, now: u64) -> Run {
         final_exit_code: .None
         final_held: false
         group_term_sent: false
-        group_kill_sent: false
-        group_kill_deadline_ns: .None
-        group_wait_deadline_ns: .None
+        group_gone: false
         failed_start: true
     }
 }
@@ -425,7 +430,7 @@ pub fn start(argv: Vec<str>, move opts: RunOptions) -> Run needs { std.sys.Proce
         timeout_ns: timeout_ns
         killed: .None
         kill_deadline_ns: .None
-        stop_deadline_ns: .None
+        sigkill_sent: false
         exited: false
         exit_code: .None
         idle_deadline_ns: .None
@@ -442,9 +447,7 @@ pub fn start(argv: Vec<str>, move opts: RunOptions) -> Run needs { std.sys.Proce
         final_exit_code: .None
         final_held: false
         group_term_sent: false
-        group_kill_sent: false
-        group_kill_deadline_ns: .None
-        group_wait_deadline_ns: .None
+        group_gone: false
         failed_start: false
     }
 }
@@ -457,9 +460,10 @@ pub fn Run.stop(mut run: Run, reason: KillReason) needs { ProcHost } {
     let now = std.perf.now_ns()
     let grace = saturating_ns(KILL_GRACE_MS)
     run.killed = .Some(reason)
-    group_signal(run.pgid, std.os.SIGTERM)
+    send_group_signal(mut run, std.os.SIGTERM)
+    run.group_term_sent = true
+    run.sigkill_sent = false
     run.kill_deadline_ns = .Some(deadline(now, grace))
-    run.stop_deadline_ns = .Some(deadline(now, grace))
 }
 
 enum ReadState { Eof, Data { n: u64 }, Idle }
@@ -512,10 +516,18 @@ fn stow_child(mut run: Run, move c: std.sys.IoChild) needs { std.sys.Process } {
     }
 }
 
+fn detach_remaining(mut r: Run) needs { std.sys.Process } {
+    let child_slot: Option<std.sys.IoChild> = std.mem.replace(mut r.child, .None)
+    match child_slot {
+        .Some(c) => detach_child(move c),
+        .None => {}
+    }
+}
+
 fn into_result(move r: Run) -> ProcResult needs { std.sys.Process } {
     let Run { child, stdout, stderr, killed, final_exit_code, final_held, .. } = move r
     match child {
-        .Some(c) => c.abort(),
+        .Some(c) => detach_child(move c),
         .None => {}
     }
     ProcResult {
@@ -527,10 +539,16 @@ fn into_result(move r: Run) -> ProcResult needs { std.sys.Process } {
     }
 }
 
+fn settle_run(move r: Run) -> PollOutcome needs { std.sys.Process } {
+    let st: Run = move r
+    detach_remaining(mut st)
+    PollOutcome.Done(into_result(move st))
+}
+
 fn poll_finishing(move r: Run) -> PollOutcome needs { std.sys.Process, ProcHost } {
     let st: Run = move r
     let now = std.perf.now_ns()
-    // Reap the direct child if it was not reaped yet, then close every parent-side pipe.
+    // Reap the direct child if it was not reaped yet.
     let child_slot: Option<std.sys.IoChild> = std.mem.replace(mut st.child, .None)
     match child_slot {
         .Some(c) => {
@@ -540,41 +558,31 @@ fn poll_finishing(move r: Run) -> PollOutcome needs { std.sys.Process, ProcHost 
                 std.sys.IoError { kind, .. } => .Err(kind),
             }
             match res {
-                .Ok(.Some(_)) => detach_child(move c),
+                .Ok(.Some(_)) => {
+                    st.exited = true
+                    detach_child(move c)
+                }
                 .Ok(.None) => stow_child(mut st, move c)
                 .Err(_) => stow_child(mut st, move c)
             }
         }
         .None => {}
     }
-    // Finish stopping the whole process group.
-    let alive = group_alive(st.pgid)
-    if !alive {
-        if st.child is .Some(_) {
-            // A live unreaped child keeps the group visible; wait for it to be reaped.
-        } else {
-            return PollOutcome.Done(into_result(move st))
-        }
+    refresh_group_gone(mut st)
+    if st.group_gone {
+        return settle_run(move st)
     }
-    if st.group_kill_sent && st.group_wait_deadline_ns is .Some(d) {
-        // SIGKILL is delivered; a process stuck in the kernel or an unreaped zombie must not
-        // keep the run from settling forever.
-        if now >= d && !(st.child is .Some(_)) {
-            return PollOutcome.Done(into_result(move st))
-        }
-    }
-    if !st.group_term_sent {
-        group_signal(st.pgid, std.os.SIGTERM)
-        st.group_term_sent = true
-        if st.group_kill_deadline_ns is .None {
-            st.group_kill_deadline_ns = .Some(deadline(now, saturating_ns(KILL_GRACE_MS)))
-        }
-    }
-    if st.group_kill_deadline_ns is .Some(d) {
-        if now >= d && !st.group_kill_sent {
-            group_signal(st.pgid, std.sys.SIGKILL)
-            st.group_kill_sent = true
-            st.group_wait_deadline_ns = .Some(deadline(now, saturating_ns(KILL_GRACE_MS)))
+    if st.kill_deadline_ns is .Some(d) {
+        if now >= d {
+            if !st.sigkill_sent {
+                send_group_signal(mut st, std.sys.SIGKILL)
+                st.sigkill_sent = true
+                st.kill_deadline_ns = .Some(deadline(now, saturating_ns(KILL_GRACE_MS)))
+            } else {
+                // Final deadline: settle whatever child remains, detaching it instead of
+                // waiting or aborting, so a kernel-stuck child cannot hold the caller's loop.
+                return settle_run(move st)
+            }
         }
     }
     PollOutcome.Running(st)
@@ -609,14 +617,20 @@ pub fn Run.poll(move run: Run) -> PollOutcome needs { std.sys.Process, ProcHost 
     if r.killed is .None && now >= deadline(r.started_ns, r.timeout_ns) {
         let grace = saturating_ns(KILL_GRACE_MS)
         r.killed = .Some(KillReason.Timeout)
-        group_signal(r.pgid, std.os.SIGTERM)
+        send_group_signal(mut r, std.os.SIGTERM)
+        r.group_term_sent = true
+        r.sigkill_sent = false
         r.kill_deadline_ns = .Some(deadline(now, grace))
-        r.stop_deadline_ns = .Some(deadline(now, grace))
     }
+    let kill_grace_elapsed = false
     if r.kill_deadline_ns is .Some(d) {
         if now >= d {
-            group_signal(r.pgid, std.sys.SIGKILL)
-            r.kill_deadline_ns = .None
+            if !r.sigkill_sent {
+                send_group_signal(mut r, std.sys.SIGKILL)
+                r.sigkill_sent = true
+                r.kill_deadline_ns = .Some(deadline(now, saturating_ns(KILL_GRACE_MS)))
+            }
+            kill_grace_elapsed = true
         }
     }
 
@@ -702,6 +716,7 @@ pub fn Run.poll(move run: Run) -> PollOutcome needs { std.sys.Process, ProcHost 
             .Err(_) => {}
         }
     }
+    refresh_group_gone(mut r)
 
     // Natural close: exit observed and both pipes reached EOF. This is a normal finish;
     // reap the direct child and settle without signalling whatever the group still holds.
@@ -716,11 +731,8 @@ pub fn Run.poll(move run: Run) -> PollOutcome needs { std.sys.Process, ProcHost 
         return poll_finishing(move r)
     }
 
-    // Held-cutoff timers: stopTimer (force), drainTimer (force), idle grace (not forced).
-    let cut = false
-    if r.stop_deadline_ns is .Some(d) {
-        if now >= d { cut = true }
-    }
+    // Held-cutoff timers: kill grace (force), drainTimer (force), idle grace (not forced).
+    let cut = kill_grace_elapsed
     if !cut && r.drain_deadline_ns is .Some(d) {
         if now >= d { cut = true }
     }
@@ -735,13 +747,13 @@ pub fn Run.poll(move run: Run) -> PollOutcome needs { std.sys.Process, ProcHost 
         } else {
             stow_child(mut r, move c)
         }
-        group_signal(r.pgid, std.os.SIGTERM)
-        r.group_term_sent = true
-        r.group_kill_sent = false
-        r.group_kill_deadline_ns = .Some(deadline(now, saturating_ns(KILL_GRACE_MS)))
-        r.group_wait_deadline_ns = .None
-        r.kill_deadline_ns = .None
-        r.stop_deadline_ns = .None
+        if !r.group_term_sent {
+            send_group_signal(mut r, std.os.SIGTERM)
+            r.group_term_sent = true
+        }
+        if !r.sigkill_sent && r.kill_deadline_ns is .None {
+            r.kill_deadline_ns = .Some(deadline(now, saturating_ns(KILL_GRACE_MS)))
+        }
         r.finishing = true
         return poll_finishing(move r)
     }

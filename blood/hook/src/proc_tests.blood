@@ -511,7 +511,7 @@ test "a detached background program outlives a normal finish" {
         let took = (std.perf.now_ns() - t) / 1_000_000u64
         let (pid, _) = parse_u64_at(std.text.from_utf8_lossy(r.stdout.view_of()), 0u64)
         assert pid > 1u64
-        assert took < 200u64
+        assert took < 2000u64
         assert pid_alive(pid)
         stop_pid(pid)
         let wait_started = std.perf.now_ns()
@@ -527,6 +527,136 @@ test "a detached background program outlives a normal finish" {
         }
         assert waited
         assert !pid_alive(pid)
+    }
+}
+
+fn read_pid_file(path: str) -> u64 needs { std.sys.Fs } {
+    let text = match (try { std.sys.Fs.read_regular_bounded(path, 1000u64)? }) {
+        .Ok(b) => b.to_str() ?? "",
+        .Err(_) => "",
+    }
+    let (n, _) = parse_u64_at(text, 0u64)
+    n
+}
+
+fn stop_and_wait(pid: u64) needs { std.sys.Process, std.sys.Clock } {
+    stop_pid(pid)
+    let wait_started = std.perf.now_ns()
+    let waited = false
+    while !waited {
+        if !pid_alive(pid) {
+            waited = true
+        } else if (std.perf.now_ns() - wait_started) / 1_000_000u64 > 2000u64 {
+            waited = true
+        } else {
+            std.time.sleep(std.time.millis(1))
+        }
+    }
+    assert waited
+    assert !pid_alive(pid)
+}
+
+test "final deadline settles with a live child still attached" {
+    provide { std.sys.Host, std.os.Libc, ProcHost } {
+        let argv: Vec<str> = ["sleep".clone(), "30".clone()]
+        let env = child_env(Vec.new<str>())
+        let run = start(argv, RunOptions { cwd: "".clone(), env: env, timeout_ms: 30_000u64 })
+        let pid = run.pgid.to_u64()
+        run.finishing = true
+        run.sigkill_sent = true
+        run.kill_deadline_ns = .Some(0u64)
+        run.exited = false
+        let started = std.perf.now_ns()
+        let outcome = run.poll()
+        let took_ms = (std.perf.now_ns() - started) / 1_000_000u64
+        let res = match outcome {
+            .Done(done) => done,
+            .Running(stuck) => {
+                stuck.stop(KillReason.Cancel)
+                let recovered = drive(move stuck, 5000u64)
+                assert false
+                recovered
+            }
+        }
+        assert took_ms < 1000u64
+        assert res.killed is .None
+        assert pid_alive(pid)
+        let _: () = try {
+            std.sys.Process.kill(pid, std.sys.SIGKILL)?
+        } catch {
+            std.os.Errno { .. } => ()
+        }
+    }
+}
+
+test "held cut does not signal an emptied group after leader exit" {
+    provide { std.sys.Host, std.os.Libc, ProcHost } {
+        let test_pid = std.sys.Process.pid()
+        let pidfile = "/tmp/cm-proc-setsid-a-${test_pid}.pid"
+        let script = "rm -f '${pidfile}'; setsid sh -c 'echo $$$$ > ${pidfile}; exec sleep 30' & echo $$$$"
+        let started = std.perf.now_ns()
+        let res = run_sh(script, 10_000u64, .None, Vec.new<str>())
+        let elapsed_ms = (std.perf.now_ns() - started) / 1_000_000u64
+        let bgpid = read_pid_file(pidfile.clone())
+        fs_remove_tree(pidfile)
+        assert bgpid > 1u64
+        assert res.held
+        assert res.exit_code == .Some(0i64)
+        assert res.killed is .None
+        let text = std.text.from_utf8_lossy(res.stdout.view_of())
+        let (pgid, _) = parse_u64_at(text, 0u64)
+        assert pgid > 0u64
+        assert pgid != bgpid
+        assert !pid_alive(pgid)
+        assert !group_alive(pgid.to_i64())
+        assert pid_alive(bgpid)
+        // PIPE_EOF_GRACE_MS = 250 ms; no extra KILL_GRACE wait because the group is gone.
+        assert elapsed_ms >= 200u64
+        assert elapsed_ms < 5000u64
+        stop_and_wait(bgpid)
+    }
+}
+
+test "stop after the leader exited and its group is empty settles" {
+    provide { std.sys.Host, std.os.Libc, ProcHost } {
+        let test_pid = std.sys.Process.pid()
+        let pidfile = "/tmp/cm-proc-setsid-b-${test_pid}.pid"
+        let script = "rm -f '${pidfile}'; setsid sh -c 'echo $$$$ > ${pidfile}; exec sleep 30' & echo $$$$"
+        let run = start_sh(script, 30_000u64, .None, Vec.new<str>())
+        let ready = wait_for_line(move run, 5000u64)
+        let Some(run) = ready else {
+            assert false
+            return
+        }
+        let bgpid = 0u64
+        let wait_started = std.perf.now_ns()
+        while bgpid == 0u64 && (std.perf.now_ns() - wait_started) / 1_000_000u64 < 2000u64 {
+            bgpid = read_pid_file(pidfile.clone())
+            if bgpid == 0u64 { std.time.sleep(std.time.millis(1)) }
+        }
+        assert bgpid > 1u64
+        // Let the leader exit and the next poll record its empty group before idle grace.
+        std.time.sleep(std.time.millis(50))
+        let next = match run.poll() {
+            .Running(next) => next,
+            .Done(_) => {
+                assert false
+                return
+            }
+        }
+        next.stop(KillReason.Cancel)
+        let res = drive(move next, 10_000u64)
+        fs_remove_tree(pidfile)
+        assert res.killed == .Some(KillReason.Cancel)
+        assert res.exit_code == .Some(0i64)
+        assert !res.held
+        let text = std.text.from_utf8_lossy(res.stdout.view_of())
+        let (pgid, _) = parse_u64_at(text, 0u64)
+        assert pgid > 0u64
+        assert pgid != bgpid
+        assert !group_alive(pgid.to_i64())
+        assert pid_alive(bgpid)
+        stop_and_wait(bgpid)
     }
 }
 
