@@ -416,7 +416,6 @@ export const RESUME_HINT_KEY = "resume-hint"; // §4.3 step 2 onceKey
 export const COMPACT_STATE_KEY = "compact-state"; // §4.3 step 1 onceKey
 export const PENDING_COMPACT_KEY = "pending-compact"; // §4.4 step 2 onceKey
 export const PENDING_COMPACT_META_PREFIX = "pending_compact:"; // ADR-0009 §6 meta key, + session id
-export const PENDING_COMPACT_FLAG = "1";
 // DECISIONS-r11 (B) turn-boundary recall: after a compaction, each UserPromptSubmit ranks journal rows by BM25
 // against the prompt and injects whole rows. RECALL_MIN_SCORE is the -bm25 floor of the top row (rankTexts
 // "any"): on the T-CMP fixtures the asked-for row scores 6.49-10.58 and unrelated prompts top out at 4.08.

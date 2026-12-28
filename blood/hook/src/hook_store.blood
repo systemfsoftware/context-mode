@@ -1,0 +1,1443 @@
+namespace context_mode_hook
+
+// Hook-side project lookup and store access. The command path opens and closes a store per hook
+// process; the server passes the handle owned by its index loop to the same store functions.
+
+pub const HOOK_BUSY_MS: i32 = 250i32
+
+pub struct HookProject {
+    pub agent: str
+    pub session_id: str
+    pub worktree: str
+    pub common_dir: Option<str>
+    pub source_kind: str
+}
+
+pub enum HookProjectResult {
+    Ok(HookProject),
+    NoProject { kind: str },
+    NoGitDir { path: str },
+    Error { label: str, message: str },
+}
+
+pub struct HookStoreError {
+    pub label: str
+    pub message: str
+    pub busy: bool
+}
+
+pub struct HookStoreRef {
+    pub config_dir: str
+    pub project_key: str
+    pub project_dir: str
+    pub db_path: str
+    pub worktree: str
+}
+
+fn hook_source_kind(agent: str) -> str {
+    if agent == "vscode" {
+        return "arg:workspaceFolder".clone()
+    }
+    if agent == "pi" || agent == "omp" {
+        return "pi:ctx.cwd".clone()
+    }
+    "spawn-cwd".clone()
+}
+
+fn hs_first_line(file: str) -> Option<str> needs { std.sys.Fs } {
+    match pt_read_text_lossy(file) {
+        .None => .None,
+        .Some(text) => {
+            let nl = match pt_find_opt(text, "\n") {
+                .Some(v) => v,
+                .None => text.len(),
+            }
+            let line = pt_str_slice(text, 0u64, nl).trim()
+            if line == "" { .None } else { .Some(line) }
+        },
+    }
+}
+
+fn hs_git_dir_at(dot_git: str) -> Option<str> needs { std.sys.Fs } {
+    let git_dir: str = match stat_follow(dot_git) {
+        .None => return .None,
+        .Some(st) => if st.kind is .Dir {
+            dot_git.clone()
+        } else {
+            match hs_first_line(dot_git) {
+                .Some(line) => if line.starts_with("gitdir: ") {
+                    let rest = pt_str_slice(line, 8u64, line.len())
+                    let d0 = pt_dirname(dot_git)
+                    pt_path_resolve(d0.clone(), rest)
+                } else {
+                    return .None
+                },
+                .None => return .None,
+            }
+        },
+    }
+    if pt_exists(std.path.join(git_dir.clone(), "HEAD")) {
+        .Some(git_dir)
+    } else {
+        .None
+    }
+}
+
+pub fn hook_resolve_project(agent: str, session_id: str, ev_cwd: str) -> HookProjectResult needs { std.sys.Fs } {
+    let source = hook_source_kind(agent.clone())
+    if ev_cwd == "" {
+        return .NoProject { kind: source }
+    }
+    let walk = pt_is_abs(ev_cwd)
+    let d = if walk { std.path.normalize(ev_cwd.clone()) } else { ev_cwd.clone() }
+    let mut_cur = d
+    let start = loop {
+        let cur = mut_cur.clone()
+        if pt_exists(cur) {
+            match pt_real_resolve(cur) {
+                .Some(r) => break r,
+                .None => {},
+            }
+        }
+        if !walk {
+            return .NoGitDir { path: ev_cwd.clone() }
+        }
+        let up = pt_dirname(cur).clone()
+        if up == cur {
+            return .NoGitDir { path: ev_cwd.clone() }
+        }
+        mut_cur = up
+    }
+    let mut_c = start.clone()
+    loop {
+        let cur = mut_c.clone()
+        match hs_git_dir_at(std.path.join(cur.clone(), ".git")) {
+            .Some(git_dir) => {
+                let common = match hs_first_line(std.path.join(git_dir.clone(), "commondir")) {
+                    .Some(line) => pt_path_resolve(git_dir.clone(), line),
+                    .None => git_dir.clone(),
+                }
+                let common_real = match pt_real_existing(common) {
+                    .Some(r) => r,
+                    .None => return .Error { label: "Error".clone(), message: "project resolution failed".clone() },
+                }
+                return .Ok(HookProject {
+                    agent: agent.clone(),
+                    session_id: session_id.clone(),
+                    worktree: cur.clone(),
+                    common_dir: .Some(common_real),
+                    source_kind: source.clone(),
+                })
+            },
+            .None => {}
+        }
+        let up = pt_dirname(cur).clone()
+        if up == cur {
+            return .Ok(HookProject {
+                agent: agent.clone(),
+                session_id: session_id.clone(),
+                worktree: start.clone(),
+                common_dir: .None,
+                source_kind: source.clone(),
+            })
+        }
+        mut_c = up
+    }
+}
+
+fn hook_errno_label(code: i32) -> str {
+    let c = if code < 0 { -code } else { code }
+    if c == 1 { return "EPERM".clone() }
+    if c == 2 { return "ENOENT".clone() }
+    if c == 5 { return "EIO".clone() }
+    if c == 12 { return "ENOMEM".clone() }
+    if c == 13 { return "EACCES".clone() }
+    if c == 17 { return "EEXIST".clone() }
+    if c == 20 { return "ENOTDIR".clone() }
+    if c == 21 { return "EISDIR".clone() }
+    if c == 22 { return "EINVAL".clone() }
+    if c == 23 { return "ENFILE".clone() }
+    if c == 24 { return "EMFILE".clone() }
+    if c == 28 { return "ENOSPC".clone() }
+    if c == 30 { return "EROFS".clone() }
+    if c == 36 { return "ENAMETOOLONG".clone() }
+    if c == 39 { return "ENOTEMPTY".clone() }
+    if c == 32 { return "EPIPE".clone() }
+    if c == 11 { return "EAGAIN".clone() }
+    "EIO".clone()
+}
+
+fn hook_errno_desc(code: i32) -> str {
+    let c = if code < 0 { -code } else { code }
+    if c == 1 { return "operation not permitted".clone() }
+    if c == 2 { return "no such file or directory".clone() }
+    if c == 5 { return "input/output error".clone() }
+    if c == 12 { return "cannot allocate memory".clone() }
+    if c == 13 { return "permission denied".clone() }
+    if c == 17 { return "file already exists".clone() }
+    if c == 20 { return "not a directory".clone() }
+    if c == 21 { return "is a directory".clone() }
+    if c == 22 { return "invalid argument".clone() }
+    if c == 23 { return "too many open files in system".clone() }
+    if c == 24 { return "too many open files".clone() }
+    if c == 28 { return "no space left on device".clone() }
+    if c == 30 { return "read-only file system".clone() }
+    if c == 36 { return "file name too long".clone() }
+    if c == 39 { return "directory not empty".clone() }
+    if c == 32 { return "broken pipe".clone() }
+    if c == 11 { return "resource temporarily unavailable".clone() }
+    "input/output error".clone()
+}
+
+fn hook_io_error(kind: std.sys.IoKind, op: str, path: str) -> HookStoreError {
+    let label = store_io_label(kind)
+    let detail = store_io_desc(kind)
+    HookStoreError { label: label.clone(), message: "${label}: ${detail}, ${op} '${path}'", busy: false }
+}
+
+fn hook_shim_error(rc: i32, op: str, path1: str, path2: Option<str>) -> HookStoreError {
+    let label = hook_errno_label(rc)
+    let detail = hook_errno_desc(rc)
+    let where_text = match path2 {
+        .Some(p2) => "'${path1}' -> '${p2}'",
+        .None => "'${path1}'",
+    }
+    HookStoreError { label: label.clone(), message: "${label}: ${detail}, ${op} ${where_text}", busy: false }
+}
+
+pub fn hook_config_dir() -> Result<str, HookStoreError> needs { std.sys.Env, std.sys.Fs } {
+    let raw = match env_nonempty(DATA_DIR_ENV) {
+        .Some(v) => pt_path_resolve("", v),
+        .None => {
+            let home = match env_nonempty("HOME") {
+                .Some(v) => v,
+                .None => match env_nonempty("USERPROFILE") {
+                    .Some(v) => v,
+                    .None => return .Err(HookStoreError {
+                        label: "NO_HOME".clone(),
+                        message: "Env var HOME is not set. Fix: set HOME to your home directory.".clone(),
+                        busy: false,
+                    }),
+                },
+            }
+            if std.path.is_abs(home.clone()) {
+                std.path.join(home, ".context-mode")
+            } else {
+                std.path.join(pt_cwd(), std.path.join(home, ".context-mode"))
+            }
+        },
+    }
+    let made: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(raw.clone())? }
+    match made {
+        .Ok(_) => {}
+        .Err(e) => return .Err(hook_io_error(e.kind, "mkdir", raw.clone())),
+    }
+    match pt_real_existing(raw.clone()) {
+        .Some(r) => .Ok(r),
+        .None => .Ok(raw),
+    }
+}
+
+pub fn hook_store_ref_at(config_dir: str, project: HookProject) -> HookStoreRef {
+    let common = match project.common_dir {
+        .Some(c) => c.clone(),
+        .None => project.worktree.clone(),
+    }
+    let key = idx_sha256_prefix16(common)
+    let project_dir = std.path.join(std.path.join(config_dir.clone(), "projects"), key.clone())
+    let db_path = std.path.join(project_dir.clone(), "context.db")
+    HookStoreRef {
+        config_dir: config_dir.clone(),
+        project_key: key,
+        project_dir,
+        db_path,
+        worktree: project.worktree.clone(),
+    }
+}
+
+pub fn hook_store_ref(project: HookProject) -> Result<HookStoreRef, HookStoreError> needs { std.sys.Env, std.sys.Fs } {
+    let config_dir = hook_config_dir()?
+    .Ok(hook_store_ref_at(config_dir, project))
+}
+
+fn hook_store_label_from_message(message: str) -> str {
+    let i: u64 = 0u64
+    let limit = if message.len < 64u64 { message.len } else { 64u64 }
+    let label = std.bytes.Bytes.new()
+    while i < limit {
+        let b = message.byte(i)
+        if b == 58u8 {
+            if i > 0u64 {
+                return label.to_str() ?? "Error".clone()
+            }
+            return "Error".clone()
+        }
+        if b == 32u8 {
+            return "Error".clone()
+        }
+        label.push_byte(b)
+        i = i + 1u64
+    }
+    "Error".clone()
+}
+
+pub fn hook_store_error(e: StoreError) -> HookStoreError {
+    match e.kind {
+        .DbGone => HookStoreError {
+            label: "DB_GONE".clone(),
+            message: "context.db is gone and its WAL file is still in place. Fix: run ctx_doctor once; it keeps the WAL file in a dated folder and starts a new index.".clone(),
+            busy: false,
+        },
+        .DbCorrupt => HookStoreError {
+            label: "DB_CORRUPT".clone(),
+            message: "context.db failed integrity_check. Fix: run ctx_doctor.".clone(),
+            busy: false,
+        },
+        .SchemaStale => HookStoreError {
+            label: "SCHEMA_STALE".clone(),
+            message: "context.db schema is version ${e.found}, expected ${SCHEMA_VERSION}. Fix: run ctx_doctor.".clone(),
+            busy: false,
+        },
+        .Sqlite => HookStoreError {
+            label: "ERR_SQLITE_ERROR".clone(),
+            message: e.message.clone(),
+            busy: e.code == 5i64,
+        },
+        .Io => HookStoreError {
+            label: hook_store_label_from_message(e.message.clone()),
+            message: e.message.clone(),
+            busy: false,
+        },
+    }
+}
+
+/// Open a project store for one hook process, with the hook's short lock wait.
+pub fn hook_open_ref_store(rec: HookStoreRef) -> Result<u64, HookStoreError> needs { std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite } {
+    let db = match open_store(rec.db_path.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(hook_store_error(e)),
+    }
+    let _ = store_busy_timeout(db, HOOK_BUSY_MS)
+    .Ok(db)
+}
+
+
+// ---------- event decode (PreCompact and Usage) ----------
+
+pub struct HookEvent {
+    pub is_usage: bool
+    pub agent: str
+    pub session_id: str
+    pub cwd: str
+    pub turn: f64
+}
+
+fn hs_js_string_depth(c: std.json.Cursor, depth: u64) -> str {
+    if depth > PT_MAX_NEST_DEPTH {
+        return ""
+    }
+    match pt_jc_kind(c) {
+        .None => "",
+        .Some(k) => {
+            if k is .Str {
+                match pt_jc_as_str(c) {
+                    .Some(s) => s.clone(),
+                    .None => "",
+                }
+            } else if k is .Number {
+                match pt_jc_as_f64(c) {
+                    .Some(n) => pt_f64_to_str(n),
+                    .None => "",
+                }
+            } else if k is .Bool {
+                match pt_jc_as_bool(c) {
+                    .Some(b) => if b { "true" } else { "false" },
+                    .None => "",
+                }
+            } else if k is .Null {
+                "null"
+            } else if k is .Array {
+                let out = std.bytes.Bytes.new()
+                let first = true
+                try {
+                    let it = c
+                    while (it.next_elem()?) is .Some(e) {
+                        if !first {
+                            out.push_byte(',')
+                        }
+                        first = false
+                        match pt_jc_kind(e) {
+                            .Some(ek) => if !(ek is .Null) {
+                                out.push_str(hs_js_string_depth(e, depth + 1u64))
+                            },
+                            .None => {},
+                        }
+                    }
+                } catch {
+                    std.json.Bad { .. } => {}
+                }
+                out.to_str() ?? ""
+            } else {
+                "[object Object]"
+            }
+        },
+    }
+}
+
+fn hs_field_js(c: std.json.Cursor, key: str) -> str {
+    match pt_jc_field(c, key) {
+        .None => "",
+        .Some(v) => if pt_jc_is_null(v) { "" } else { hs_js_string_depth(v, 0u64) },
+    }
+}
+
+fn hs_field_str(c: std.json.Cursor, key: str) -> Option<str> {
+    match pt_jc_field(c, key) {
+        .Some(v) => if pt_jc_is_str(v) { pt_jc_as_str(v) } else { .None },
+        .None => .None,
+    }
+}
+
+fn hs_turn_of(c: std.json.Cursor) -> f64 {
+    match pt_jc_field(c, "turn") {
+        .Some(v) => match pt_jc_kind(v) {
+            .Some(k) => if k is .Number {
+                match pt_jc_as_f64(v) {
+                    .Some(n) => n,
+                    .None => 0.0,
+                }
+            } else {
+                0.0
+            }
+            .None => 0.0,
+        },
+        .None => 0.0,
+    }
+}
+
+pub fn hook_decode_event(agent: str, root: std.json.Cursor) -> Option<HookEvent> {
+    if agent == "vscode" {
+        let camel = pt_jc_has(root, "hookEventName")
+        if camel {
+            let name = match hs_field_str(root, "hookEventName") {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            if name != "preCompact" && name != "PreCompact" {
+                return .None
+            }
+            return .Some(HookEvent {
+                is_usage: false,
+                agent: agent.clone(),
+                session_id: hs_field_js(root, "sessionId"),
+                cwd: hs_field_js(root, "cwd"),
+                turn: 0.0,
+            })
+        }
+        if pt_jc_has(root, "hook_event_name") {
+            let name = match hs_field_str(root, "hook_event_name") {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            if name == "PreCompact" {
+                return .Some(HookEvent {
+                    is_usage: false,
+                    agent: agent.clone(),
+                    session_id: hs_field_js(root, "session_id"),
+                    cwd: hs_field_js(root, "cwd"),
+                    turn: 0.0,
+                })
+            }
+            return .None
+        }
+        let key_order: [str; 5] = ["toolResult", "toolName", "prompt", "source", "trigger"]
+        for key in key_order {
+            if pt_jc_has(root, key) {
+                if key == "trigger" {
+                    return .Some(HookEvent {
+                        is_usage: false,
+                        agent: agent.clone(),
+                        session_id: hs_field_js(root, "sessionId"),
+                        cwd: hs_field_js(root, "cwd"),
+                        turn: 0.0,
+                    })
+                }
+                return .None
+            }
+        }
+        return .None
+    }
+    if agent == "gemini" {
+        match hs_field_str(root, "hook_event_name") {
+            .Some(name) => if name == "PreCompress" {
+                return .Some(HookEvent {
+                    is_usage: false,
+                    agent: agent.clone(),
+                    session_id: hs_field_js(root, "session_id"),
+                    cwd: hs_field_js(root, "cwd"),
+                    turn: 0.0,
+                })
+            },
+            .None => {}
+        }
+        return .None
+    }
+    if agent == "opencode" {
+        let native = match hs_field_str(root, "type") {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        if native == "compaction" {
+            return .Some(HookEvent {
+                is_usage: false,
+                agent: agent.clone(),
+                session_id: hs_field_js(root, "sessionID"),
+                cwd: hs_field_js(root, "directory"),
+                turn: 0.0,
+            })
+        }
+        if native == "step-finish" {
+            return .Some(HookEvent {
+                is_usage: true,
+                agent: agent.clone(),
+                session_id: hs_field_js(root, "sessionID"),
+                cwd: hs_field_js(root, "directory"),
+                turn: hs_turn_of(root),
+            })
+        }
+        return .None
+    }
+    .None
+}
+
+// ---------- fault reporting and answers ----------
+
+fn hook_log_write(root: str, agent: str, stage: str, label: str, message: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if root == "" {
+        return false
+    }
+    let file = std.path.join(root.clone(), HOOK_ERROR_LOG_FILE)
+    let ns = std.time.wall_ns()
+    let sec = ns / 1_000_000_000i64
+    let ms = (ns / 1_000_000i64) % 1000i64
+    let whole = std.time.format_rfc3339(std.time.Timestamp { ns: sec * 1_000_000_000i64 })
+    let end = if whole.ends_with("Z") { whole.len() - 1u64 } else { whole.len() }
+    let prefix = whole[0u64..end]
+    let ms_text = if ms < 10i64 { "00${ms}" } else if ms < 100i64 { "0${ms}" } else { "${ms}" }
+    let ts = "${prefix}.${ms_text}Z"
+    let line = "{\"ts\":${std.json.encode<str>(ts)},\"agent\":${std.json.encode<str>(agent.clone())},\"stage\":${std.json.encode<str>(stage.clone())},\"label\":${std.json.encode<str>(label.clone())},\"message\":${std.json.encode<str>(message.clone())},\"stack\":\"\"}\n"
+    try {
+        std.sys.Fs.make_dir_all(root)?
+        let fd: std.os.Fd = std.sys.Fs.open(file, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, line)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn hook_log(agent: str, stage: str, label: str, message: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match data_root() {
+        .Some(root) => hook_log_write(root, agent, stage, label, message),
+        .None => false,
+    }
+}
+
+pub fn hook_project_fault(agent: str, label: str, message: str) -> Answer needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let _ = hook_log(agent.clone(), "project".clone(), label.clone(), message.clone())
+    std.sys.Stdio.eprintln("hooks: no project: ${label} ${message}")
+    allow_answer()
+}
+
+pub fn hook_store_fault(agent: str, e: HookStoreError) -> Answer needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let _ = hook_log(agent.clone(), "store".clone(), e.label.clone(), e.message.clone())
+    std.sys.Stdio.eprintln("hooks: store failed: ${e.message}")
+    allow_answer()
+}
+
+fn hook_log_at(config_dir: str, agent: str, stage: str, label: str, message: str) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = hook_log_write(config_dir, agent, stage, label, message)
+}
+
+pub fn hook_project_fault_at(agent: str, config_dir: str, label: str, message: str) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    hook_log_at(config_dir, agent, "project".clone(), label.clone(), message.clone())
+    std.sys.Stdio.eprintln("hooks: no project: ${label} ${message}")
+    allow_answer()
+}
+
+pub fn hook_store_fault_at(agent: str, config_dir: str, e: HookStoreError) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    hook_log_at(config_dir, agent, "store".clone(), e.label.clone(), e.message.clone())
+    std.sys.Stdio.eprintln("hooks: store failed: ${e.message}")
+    allow_answer()
+}
+
+fn hook_project_of(agent: str, session_id: str, cwd: str) -> Result<HookProject, Answer> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match hook_resolve_project(agent.clone(), session_id, cwd) {
+        .Ok(p) => .Ok(p),
+        .NoProject { kind } => {
+            let message = "Project source ${kind} is missing. Fix: run ctx_doctor."
+            .Err(hook_project_fault(agent, "NO_PROJECT".clone(), message))
+        },
+        .NoGitDir { path } => {
+            let message = "No git repository at ${path}. Fix: run context-mode inside a git repository."
+            .Err(hook_project_fault(agent, "NO_GIT_DIR".clone(), message))
+        },
+        .Error { label, message } => .Err(hook_project_fault(agent, label, message)),
+    }
+}
+
+// ---------- PreCompact ----------
+
+pub fn hook_precompact_write(db: u64, agent: str, session_id: str) -> Result<(), StoreError> needs { Sqlite } {
+    store_meta_set(db, "pending_compact:${session_id.clone()}", "1")?
+    if (agent == "gemini" || agent == "vscode") && session_id != "" {
+        let seq = store_max_seq(db)?
+        let source = store_max_source_id(db)?
+        let value = "{\"seq\":${seq},\"source\":${source}}"
+        store_meta_set(db, "compacted:${session_id.clone()}", value)?
+    }
+    if session_id != "" {
+        let _ = store_clear_lost_bets(db, session_id.clone())
+    }
+    .Ok(())
+}
+
+pub fn hook_event_with_store(agent: str, config_dir: str, rec: HookStoreRef, db: u64, ev: HookEvent) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite } {
+    if ev.is_usage {
+        return hook_usage_with_store(agent, rec, db, ev.session_id, ev.turn)
+    }
+    hook_precompact_with_store_at(config_dir, agent, db, ev.session_id)
+}
+
+pub fn hook_precompact_answer(agent: str, session_id: str, cwd: str) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, ShimSafe, Sqlite } {
+    let project = match hook_project_of(agent.clone(), session_id.clone(), cwd.clone()) {
+        .Ok(p) => p,
+        .Err(ans) => return ans,
+    }
+    let rec = match hook_store_ref(project) {
+        .Ok(r) => r,
+        .Err(e) => return hook_store_fault(agent, e),
+    }
+    let db = match hook_open_ref_store(rec.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return hook_store_fault(agent, e),
+    }
+    let log_root = match data_root() {
+        .Some(r) => r,
+        .None => rec.config_dir.clone(),
+    }
+    let ev = HookEvent { is_usage: false, agent: agent.clone(), session_id: session_id.clone(), cwd: cwd.clone(), turn: 0.0 }
+    let ans = hook_event_with_store(agent, log_root, rec, db, ev)
+    close_store(db)
+    ans
+}
+
+// ---------- Usage ----------
+
+fn hook_usage_row(agent: str, worktree: str, session_id: str, turn: f64) -> HookRow {
+    HookRow {
+        session_id: session_id.clone(),
+        worktree: worktree.clone(),
+        agent: agent.clone(),
+        kind: "cost".clone(),
+        tool: .None,
+        key: .None,
+        path: .None,
+        ok: 1i64,
+        exit_code: .None,
+        bytes: 0i64,
+        body: "".clone(),
+        turn: turn,
+        sandbox_bytes: 0i64,
+        returned_bytes: 0i64,
+        subagent: .None,
+        call_id: .None,
+    }
+}
+
+pub fn hook_journal_fault(message: str) -> Answer needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("hooks: journal write failed: ${message}")
+    allow_answer()
+}
+
+
+pub fn hook_store_error_answer_at(agent: str, config_dir: str, is_usage: bool, e: HookStoreError) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    if is_usage {
+        return hook_journal_fault(e.message)
+    }
+    hook_store_fault_at(agent, config_dir, e)
+}
+
+pub fn hook_precompact_with_store_at(config_dir: str, agent: str, db: u64, session_id: str) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, Sqlite } {
+    match hook_precompact_write(db, agent.clone(), session_id) {
+        .Ok(_) => allow_answer(),
+        .Err(e) => hook_store_fault_at(agent, config_dir, hook_store_error(e)),
+    }
+}
+
+// ---------- spool: files, compatible with src/core/hooks/spool.ts ----------
+
+const SPOOL_DIR_NAME: str = "pending"
+const SPOOL_OP_SUFFIX: str = ".json"
+const SPOOL_CLAIM_SUFFIX: str = ".claim"
+const SPOOL_BAD_SUFFIX: str = ".bad"
+const SPOOL_CLAIM_STALE_MS: i64 = 30000i64
+const SPOOL_DRAIN_MS: i64 = 1000i64
+const SPOOL_DONE_PREFIX: str = "spool_done:"
+
+enum SpoolSeenVal {
+    Num { v: f64 }
+    Str { v: str }
+}
+
+enum SpoolOp {
+    Row { row: HookRow, at: Option<i64> }
+    Src {
+        id: Option<i64>,
+        session_id: str,
+        worktree: str,
+        agent: str,
+        kind: str,
+        label: str,
+        created_ms: i64,
+        text: str,
+        max_bytes: i64,
+        units: bool,
+    }
+    Seen { key: str, add: Vec<SpoolSeenVal> }
+    Sub { call_id: str, agent: str, subagent: str }
+}
+
+enum HookApplyResult {
+    Ok,
+    Busy,
+    Failed { message: str }
+}
+
+fn hs_jstr(s: str) -> str {
+    std.json.encode<str>(s.clone())
+}
+
+fn hs_opt_str_json(v: Option<str>) -> str {
+    match v {
+        .Some(s) => hs_jstr(s),
+        .None => "null".clone(),
+    }
+}
+
+fn hs_opt_i_json(v: Option<i64>) -> str {
+    match v {
+        .Some(n) => "${n}",
+        .None => "null".clone(),
+    }
+}
+
+fn hs_pad_left(s: str, width: u64, ch: u8) -> str {
+    if s.len() >= width {
+        return s.clone()
+    }
+    let b = std.bytes.Bytes.new()
+    let pad = width - s.len()
+    let i: u64 = 0u64
+    while i < pad {
+        b.push_byte(ch)
+        i = i + 1u64
+    }
+    b.push_str(s.clone())
+    b.to_str() ?? ""
+}
+
+fn hs_str_or(c: std.json.Cursor, key: str) -> str {
+    match hs_field_str(c, key) {
+        .Some(v) => v.clone(),
+        .None => "".clone(),
+    }
+}
+
+fn hs_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    match hs_field_str(c, key) {
+        .Some(v) => .Some(v.clone()),
+        .None => .None,
+    }
+}
+
+fn hs_num_opt(c: std.json.Cursor, key: str) -> Option<f64> {
+    match pt_jc_field(c, key) {
+        .Some(v) => match pt_jc_kind(v) {
+            .Some(k) => if k is .Number { pt_jc_as_f64(v) } else { .None },
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn hs_i64_or(c: std.json.Cursor, key: str, fallback: i64) -> i64 {
+    match hs_num_opt(c, key) {
+        .Some(n) => n.to_i64(),
+        .None => fallback,
+    }
+}
+
+fn hs_i64_opt(c: std.json.Cursor, key: str) -> Option<i64> {
+    match pt_jc_field(c, key) {
+        .Some(v) => match pt_jc_kind(v) {
+            .Some(k) => if k is .Number {
+                match pt_jc_as_f64(v) {
+                    .Some(n) => .Some(n.to_i64()),
+                    .None => .None,
+                }
+            } else if k is .Null {
+                .None
+            } else {
+                .None
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn hs_bool_or(c: std.json.Cursor, key: str, fallback: bool) -> bool {
+    match pt_jc_field(c, key) {
+        .Some(v) => match pt_jc_as_bool(v) {
+            .Some(b) => b,
+            .None => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+fn hook_row_op_json(row: HookRow, at: i64) -> str {
+    let sid = hs_jstr(row.session_id.clone())
+    let wt = hs_jstr(row.worktree.clone())
+    let ag = hs_jstr(row.agent.clone())
+    let kd = hs_jstr(row.kind.clone())
+    let tool = hs_opt_str_json(row.tool.clone())
+    let key = hs_opt_str_json(row.key.clone())
+    let path = hs_opt_str_json(row.path.clone())
+    let exit_code = hs_opt_i_json(row.exit_code)
+    let body = hs_jstr(row.body.clone())
+    let turn = pt_f64_to_str(row.turn)
+    let mut_out = "{\"t\":\"row\",\"row\":{\"session_id\":${sid},\"worktree\":${wt},\"agent\":${ag},\"kind\":${kd},\"tool\":${tool},\"key\":${key},\"path\":${path},\"ok\":${row.ok},\"exit_code\":${exit_code},\"bytes\":${row.bytes},\"body\":${body},\"turn\":${turn},\"sandbox_bytes\":${row.sandbox_bytes},\"returned_bytes\":${row.returned_bytes}"
+    match row.subagent {
+        .Some(s) => mut_out = "${mut_out},\"subagent\":${hs_jstr(s)}",
+        .None => {}
+    }
+    match row.call_id {
+        .Some(s) => mut_out = "${mut_out},\"call_id\":${hs_jstr(s)}",
+        .None => {}
+    }
+    "${mut_out}},\"at\":${at}}"
+}
+
+fn hook_spool_row(rec: HookStoreRef, row: HookRow, at: i64) -> Result<(), HookStoreError> needs { std.sys.Fs, std.sys.Clock, ShimSafe } {
+    let dir = std.path.join(rec.project_dir.clone(), SPOOL_DIR_NAME)
+    let made: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(dir.clone())? }
+    match made {
+        .Ok(_) => {}
+        .Err(e) => return .Err(hook_io_error(e.kind, "mkdir", dir)),
+    }
+    let ms = std.time.wall_ns() / 1_000_000i64
+    let padded = hs_pad_left(std.text.show(ms), 15u64, '0')
+    let base = "${padded}-${new_uuid()}-000000"
+    let tmp = std.path.join(dir.clone(), "${base}.tmp")
+    let finalp = std.path.join(dir, "${base}${SPOOL_OP_SUFFIX}")
+    let text = hook_row_op_json(row, at)
+    let opened: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Fs.open(tmp.clone(), .Truncate)? }
+    let fd = match opened {
+        .Ok(f) => f,
+        .Err(e) => return .Err(hook_io_error(e.kind, "open", tmp)),
+    }
+    let wrote: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, text)?
+    }
+    match wrote {
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Err(hook_io_error(e.kind, "write", tmp))
+        },
+        .Ok(_) => {},
+    }
+    std.sys.Fs.close_quiet(move fd)
+    let tb = std.bytes.of_str(tmp.clone())
+    let fb = std.bytes.of_str(finalp.clone())
+    let rc = ShimSafe.rename(tb.view_of(), fb.view_of())
+    if rc != 0i32 {
+        return .Err(hook_shim_error(rc, "rename", tmp, Option.Some(finalp)))
+    }
+    .Ok(())
+}
+
+fn hs_parse_row(c: std.json.Cursor) -> HookRow {
+    HookRow {
+        session_id: hs_str_or(c, "session_id"),
+        worktree: hs_str_or(c, "worktree"),
+        agent: hs_str_or(c, "agent"),
+        kind: hs_str_or(c, "kind"),
+        tool: hs_opt_str(c, "tool"),
+        key: hs_opt_str(c, "key"),
+        path: hs_opt_str(c, "path"),
+        ok: hs_i64_or(c, "ok", 0i64),
+        exit_code: hs_i64_opt(c, "exit_code"),
+        bytes: hs_i64_or(c, "bytes", 0i64),
+        body: hs_str_or(c, "body"),
+        turn: match hs_num_opt(c, "turn") { .Some(v) => v, .None => 0.0 },
+        sandbox_bytes: hs_i64_or(c, "sandbox_bytes", 0i64),
+        returned_bytes: hs_i64_or(c, "returned_bytes", 0i64),
+        subagent: hs_opt_str(c, "subagent"),
+        call_id: hs_opt_str(c, "call_id"),
+    }
+}
+
+fn hs_parse_seen_vals(c: std.json.Cursor) -> Vec<SpoolSeenVal> {
+    let out: Vec<SpoolSeenVal> = []
+    let i: u64 = 0u64
+    loop {
+        match pt_jc_at(c, i) {
+            .Some(e) => {
+                match pt_jc_kind(e) {
+                    .Some(k) => {
+                        if k is .Str {
+                            match pt_jc_as_str(e) {
+                                .Some(s) => out.push(SpoolSeenVal.Str { v: s.clone() }),
+                                .None => {}
+                            }
+                        } else if k is .Number {
+                            match pt_jc_as_f64(e) {
+                                .Some(n) => out.push(SpoolSeenVal.Num { v: n }),
+                                .None => {}
+                            }
+                        }
+                    },
+                    .None => {}
+                }
+            },
+            .None => break,
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+fn hs_parse_seen_list(value: Option<str>) -> Vec<SpoolSeenVal> {
+    let text = match value {
+        .Some(v) => v,
+        .None => return [],
+    }
+    let bytes = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let ok: bool = try {
+        let scan = c
+        scan.skip_value()?
+        scan.at_end() && pt_jc_is_arr(c)
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !ok {
+        return []
+    }
+    hs_parse_seen_vals(c)
+}
+
+fn hs_seen_eq(a: SpoolSeenVal, b: SpoolSeenVal) -> bool {
+    match a {
+        .Num { v: x } => match b {
+            .Num { v: y } => x == y,
+            .Str { .. } => false,
+        },
+        .Str { v: x } => match b {
+            .Num { .. } => false,
+            .Str { v: y } => x == y,
+        },
+    }
+}
+
+fn hs_seen_contains(list: Vec<SpoolSeenVal>, value: SpoolSeenVal) -> bool {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if hs_seen_eq(list[i], value) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn hs_seen_json(vals: Vec<SpoolSeenVal>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('[')
+    let i: u64 = 0u64
+    while i < vals.len() {
+        if i > 0u64 {
+            b.push_byte(',')
+        }
+        match vals[i] {
+            .Num { v } => b.push_str(pt_f64_to_str(v)),
+            .Str { v } => b.push_str(std.json.encode<str>(v.clone())),
+        }
+        i = i + 1u64
+    }
+    b.push_byte(']')
+    b.to_str() ?? "[]"
+}
+
+fn hs_parse_src(root: std.json.Cursor) -> Result<SpoolOp, str> {
+    let sc = match pt_jc_field(root, "src") {
+        .Some(v) => if pt_jc_is_obj(v) { v } else { return .Err("src is not an object".clone()) },
+        .None => return .Err("missing src".clone()),
+    }
+    let text = match hs_field_str(root, "text") {
+        .Some(v) => v.clone(),
+        .None => return .Err("text is not a string".clone()),
+    }
+    let id: Option<i64> = match pt_jc_field(root, "id") {
+        .Some(v) => {
+            let inner: Option<i64> = match pt_jc_kind(v) {
+                .Some(k) => if k is .Null {
+                    .None
+                } else if k is .Number {
+                    match pt_jc_as_f64(v) { .Some(n) => .Some(n.to_i64()), .None => .None }
+                } else {
+                    .None
+                },
+                .None => .None,
+            }
+            inner
+        },
+        .None => .None,
+    }
+    let max_bytes = hs_i64_or(root, "max", 4096i64)
+    .Ok(SpoolOp.Src {
+        id: id,
+        session_id: hs_str_or(sc, "sessionId"),
+        worktree: hs_str_or(sc, "worktree"),
+        agent: hs_str_or(sc, "agent"),
+        kind: hs_str_or(sc, "kind"),
+        label: hs_str_or(sc, "label"),
+        created_ms: hs_i64_or(sc, "createdAt", 0i64),
+        text: text,
+        max_bytes: max_bytes,
+        units: hs_bool_or(root, "units", false),
+    })
+}
+
+fn hs_parse_spool(root: std.json.Cursor) -> Result<SpoolOp, str> {
+    let t = hs_str_or(root, "t")
+    if t == "row" {
+        let rc = match pt_jc_field(root, "row") {
+            .Some(v) => if pt_jc_is_obj(v) { v } else { return .Err("row is not an object".clone()) },
+            .None => return .Err("missing row".clone()),
+        }
+        return .Ok(SpoolOp.Row { row: hs_parse_row(rc), at: hs_i64_opt(root, "at") })
+    }
+    if t == "sub" {
+        return .Ok(SpoolOp.Sub {
+            call_id: hs_str_or(root, "callId"),
+            agent: hs_str_or(root, "agent"),
+            subagent: hs_str_or(root, "subagent"),
+        })
+    }
+    if t == "seen" {
+        let key = hs_str_or(root, "key")
+        let add: Vec<SpoolSeenVal> = match pt_jc_field(root, "add") {
+            .Some(v) => if pt_jc_is_arr(v) { hs_parse_seen_vals(v) } else { [] },
+            .None => [],
+        }
+        return .Ok(SpoolOp.Seen { key: key, add: add })
+    }
+    hs_parse_src(root)
+}
+
+fn store_err_busy(e: StoreError) -> bool {
+    e.kind is .Sqlite && e.code == 5i64
+}
+
+fn hook_apply_seen_tx(db: u64, key: str, add: Vec<SpoolSeenVal>) -> Result<(), StoreError> needs { Sqlite } {
+    let existing = store_meta_get(db, key.clone())?
+    let mut_out = hs_parse_seen_list(existing)
+    let mut_count = false
+    let ai: u64 = 0u64
+    while ai < add.len() {
+        let v = add[ai].clone()
+        if !hs_seen_contains(mut_out.clone(), v.clone()) {
+            mut_out.push(v)
+            mut_count = true
+        }
+        ai = ai + 1u64
+    }
+    if mut_count {
+        let _ = store_meta_put_tx(db, key, hs_seen_json(mut_out))?
+    }
+    .Ok(())
+}
+
+fn hook_apply_op_tx(db: u64, op: SpoolOp, now_ms: i64) -> Result<(), StoreError> needs { Sqlite } {
+    match op {
+        SpoolOp.Row { row, at } => {
+            let ts = match at { .Some(v) => v, .None => now_ms }
+            let _ = store_append_hook_row_in_tx(db, row, ts)?
+            .Ok(())
+        },
+        SpoolOp.Sub { call_id, agent, subagent } => {
+            let _ = store_tag_subagent_in_tx(db, call_id, agent, subagent)?
+            .Ok(())
+        },
+        SpoolOp.Seen { key, add } => hook_apply_seen_tx(db, key, add),
+        SpoolOp.Src { id, session_id, worktree, agent, kind, label, created_ms, text, max_bytes, units } => {
+            store_hook_src_tx(db, id, session_id, worktree, agent, kind, label, created_ms, text, max_bytes, units)
+        },
+    }
+}
+
+fn hook_apply_result(e: StoreError) -> HookApplyResult {
+    if store_err_busy(e) {
+        .Busy
+    } else {
+        .Failed { message: e.message.clone() }
+    }
+}
+
+fn hook_drain_apply(db: u64, name: str, op: SpoolOp, now_ms: i64) -> HookApplyResult needs { Sqlite } {
+    match store_tx_begin(db) {
+        .Ok(_) => {}
+        .Err(e) => return hook_apply_result(e),
+    }
+    match store_spool_marker_get(db, name.clone()) {
+        .Ok(already) => if already {
+            let _ = store_tx_rollback(db)
+            return .Ok
+        },
+        .Err(e) => {
+            let _ = store_tx_rollback(db)
+            return hook_apply_result(e)
+        },
+    }
+    match hook_apply_op_tx(db, op, now_ms) {
+        .Ok(_) => {},
+        .Err(e) => {
+            let _ = store_tx_rollback(db)
+            return hook_apply_result(e)
+        },
+    }
+    match store_spool_marker_put_tx(db, name) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let _ = store_tx_rollback(db)
+            return hook_apply_result(e)
+        },
+    }
+    match store_tx_commit(db) {
+        .Ok(_) => .Ok,
+        .Err(e) => {
+            let _ = store_tx_rollback(db)
+            hook_apply_result(e)
+        },
+    }
+}
+
+fn hs_sort_names(mut names: Vec<str>) {
+    let mut_i: u64 = 1u64
+    while mut_i < names.len() {
+        let key = names[mut_i].clone()
+        let mut_j = mut_i
+        while mut_j > 0u64 && names[mut_j - 1u64] > key {
+            names[mut_j] = names[mut_j - 1u64].clone()
+            mut_j = mut_j - 1u64
+        }
+        names[mut_j] = key
+        mut_i = mut_i + 1u64
+    }
+}
+
+fn hook_cleanup_markers(dir: str, db: u64) needs { std.sys.Fs, Sqlite } {
+    let keys = match store_spool_marker_keys(db) {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let key = keys[i].clone()
+        if key.starts_with(SPOOL_DONE_PREFIX) && key.len() > SPOOL_DONE_PREFIX.len() {
+            let name = key[SPOOL_DONE_PREFIX.len()..key.len()].clone()
+            let f1 = std.path.join(dir.clone(), name.clone())
+            let f2 = "${f1}${SPOOL_CLAIM_SUFFIX}"
+            if !pt_exists(f1) && !pt_exists(f2) {
+                let _ = store_meta_delete(db, key)
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+fn hook_rewrite_file(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let opened: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Fs.open(path.clone(), .Truncate)? }
+    let fd = match opened {
+        .Ok(f) => f,
+        .Err(_) => return false,
+    }
+    let wrote: Result<(), std.sys.IoError> = try { std.sys.Fs.write_all(fd, bytes.view_of())? }
+    std.sys.Fs.close_quiet(move fd)
+    match wrote { .Ok(_) => true, .Err(_) => false }
+}
+
+pub fn hook_drain(rec: HookStoreRef, db: u64) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite } {
+    let dir = std.path.join(rec.project_dir.clone(), SPOOL_DIR_NAME)
+    let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { std.sys.Fs.list(dir.clone())? }
+    let entries = match listed {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let names: Vec<str> = []
+    let ei: u64 = 0u64
+    while ei < entries.len() {
+        names.push(entries[ei].name.clone())
+        ei = ei + 1u64
+    }
+    hook_cleanup_markers(dir.clone(), db)
+    hs_sort_names(mut names)
+    let sorted = names
+    let start_ms = std.time.wall_ns() / 1_000_000i64
+    let si: u64 = 0u64
+    while si < sorted.len() {
+        let now_ms = std.time.wall_ns() / 1_000_000i64
+        if now_ms - start_ms > SPOOL_DRAIN_MS {
+            return false
+        }
+        let name = sorted[si].clone()
+        si = si + 1u64
+        let is_claim = name.ends_with(".json.claim")
+        let is_op = name.ends_with(".json")
+        if !is_claim && !is_op {
+            continue
+        }
+        let base = if is_claim {
+            name[0u64..name.len() - SPOOL_CLAIM_SUFFIX.len()].clone()
+        } else {
+            name.clone()
+        }
+        let finalp = std.path.join(dir.clone(), base.clone())
+        let claimp = "${finalp}${SPOOL_CLAIM_SUFFIX}"
+        if is_claim {
+            let curp = std.path.join(dir.clone(), name.clone())
+            let marker = match store_spool_marker_get(db, base.clone()) {
+                .Ok(v) => v,
+                .Err(_) => false,
+            }
+            if marker {
+                let pb = std.bytes.of_str(curp.clone())
+                let _ = ShimSafe.unlink(pb.view_of())
+                let _ = store_meta_delete(db, "${SPOOL_DONE_PREFIX}${base.clone()}")
+                continue
+            }
+            let lst = try { std.sys.Fs.lstat(curp.clone())? }
+            let stale = match lst {
+                .Ok(st) => (now_ms - st.modified.ns / 1_000_000i64) >= SPOOL_CLAIM_STALE_MS,
+                .Err(_) => continue,
+            }
+            if !stale {
+                continue
+            }
+            let ab = std.bytes.of_str(curp.clone())
+            let bb = std.bytes.of_str(finalp.clone())
+            let rrc = ShimSafe.rename(ab.view_of(), bb.view_of())
+            if rrc != 0i32 {
+                continue
+            }
+        }
+        let fb = std.bytes.of_str(finalp.clone())
+        let cb = std.bytes.of_str(claimp.clone())
+        let rc = ShimSafe.rename(fb.view_of(), cb.view_of())
+        if rc != 0i32 {
+            continue
+        }
+        let raw = match pt_read_bytes(claimp.clone()) {
+            .Some(v) => v,
+            .None => {
+                std.sys.Stdio.eprintln("hooks: pending write unreadable: cannot read pending file")
+                let a = std.bytes.of_str(claimp.clone())
+                let b = std.bytes.of_str("${finalp}${SPOOL_BAD_SUFFIX}")
+                let _ = ShimSafe.rename(a.view_of(), b.view_of())
+                continue
+            },
+        }
+        let lst2 = try { std.sys.Fs.lstat(claimp.clone())? }
+        let touch = match lst2 {
+            .Ok(st) => (now_ms - st.modified.ns / 1_000_000i64) >= SPOOL_CLAIM_STALE_MS,
+            .Err(_) => false,
+        }
+        if touch {
+            let _ = hook_rewrite_file(claimp.clone(), raw.clone())
+        }
+        let root = match valid_json_root(raw.view_of()) {
+            .Some(r) => r,
+            .None => {
+                std.sys.Stdio.eprintln("hooks: pending write unreadable: Unexpected token in JSON")
+                let a = std.bytes.of_str(claimp.clone())
+                let b = std.bytes.of_str("${finalp}${SPOOL_BAD_SUFFIX}")
+                let _ = ShimSafe.rename(a.view_of(), b.view_of())
+                continue
+            },
+        }
+        let op = match hs_parse_spool(root) {
+            .Ok(v) => v,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("hooks: pending write failed: ${msg}")
+                let a = std.bytes.of_str(claimp.clone())
+                let b = std.bytes.of_str("${finalp}${SPOOL_BAD_SUFFIX}")
+                let _ = ShimSafe.rename(a.view_of(), b.view_of())
+                continue
+            },
+        }
+        let res = hook_drain_apply(db, base.clone(), op, now_ms)
+        match res {
+            .Ok => {
+                let a = std.bytes.of_str(claimp.clone())
+                let urc = ShimSafe.unlink(a.view_of())
+                if urc == 0i32 {
+                    let _ = store_meta_delete(db, "${SPOOL_DONE_PREFIX}${base.clone()}")
+                }
+            },
+            .Busy => {
+                let a = std.bytes.of_str(claimp.clone())
+                let b = std.bytes.of_str(finalp.clone())
+                let _ = ShimSafe.rename(a.view_of(), b.view_of())
+                return true
+            },
+            .Failed { message } => {
+                std.sys.Stdio.eprintln("hooks: pending write failed: ${message}")
+                let a = std.bytes.of_str(claimp.clone())
+                let b = std.bytes.of_str("${finalp}${SPOOL_BAD_SUFFIX}")
+                let _ = ShimSafe.rename(a.view_of(), b.view_of())
+            },
+        }
+    }
+    hook_cleanup_markers(dir, db)
+    false
+}
+
+pub fn hook_usage_with_store(agent: str, rec: HookStoreRef, db: u64, session_id: str, turn: f64) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite } {
+    let at = std.time.wall_ns() / 1_000_000i64
+    let row = hook_usage_row(agent.clone(), rec.worktree.clone(), session_id, turn)
+    if hook_drain(rec.clone(), db) {
+        let sp = hook_spool_row(rec, row, at)
+        return match sp {
+            .Ok(_) => allow_answer(),
+            .Err(se) => hook_journal_fault(se.message),
+        }
+    }
+    let result = store_append_hook_row(db, row.clone(), at)
+    match result {
+        .Ok(_) => allow_answer(),
+        .Err(e) => {
+            let he = hook_store_error(e)
+            if he.busy {
+                let sp = hook_spool_row(rec, row, at)
+                match sp {
+                    .Ok(_) => allow_answer(),
+                    .Err(se) => hook_journal_fault(se.message),
+                }
+            } else {
+                hook_journal_fault(he.message)
+            }
+        },
+    }
+}
+
+pub fn hook_usage_answer(agent: str, session_id: str, cwd: str, turn: f64) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, ShimSafe, Sqlite } {
+    let project = match hook_project_of(agent.clone(), session_id.clone(), cwd.clone()) {
+        .Ok(p) => p,
+        .Err(ans) => return ans,
+    }
+    let rec = match hook_store_ref(project.clone()) {
+        .Ok(r) => r,
+        .Err(e) => return hook_journal_fault(e.message),
+    }
+    let db = match hook_open_ref_store(rec.clone()) {
+        .Ok(v) => v,
+        .Err(he) => {
+            if he.busy {
+                let at = std.time.wall_ns() / 1_000_000i64
+                let row = hook_usage_row(agent.clone(), rec.worktree.clone(), session_id.clone(), turn)
+                let sp = hook_spool_row(rec, row, at)
+                return match sp {
+                    .Ok(_) => allow_answer(),
+                    .Err(se) => hook_journal_fault(se.message),
+                }
+            }
+            return hook_journal_fault(he.message)
+        },
+    }
+    let ev = HookEvent { is_usage: true, agent: agent.clone(), session_id: session_id.clone(), cwd: cwd.clone(), turn: turn }
+    let ans = hook_event_with_store(agent, rec.config_dir.clone(), rec, db, ev)
+    close_store(db)
+    ans
+}
+
+fn hook_store_job_answer(agent: str, config_dir: str, ev: HookEvent, mut stores: Vec<StoreEntry>) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite } {
+    let project = match hook_resolve_project(agent.clone(), ev.session_id.clone(), ev.cwd.clone()) {
+        .Ok(p) => p,
+        .NoProject { kind: pk } => {
+            let message = "Project source ${pk} is missing. Fix: run ctx_doctor."
+            return hook_project_fault_at(agent.clone(), config_dir, "NO_PROJECT".clone(), message)
+        },
+        .NoGitDir { path: gp } => {
+            let message = "No git repository at ${gp}. Fix: run context-mode inside a git repository."
+            return hook_project_fault_at(agent.clone(), config_dir, "NO_GIT_DIR".clone(), message)
+        },
+        .Error { label: el, message: em } => {
+            return hook_project_fault_at(agent.clone(), config_dir, el, em)
+        },
+    }
+    if config_dir == "" {
+        let he = HookStoreError { label: "NO_HOME".clone(), message: "Env var HOME is not set. Fix: set HOME to your home directory.".clone(), busy: false }
+        return hook_store_error_answer_at(agent, config_dir, ev.is_usage, he)
+    }
+    let rec = hook_store_ref_at(config_dir.clone(), project)
+    let mut_db: Option<u64> = .None
+    let si = 0u64
+    while si < stores.len() {
+        if stores[si].path == rec.db_path {
+            mut_db = .Some(stores[si].handle)
+            break
+        }
+        si = si + 1u64
+    }
+    let db = match mut_db {
+        .Some(h) => h,
+        .None => match hook_open_ref_store(rec.clone()) {
+            .Ok(h) => {
+                stores.push(StoreEntry { path: rec.db_path.clone(), handle: h })
+                h
+            },
+            .Err(e) => return hook_store_error_answer_at(agent, config_dir, ev.is_usage, e),
+        },
+    }
+    let _ = store_busy_timeout(db, HOOK_BUSY_MS)
+    let ans = hook_event_with_store(agent, config_dir, rec, db, ev)
+    let _ = store_busy_timeout(db, 5000i32)
+    ans
+}
+
+pub fn hook_store_job(msg: str, agent: str, config_dir: str, mut stores: Vec<StoreEntry>) -> Option<str> needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite } {
+    let bytes = std.bytes.of_str(msg.clone())
+    let c = std.json.Cursor.new(bytes.view_of())
+    let host_id = match raw_field(c, "hostIdRaw") { .Some(v) => v, .None => return .None }
+    let params = match raw_field(c, "params") { .Some(v) => v, .None => "{}".clone() }
+    let pb = std.bytes.of_str(params)
+    let root_opt = valid_json_root(pb.view_of())
+    let ev_opt: Option<HookEvent> = match root_opt {
+        .Some(r) => hook_decode_event(agent.clone(), r),
+        .None => .None,
+    }
+    let ans = match ev_opt {
+        .Some(ev) => hook_store_job_answer(agent.clone(), config_dir, ev, mut stores),
+        .None => allow_answer(),
+    }
+    if ans.stderr.len > 0 {
+        std.sys.Stdio.eprintln(ans.stderr.clone())
+    }
+    let code: i64 = ans.exit_code.to_i64()
+    let result = "{\"stdout\":${quote_json(ans.stdout)},\"exitCode\":$code}"
+    .Some("{\"jsonrpc\":\"2.0\",\"id\":$host_id,\"result\":$result}")
+}

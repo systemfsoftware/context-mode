@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import path, { dirname, join, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { handleHook } from "../src/core/hooks/dispatch.ts";
-import { ctxSearch } from "./_lib/binary-tools.mjs";
+import { callBinaryHook, ctxSearch } from "./_lib/binary-tools.mjs";
 import { ctxStats } from "../src/core/tools/stats.ts";
 import { chunkText } from "../src/core/index/chunk.ts";
 import { getAdapter, ADAPTERS, hasRecall, hasReplace } from "../src/adapters/table.ts";
@@ -173,18 +173,20 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
   test("PreCompact (vscode, pending-flag): sets the pending_compact meta key", async () => {
     // D-HF-VSCODE-PROJECT-1: a vscode hook resolves its project from the payload cwd.
     const p = cc({ hook_event_name: "PreCompact" });
-    await handleHook("vscode", p, { ...env, CLAUDE_PROJECT_DIR: "" });
+    assert.deepEqual(await callBinaryHook("vscode", p, { env: { ...env, CLAUDE_PROJECT_DIR: "" }, cwd: repo }), { stdout: "", stderr: "", exitCode: 0 });
     assert.deepEqual(query("SELECT value FROM meta WHERE key = ?", PENDING_COMPACT_META_PREFIX + p.session_id).map((r) => r.value), ["1"]);
     // No cwd in the payload: no project, so no flag.
     const q = cc({ hook_event_name: "PreCompact", cwd: "" });
-    await handleHook("vscode", q, { ...env, CLAUDE_PROJECT_DIR: "" });
+    assert.deepEqual(await callBinaryHook("vscode", q, { env: { ...env, CLAUDE_PROJECT_DIR: "" }, cwd: repo }), {
+      stdout: "", stderr: "hooks: no project: NO_PROJECT Project source arg:workspaceFolder is missing. Fix: run ctx_doctor.\n", exitCode: 0,
+    });
     assert.equal(query("SELECT value FROM meta WHERE key = ?", PENDING_COMPACT_META_PREFIX + q.session_id).length, 0);
   });
 
   test("PreCompact (gemini PreCompress, pending-flag): sets pending_compact:<sid> = 1 (ADR-0009 §6)", async () => {
     const p = cc({ hook_event_name: "PreCompress" });
-    const out = await handleHook("gemini", p, env);
-    assert.deepEqual(out, { stdout: "", exitCode: 0 });
+    const out = await callBinaryHook("gemini", p, { env, cwd: repo });
+    assert.deepEqual(out, { stdout: "", stderr: "", exitCode: 0 });
     const rows = query("SELECT value FROM meta WHERE key = ?", PENDING_COMPACT_META_PREFIX + p.session_id);
     assert.deepEqual(rows.map((r) => r.value), ["1"]);
   });
@@ -853,6 +855,17 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     assert.equal(typeof (await readOut(S1, F, content)).updatedToolOutput, "object", "after the compaction the full Read of F is a bet again");
   });
 
+  test("D-0027-LOSTBET-1 (AC4): a VS Code PreCompact through the binary clears the lost-bet marks of the session", async () => {
+    const content = bigText(REPLACE_TRIGGER_BYTES * 2);
+    const F = join(repo, "lostbet-compact-vscode.ts");
+    const S2 = lostBetSession();
+    assert.equal(typeof (await readOut(S2, F, content)).updatedToolOutput, "object");
+    assert.equal(await readOut(S2, F, content, { offset: 10, limit: 20 }), null);
+    assert.equal(await readOut(S2, F, content), null, "the lost bet on F holds before the compaction");
+    assert.deepEqual(await callBinaryHook("vscode", { session_id: S2, cwd: repo, hook_event_name: "PreCompact", trigger: "auto" }, { env, cwd: repo }), { stdout: "", stderr: "", exitCode: 0 });
+    assert.equal(typeof (await readOut(S2, F, content)).updatedToolOutput, "object", "after the compaction the full Read of F is a bet again");
+  });
+
   test("D-0027-LOSTBET-1 (AC4 case a): a ctx_search page-in of 50% or more of a replaced MCP or Bash output marks its tool key", async () => {
     const doc = JSON.stringify({ kind: "document", records: DOC_RECORDS.slice(0, 30) });
     const log = bigText(REPLACE_TRIGGER_BYTES * 2);
@@ -1391,7 +1404,7 @@ describe("PRD-v2 section 10: compaction delivery, recall and decision rows (GP6)
     const s = sid();
     await handleHook("gemini", payload(s, { hook_event_name: "BeforeAgent", prompt: "rename the config loader" }), env);
     await waitRows("SELECT seq FROM events WHERE session_id = ?", [s], 1);
-    await handleHook("gemini", payload(s, { hook_event_name: "PreCompress" }), env);
+    assert.deepEqual(await callBinaryHook("gemini", payload(s, { hook_event_name: "PreCompress" }), { env, cwd: repo }), { stdout: "", stderr: "", exitCode: 0 });
     const text = context(await handleHook("gemini", payload(s, { hook_event_name: "BeforeAgent", prompt: "go on" }), env));
     assert.ok(text !== null && isStateBlock(text), String(text));
     assert.notEqual(text, COMPACT_POINTER_LINE);
@@ -1523,7 +1536,7 @@ describe("PRD-v2 section 10: compaction delivery, recall and decision rows (GP6)
   test("[M7] recall/pending-flag row (gemini): state block on the first BeforeAgent, recall on a later one", async () => {
     const s = sid();
     await longSession("gemini", s, "BeforeAgent");
-    await handleHook("gemini", payload(s, { hook_event_name: "PreCompress" }), env);
+    assert.deepEqual(await callBinaryHook("gemini", payload(s, { hook_event_name: "PreCompress" }), { env, cwd: repo }), { stdout: "", stderr: "", exitCode: 0 });
     const state = context(await handleHook("gemini", payload(s, { hook_event_name: "BeforeAgent", prompt: "go on" }), env));
     assert.ok(state !== null && isStateBlock(state), String(state));
     const text = context(await handleHook("gemini", payload(s, { hook_event_name: "BeforeAgent", prompt: ASK_ERROR }), env));
@@ -3545,8 +3558,8 @@ describe("PRD-v2 section 10: usage rows", () => {
 
   test("[M5] usage/opencode-step-finish-maps-to-Usage-event", async () => {
     const repo = newRepo();
-    const out = await handleHook("opencode", stepFinish(repo, "s-usage-1", 1), env);
-    assert.deepEqual(out, { stdout: "", exitCode: 0 });
+    const out = await callBinaryHook("opencode", stepFinish(repo, "s-usage-1", 1), { env, cwd: repo });
+    assert.deepEqual(out, { stdout: "", stderr: "", exitCode: 0 });
     const rows = await waitRows("s-usage-1", 1);
     assert.equal(rows.length, 1);
     const r = rows[0];
@@ -3560,10 +3573,10 @@ describe("PRD-v2 section 10: usage rows", () => {
     const repo = newRepo();
     // Three step-finish events in one turn: one row (store dedup); a new turn adds one row.
     for (let i = 0; i < 3; i++) {
-      const out = await handleHook("opencode", stepFinish(repo, "s-usage-2", 1), env);
-      assert.deepEqual(out, { stdout: "", exitCode: 0 });
+      const out = await callBinaryHook("opencode", stepFinish(repo, "s-usage-2", 1), { env, cwd: repo });
+      assert.deepEqual(out, { stdout: "", stderr: "", exitCode: 0 });
     }
-    await handleHook("opencode", stepFinish(repo, "s-usage-2", 2), env);
+    assert.deepEqual(await callBinaryHook("opencode", stepFinish(repo, "s-usage-2", 2), { env, cwd: repo }), { stdout: "", stderr: "", exitCode: 0 });
     const rows = await waitRows("s-usage-2", 2);
     await new Promise((r) => setTimeout(r, 100)); // let any late detached duplicate land
     const final = costRows("s-usage-2");
@@ -3573,15 +3586,15 @@ describe("PRD-v2 section 10: usage rows", () => {
 
   test("[M5] usage/plugins-never-touch-context.db-directly (impl/12 §1): handleHook is the only writer", async () => {
     const repo = newRepo();
-    // The plugin entry passes only the raw call-site object: no db handle, no path. handleHook opens the DB.
-    const out = await handleHook("opencode", stepFinish(repo, "s-usage-3", 1), env);
-    assert.deepEqual(out, { stdout: "", exitCode: 0 });
+    // The plugin entry passes only the raw call-site object: no db handle, no path. The native hook opens the DB.
+    const out = await callBinaryHook("opencode", stepFinish(repo, "s-usage-3", 1), { env, cwd: repo });
+    assert.deepEqual(out, { stdout: "", stderr: "", exitCode: 0 });
     assert.equal((await waitRows("s-usage-3", 1)).length, 1);
   });
 
   test("[M5] usage/no-project-fails-open-with-no-row", async () => {
-    const out = await handleHook("opencode", { type: "step-finish", sessionID: "s-usage-4", turn: 1 }, env);
-    assert.deepEqual(out, { stdout: "", exitCode: 0 });
+    const out = await callBinaryHook("opencode", { type: "step-finish", sessionID: "s-usage-4", turn: 1 }, { env });
+    assert.deepEqual(out, { stdout: "", stderr: "hooks: no project: NO_PROJECT Project source spawn-cwd is missing. Fix: run ctx_doctor.\n", exitCode: 0 });
     await new Promise((r) => setTimeout(r, 100));
     assert.equal(costRows("s-usage-4").length, 0);
   });
@@ -3592,8 +3605,8 @@ describe("PRD-v2 section 10: usage rows", () => {
     const repo = newRepo();
     const sid = "s-usage-5";
     const ctx = () => handleHook("opencode", { type: "context", sessionID: sid, directory: repo, turn: 1 }, env);
-    const pre = await handleHook("opencode", { type: "compaction", sessionID: sid, directory: repo, turn: 1 }, env);
-    assert.deepEqual(pre, { stdout: "", exitCode: 0 });
+    const pre = await callBinaryHook("opencode", { type: "compaction", sessionID: sid, directory: repo, turn: 1 }, { env, cwd: repo });
+    assert.deepEqual(pre, { stdout: "", stderr: "", exitCode: 0 });
     const first = await ctx();
     assert.equal(first.exitCode, 0);
     assert.notEqual(first.stdout, "");
