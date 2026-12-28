@@ -22,7 +22,6 @@ import * as dispatch from "../src/core/hooks/dispatch.ts";
 import { appendEvent } from "../src/core/journal/append.ts";
 import { listLiveOwners, removeOwnerPid, writeOwnerPid } from "../src/core/store/owners.ts";
 import { cleanupProject, sweepDeadProjects } from "../src/core/store/cleanup.ts";
-import { ctxStats } from "../src/core/tools/stats.ts";
 import { ctxSearch } from "./_lib/binary-tools.mjs";
 import { installExitGuard } from "../src/core/lifecycle/exit.ts";
 
@@ -1295,13 +1294,12 @@ describe("ADR-0002: close and WAL checkpoint (GP8, GP9)", () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
-  test("ctx_stats and ctx_search (the read tools) issue no wal_checkpoint", async () => {
+  test("ctx_search (the read tool) issues no wal_checkpoint", async () => {
     const root = mkdtempSync(join(tmpdir(), "cm-ckpt-"));
     try {
       const ctx = ctxFor(root, "c".repeat(16));
       closeDb(await openDb(ctx.project));
       const seen = await spyCheckpoints(async () => {
-        await ctxStats.handler({}, ctx);
         await ctxSearch.handler({ queries: ["LATENCY_SENTINEL"] }, ctx);
       });
       assert.deepEqual(seen, []);

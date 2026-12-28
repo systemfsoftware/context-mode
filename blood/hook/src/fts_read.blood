@@ -157,7 +157,7 @@ fn fr_ids_json(ids: Vec<i64>) -> str {
     b.finish()
 }
 
-fn fr_utf16_len(s: str) -> u64 {
+pub fn fr_utf16_len(s: str) -> u64 {
     let n = s.len()
     let i: u64 = 0u64
     let units: u64 = 0u64
@@ -217,7 +217,7 @@ fn fr_bind_ok(stmt: u64, r: Result<(), StoreError>) -> Result<(), StoreError> ne
     }
 }
 
-fn fr_col_text(stmt: u64, col: i32) -> str needs { Sqlite } {
+pub fn fr_col_text(stmt: u64, col: i32) -> str needs { Sqlite } {
     let n = Sqlite.column_bytes(stmt, col)
     if n <= 0i64 { return "" }
     let len = n.to_u64()
@@ -233,7 +233,7 @@ fn fr_col_text(stmt: u64, col: i32) -> str needs { Sqlite } {
     std.text.from_utf8_lossy(view[0u64..m])
 }
 
-fn fr_col_text_opt(stmt: u64, col: i32) -> Option<str> needs { Sqlite } {
+pub fn fr_col_text_opt(stmt: u64, col: i32) -> Option<str> needs { Sqlite } {
     if Sqlite.column_type(stmt, col) == FR_SQLITE_NULL {
         .None
     } else {
