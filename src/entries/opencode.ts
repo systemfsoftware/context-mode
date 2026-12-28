@@ -2,22 +2,309 @@
 // In-process: no spawn, no MCP hop (impl/12 §1). Every hook builds the raw call-site object the
 // opencode adapter decodes (D-M5-A1-1) and calls handleHook; this file never opens context.db.
 import {
-  INTERNAL_ERROR_LINE, OC_ANY_RESOURCE, OC_LEGACY_SHELL_ACTION, OC_READ_ACTION, OC_SHELL_ACTION, OC_WEBFETCH_ACTION, PLUGIN_ID,
+  OC_ANY_RESOURCE, OC_LEGACY_SHELL_ACTION, OC_READ_ACTION, OC_SHELL_ACTION, OC_WEBFETCH_ACTION, PLUGIN_ID,
 } from "../core/contracts/constants.ts";
 import { READ_TOOL_NAME, SHELL_TOOL_NAMES } from "../adapters/opencode.ts";
-import { CtxError } from "../core/contracts/errors.ts";
-import type { HookOutput, HostPermission, ProjectContext, ToolContext, ToolReply } from "../core/contracts/types.ts";
+import type { HookOutput, HostPermission } from "../core/contracts/types.ts";
 import { handleHook } from "../core/hooks/dispatch.ts";
 import { isShellLanguage } from "../core/policy/decide.ts";
 import { parseShell } from "../core/policy/parse.ts";
-import { ownJournal } from "../core/journal/own-call.ts";
-import { resolveProject } from "../core/project/resolve.ts";
-import { TOOLS, checkCall, type RegisteredTool } from "../core/tools/registry.ts";
-import { INSTRUCTIONS } from "../prompt/_generated.ts";
-import { resolve } from "node:path";
+import { INSTRUCTIONS, TOOL_SURFACE } from "../prompt/_generated.ts";
+import { dirname, resolve } from "node:path";
 import { z } from "zod/v4";
+import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
 const AGENT = "opencode";
+const INTERNAL_ERROR_LINE = "Internal error. Fix: run ctx_doctor.";
+const CANCELLED_LINE = "Cancelled.";
+
+interface ToolSurface { name: string; description: string; schema: Record<string, unknown> }
+
+function toolTextOf(result: unknown): string {
+  const r = (typeof result === "object" && result !== null ? result : {}) as { content?: unknown };
+  if (!Array.isArray(r.content)) return "";
+  return r.content
+    .filter((b): b is { type?: unknown; text?: unknown } => typeof b === "object" && b !== null)
+    .filter((b) => b.type === "text" && typeof b.text === "string")
+    .map((b) => b.text as string)
+    .join("");
+}
+
+function schemaToZod(schema: Record<string, unknown>): z.ZodType {
+  const anyOf = schema.anyOf;
+  if (Array.isArray(anyOf) && anyOf.length > 0) {
+    const options = anyOf.map((s) => schemaToZod((s ?? {}) as Record<string, unknown>));
+    return options.length === 1 ? options[0] : z.union(options as [z.ZodType, z.ZodType, ...z.ZodType[]]);
+  }
+  if (Array.isArray(schema.enum)) {
+    const values = schema.enum.filter((v): v is string => typeof v === "string");
+    if (values.length > 0) return z.enum(values as [string, ...string[]]);
+  }
+  const type = schema.type;
+  if (type === "string") {
+    let out = z.string();
+    if (typeof schema.minLength === "number") out = out.min(schema.minLength);
+    if (typeof schema.maxLength === "number") out = out.max(schema.maxLength);
+    return out;
+  }
+  if (type === "integer" || type === "number") {
+    let out = z.number();
+    if (type === "integer") out = out.int();
+    if (typeof schema.minimum === "number") out = out.gte(schema.minimum);
+    if (typeof schema.exclusiveMinimum === "number") out = out.gt(schema.exclusiveMinimum);
+    if (typeof schema.maximum === "number") out = out.lte(schema.maximum);
+    if (typeof schema.exclusiveMaximum === "number") out = out.lt(schema.exclusiveMaximum);
+    return out;
+  }
+  if (type === "boolean") return z.boolean();
+  if (type === "array") {
+    let out = z.array(schemaToZod((schema.items ?? {}) as Record<string, unknown>));
+    if (typeof schema.minItems === "number") out = out.min(schema.minItems);
+    if (typeof schema.maxItems === "number") out = out.max(schema.maxItems);
+    return out;
+  }
+  if (type === "object") {
+    const props = (schema.properties ?? {}) as Record<string, Record<string, unknown>>;
+    const required = new Set(Array.isArray(schema.required) ? schema.required.filter((k): k is string => typeof k === "string") : []);
+    const shape: Record<string, z.ZodType> = {};
+    for (const [key, value] of Object.entries(props)) {
+      const field = schemaToZod(value);
+      shape[key] = required.has(key) ? field : field.optional();
+    }
+    let out = z.object(shape);
+    if (schema.additionalProperties === false) out = out.strict();
+    return out;
+  }
+  return z.unknown();
+}
+
+function schemaObject(schema: Record<string, unknown>): z.ZodObject<Record<string, z.ZodType>> {
+  const props = (schema.properties ?? {}) as Record<string, Record<string, unknown>>;
+  const required = new Set(Array.isArray(schema.required) ? schema.required.filter((k): k is string => typeof k === "string") : []);
+  const shape: Record<string, z.ZodType> = {};
+  for (const [key, value] of Object.entries(props)) {
+    const field = schemaToZod(value);
+    shape[key] = required.has(key) ? field : field.optional();
+  }
+  let out = z.object(shape);
+  if (schema.additionalProperties === false) out = out.strict();
+  return out;
+}
+
+function hookBinaryPath(): string {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const packaged = resolve(here, "..", "hook");
+  if (existsSync(packaged)) return packaged;
+  const dev = resolve(here, "..", "..", "release-out", "hook");
+  return existsSync(dev) ? dev : packaged;
+}
+
+interface PendingEntry {
+  resolve: (msg: { result?: unknown; error?: { message?: string } }) => void;
+  reject: (err: Error) => void;
+  cleanup?: () => void;
+}
+
+class HookServer {
+  private readonly agent: string;
+  private child: ChildProcess | undefined;
+  private ready: Promise<void> | undefined;
+  private nextId = 0;
+  private pending = new Map<number, PendingEntry>();
+  private instructionsVar = "";
+  private closed = false;
+
+  constructor(agent: string) {
+    this.agent = agent;
+  }
+
+  instructions(): string {
+    return this.instructionsVar;
+  }
+
+  start(): Promise<void> {
+    if (this.closed) return Promise.reject(new Error("connection closed"));
+    if (this.ready !== undefined) return this.ready;
+    const binary = hookBinaryPath();
+    if (!existsSync(binary)) {
+      return Promise.reject(new Error("hook binary missing"));
+    }
+    let child: ChildProcess;
+    const args = ["server", "--agent", this.agent];
+    if (process.versions.bun === undefined) args.push("--node", process.execPath);
+    try {
+      child = spawn(binary, args, { stdio: ["pipe", "pipe", "pipe"], env: process.env, windowsHide: true });
+    } catch {
+      return Promise.reject(new Error("hook binary failed to start"));
+    }
+    this.child = child;
+    child.stdin?.on("error", () => {});
+    child.stdout?.on("error", () => {});
+    child.stderr?.on("error", () => {});
+    child.stderr?.on("data", () => {});
+    child.stdout?.setEncoding("utf8");
+    let buf = "";
+    child.stdout?.on("data", (chunk: string) => {
+      buf += chunk;
+      let nl = buf.indexOf("\n");
+      while (nl >= 0) {
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        if (line.trim() !== "") this.onLine(line);
+        nl = buf.indexOf("\n");
+      }
+    });
+    const dead = (): void => {
+      if (this.child !== child) return;
+      this.child = undefined;
+      this.ready = undefined;
+      const entries = [...this.pending.values()];
+      this.pending.clear();
+      for (const entry of entries) {
+        entry.cleanup?.();
+        entry.reject(new Error("hook server unavailable"));
+      }
+    };
+    child.once("error", dead);
+    child.once("exit", dead);
+    child.once("close", dead);
+    child.unref();
+    const ready = new Promise<void>((resolveP, rejectP) => {
+      const id = ++this.nextId;
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        rejectP(new Error("hook server startup timed out"));
+      }, 5000);
+      timer.unref();
+      this.pending.set(id, {
+        resolve: (msg) => {
+          clearTimeout(timer);
+          const result = (typeof msg.result === "object" && msg.result !== null ? msg.result : {}) as { instructions?: unknown };
+          this.instructionsVar = typeof result.instructions === "string" ? result.instructions : "";
+          this.writeTo(child, { jsonrpc: "2.0", method: "notifications/initialized", params: {} });
+          resolveP();
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          rejectP(err);
+        },
+      });
+      if (!this.writeTo(child, {
+        jsonrpc: "2.0", id, method: "initialize",
+        params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "context-mode", version: "0" } },
+      })) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        rejectP(new Error("hook server write failed"));
+      }
+    });
+    this.ready = ready.catch((err) => {
+      if (this.child === child) {
+        dead();
+        try { child.kill(); } catch {}
+      }
+      throw err;
+    });
+    return this.ready;
+  }
+
+  private writeTo(child: ChildProcess, msg: unknown): boolean {
+    try {
+      if (child.stdin === null || child.stdin.destroyed) return false;
+      child.stdin.write(JSON.stringify(msg) + "\n");
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private onLine(line: string): void {
+    let msg: { id?: unknown; result?: unknown; error?: { message?: string }; method?: unknown };
+    try {
+      msg = JSON.parse(line) as typeof msg;
+    } catch {
+      return;
+    }
+    if (typeof msg.method === "string") return;
+    if (typeof msg.id !== "number") return;
+    const entry = this.pending.get(msg.id);
+    if (entry === undefined) return;
+    this.pending.delete(msg.id);
+    entry.cleanup?.();
+    if (msg.error !== undefined) entry.reject(new Error(msg.error.message ?? "rpc error"));
+    else entry.resolve(msg);
+  }
+
+  async callTool(name: string, args: unknown, meta: Record<string, unknown>, signal?: AbortSignal): Promise<{ text: string; isError: boolean }> {
+    if (this.closed || signal?.aborted === true) return { text: signal?.aborted === true ? CANCELLED_LINE : INTERNAL_ERROR_LINE, isError: true };
+    try {
+      await this.start();
+    } catch {
+      return { text: INTERNAL_ERROR_LINE, isError: true };
+    }
+    const child = this.child;
+    if (child === undefined) return { text: INTERNAL_ERROR_LINE, isError: true };
+    const id = ++this.nextId;
+    return await new Promise<{ text: string; isError: boolean }>((resolveP) => {
+      let done = false;
+      const cleanup = (): void => {
+        if (signal !== undefined) signal.removeEventListener("abort", onAbort);
+      };
+      const finish = (out: { text: string; isError: boolean }): void => {
+        if (done) return;
+        done = true;
+        this.pending.delete(id);
+        cleanup();
+        resolveP(out);
+      };
+      const onAbort = (): void => {
+        this.writeTo(child, { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id } });
+        finish({ text: CANCELLED_LINE, isError: true });
+      };
+      if (signal !== undefined) signal.addEventListener("abort", onAbort, { once: true });
+      this.pending.set(id, {
+        resolve: (msg) => {
+          const result = (typeof msg.result === "object" && msg.result !== null ? msg.result : {}) as { isError?: boolean };
+          finish({ text: toolTextOf(result), isError: result.isError === true });
+        },
+        reject: () => finish({ text: INTERNAL_ERROR_LINE, isError: true }),
+      });
+      if (!this.writeTo(child, {
+        jsonrpc: "2.0", id, method: "tools/call",
+        params: { name, arguments: args ?? {}, _meta: meta },
+      })) {
+        finish({ text: INTERNAL_ERROR_LINE, isError: true });
+      }
+    });
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    const child = this.child;
+    this.child = undefined;
+    this.ready = undefined;
+    const entries = [...this.pending.values()];
+    this.pending.clear();
+    for (const entry of entries) {
+      entry.cleanup?.();
+      entry.reject(new Error("connection closed"));
+    }
+    if (child !== undefined) {
+      try { child.stdin?.end(); } catch {}
+      const timer = setTimeout(() => {
+        try { child.kill("SIGTERM"); } catch {}
+      }, 500);
+      timer.unref();
+    }
+  }
+}
+
+function oneToolSurface(): readonly ToolSurface[] {
+  return TOOL_SURFACE.filter((tool) => tool.name === "ctx_index");
+}
 
 /** OpenCode's `app` handle at plugin load: `directory` is the spawn cwd (impl/12 §4.3 step 1). */
 export interface OpenCodeApp {
@@ -99,7 +386,7 @@ async function legacyAsk(req: PermissionRequest, toolCtx: OpenCodeToolCtx): Prom
 /** One ctx_* tool as OpenCode registers it (#1171). */
 export interface OpenCodeToolDef {
   description: string;
-  args: RegisteredTool<unknown>["schema"];
+  args: z.ZodType;
   execute(args: unknown, toolCtx: OpenCodeToolCtx): Promise<string>;
 }
 
@@ -135,51 +422,30 @@ export async function setupLegacy(app: OpenCodeApp) {
     return p;
   }
 
-  const journal = ownJournal(); // D-HF-INPROC-JOURNAL-1
+  const client = new HookServer(AGENT);
+  void client.start().catch(() => {});
 
-  function project(): ProjectContext {
-    return resolveProject(AGENT, { env, argv: process.argv, cwd: cwd ?? "" });
-  }
-
-  // #1171: every ctx_* tool registers through the host's tool API; the handler is the same TOOLS
-  // entry the MCP server calls (impl/12 §1).
-  for (const tool of TOOLS) {
+  // #1171: the ctx_* tools come from the build-generated surface; calls run through the binary's tools/call.
+  for (const tool of oneToolSurface()) {
     app.tool(tool.name, {
       description: tool.description,
-      args: tool.schema,
+      args: schemaObject(tool.schema),
       async execute(args, toolCtx) {
-        const checked = checkCall(tool, args);
-        if (!checked.ok) return checked.line;
         const sessionId = toolCtx.sessionID ?? "";
-        let resolved: ProjectContext | undefined;
-        const ctx: ToolContext = {
-          get project(): ProjectContext {
-            resolved ??= project();
-            return resolved;
-          },
-          sessionId,
-          turn: turnOf(sessionId),
-          signal: toolCtx.abort ?? new AbortController().signal,
-          protocolVersion: "",
-        };
         // D-1331-OC-PERM-1 (#1331): OpenCode's own permission rules run before the handler; a deny or a reject
         // rejects here and reaches OpenCode unchanged (the built-in tools do the same).
         const permission = app.permission ?? (typeof toolCtx.ask === "function" ? "wired" : undefined);
-        if (permission !== undefined) ctx.hostPermission = permission;
         if (permission === "wired") {
-          let base = cwd ?? "";
-          try { base = ctx.project.worktree; } catch { /* an unresolved project keeps the plugin directory */ }
+          const base = cwd ?? "";
           const check = app.assert ?? legacyAsk;
-          for (const req of permissionRequests(tool.name, checked.data, base)) await check(req, toolCtx);
+          for (const req of permissionRequests(tool.name, args, base)) await check(req, toolCtx);
         }
-        let reply: ToolReply;
-        try {
-          reply = await tool.handler(checked.data, ctx);
-        } catch (err) {
-          return err instanceof CtxError ? err.toLine() : INTERNAL_ERROR_LINE;
-        }
-        // D-HF-INPROC-JOURNAL-1: the row the MCP server writes; an unresolved project has no DB, so no row.
-        if (resolved !== undefined) await journal(resolved, ctx, tool.name, reply);
+        const reply = await client.callTool(
+          tool.name,
+          args ?? {},
+          { sessionId, turn: turnOf(sessionId), cwd: cwd ?? "", "context-mode/cwd": cwd ?? "", "codex/sandbox-state-meta": { sandboxCwd: cwd ?? "" } },
+          toolCtx.abort,
+        );
         return reply.text;
       },
     });
@@ -238,6 +504,8 @@ export async function setupLegacy(app: OpenCodeApp) {
       const sessionId = part.sessionID ?? "";
       await call({ type: "step-finish", sessionID: sessionId, turn: turnOf(sessionId) });
     },
+
+    dispose: (): void => client.close(),
   };
 }
 
@@ -429,7 +697,7 @@ export async function setup(ctx: OpenCode2Context): Promise<() => void> {
       await hooks.event({ event: { type: "message.part.updated", properties: { part: { type: "step-finish", sessionID: e.data?.sessionID } } } });
     }
   })().catch(() => { /* a hook never errors (ADR-0001); an ended stream is the dispose path */ });
-  return () => stop.abort();
+  return () => { stop.abort(); hooks.dispose?.(); };
 }
 
 /** ADR-0020, D-HA-6: the OpenCode 1.19.4 loader takes `export default { id, server }`; `server(input)` returns the

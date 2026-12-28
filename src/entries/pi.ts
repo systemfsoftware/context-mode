@@ -4,17 +4,244 @@
 // process. Every hook goes through handleHook with the D-M5-A1-1 raw shape (`type` = call-site name).
 // One instance per session (impl/12 A22): all state lives in this closure, none at module level, so a
 // reload leaves nothing behind (#983). No console writes: Pi owns the terminal (#868).
-import { z } from "zod/v4";
 import { TOOL_NAME_PREFIX, checkPermission } from "../adapters/pi.ts";
-import { INTERNAL_ERROR_LINE, RESUME_HINT, TOOL_PREFIX_SLOT } from "../core/contracts/constants.ts";
-import { CtxError } from "../core/contracts/errors.ts";
+import { RESUME_HINT, TOOL_PREFIX_SLOT } from "../core/contracts/constants.ts";
 import type { AgentId } from "../core/contracts/agents.ts";
-import type { HookOutput, ProjectContext, ToolContext, ToolReply } from "../core/contracts/types.ts";
+import type { HookOutput, ToolReply } from "../core/contracts/types.ts";
 import { handleHook } from "../core/hooks/dispatch.ts";
-import { ownJournal } from "../core/journal/own-call.ts";
-import { resolveProject } from "../core/project/resolve.ts";
-import { TOOLS, checkCall, type RegisteredTool } from "../core/tools/registry.ts";
-import { INSTRUCTIONS } from "./server.ts";
+import { INSTRUCTIONS, TOOL_SURFACE } from "../prompt/_generated.ts";
+import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const INTERNAL_ERROR_LINE = "Internal error. Fix: run ctx_doctor.";
+const CANCELLED_LINE = "Cancelled.";
+
+interface ToolSurface { name: string; description: string; schema: Record<string, unknown> }
+
+function toolTextOf(result: unknown): string {
+  const r = (typeof result === "object" && result !== null ? result : {}) as { content?: unknown };
+  if (!Array.isArray(r.content)) return "";
+  return r.content
+    .filter((b): b is { type?: unknown; text?: unknown } => typeof b === "object" && b !== null)
+    .filter((b) => b.type === "text" && typeof b.text === "string")
+    .map((b) => b.text as string)
+    .join("");
+}
+
+function hookBinaryPath(): string {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const packaged = resolve(here, "..", "hook");
+  if (existsSync(packaged)) return packaged;
+  const dev = resolve(here, "..", "..", "release-out", "hook");
+  return existsSync(dev) ? dev : packaged;
+}
+
+interface PendingEntry {
+  resolve: (msg: { result?: unknown; error?: { message?: string } }) => void;
+  reject: (err: Error) => void;
+  cleanup?: () => void;
+}
+
+class HookServer {
+  private readonly agent: string;
+  private child: ChildProcess | undefined;
+  private ready: Promise<void> | undefined;
+  private nextId = 0;
+  private pending = new Map<number, PendingEntry>();
+  private instructionsVar = "";
+  private closed = false;
+
+  constructor(agent: string) {
+    this.agent = agent;
+  }
+
+  instructions(): string {
+    return this.instructionsVar;
+  }
+
+  start(): Promise<void> {
+    if (this.closed) return Promise.reject(new Error("connection closed"));
+    if (this.ready !== undefined) return this.ready;
+    const binary = hookBinaryPath();
+    if (!existsSync(binary)) {
+      return Promise.reject(new Error("hook binary missing"));
+    }
+    let child: ChildProcess;
+    const args = ["server", "--agent", this.agent];
+    if (process.versions.bun === undefined) args.push("--node", process.execPath);
+    try {
+      child = spawn(binary, args, { stdio: ["pipe", "pipe", "pipe"], env: process.env, windowsHide: true });
+    } catch {
+      return Promise.reject(new Error("hook binary failed to start"));
+    }
+    this.child = child;
+    child.stdin?.on("error", () => {});
+    child.stdout?.on("error", () => {});
+    child.stderr?.on("error", () => {});
+    child.stderr?.on("data", () => {});
+    child.stdout?.setEncoding("utf8");
+    let buf = "";
+    child.stdout?.on("data", (chunk: string) => {
+      buf += chunk;
+      let nl = buf.indexOf("\n");
+      while (nl >= 0) {
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        if (line.trim() !== "") this.onLine(line);
+        nl = buf.indexOf("\n");
+      }
+    });
+    const dead = (): void => {
+      if (this.child !== child) return;
+      this.child = undefined;
+      this.ready = undefined;
+      const entries = [...this.pending.values()];
+      this.pending.clear();
+      for (const entry of entries) {
+        entry.cleanup?.();
+        entry.reject(new Error("hook server unavailable"));
+      }
+    };
+    child.once("error", dead);
+    child.once("exit", dead);
+    child.once("close", dead);
+    child.unref();
+    const ready = new Promise<void>((resolveP, rejectP) => {
+      const id = ++this.nextId;
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        rejectP(new Error("hook server startup timed out"));
+      }, 5000);
+      timer.unref();
+      this.pending.set(id, {
+        resolve: (msg) => {
+          clearTimeout(timer);
+          const result = (typeof msg.result === "object" && msg.result !== null ? msg.result : {}) as { instructions?: unknown };
+          this.instructionsVar = typeof result.instructions === "string" ? result.instructions : "";
+          this.writeTo(child, { jsonrpc: "2.0", method: "notifications/initialized", params: {} });
+          resolveP();
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          rejectP(err);
+        },
+      });
+      if (!this.writeTo(child, {
+        jsonrpc: "2.0", id, method: "initialize",
+        params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "context-mode", version: "0" } },
+      })) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        rejectP(new Error("hook server write failed"));
+      }
+    });
+    this.ready = ready.catch((err) => {
+      if (this.child === child) {
+        dead();
+        try { child.kill(); } catch {}
+      }
+      throw err;
+    });
+    return this.ready;
+  }
+
+  private writeTo(child: ChildProcess, msg: unknown): boolean {
+    try {
+      if (child.stdin === null || child.stdin.destroyed) return false;
+      child.stdin.write(JSON.stringify(msg) + "\n");
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private onLine(line: string): void {
+    let msg: { id?: unknown; result?: unknown; error?: { message?: string }; method?: unknown };
+    try {
+      msg = JSON.parse(line) as typeof msg;
+    } catch {
+      return;
+    }
+    if (typeof msg.method === "string") return;
+    if (typeof msg.id !== "number") return;
+    const entry = this.pending.get(msg.id);
+    if (entry === undefined) return;
+    this.pending.delete(msg.id);
+    entry.cleanup?.();
+    if (msg.error !== undefined) entry.reject(new Error(msg.error.message ?? "rpc error"));
+    else entry.resolve(msg);
+  }
+
+  async callTool(name: string, args: unknown, meta: Record<string, unknown>, signal?: AbortSignal): Promise<{ text: string; isError: boolean }> {
+    if (this.closed || signal?.aborted === true) return { text: signal?.aborted === true ? CANCELLED_LINE : INTERNAL_ERROR_LINE, isError: true };
+    try {
+      await this.start();
+    } catch {
+      return { text: INTERNAL_ERROR_LINE, isError: true };
+    }
+    const child = this.child;
+    if (child === undefined) return { text: INTERNAL_ERROR_LINE, isError: true };
+    const id = ++this.nextId;
+    return await new Promise<{ text: string; isError: boolean }>((resolveP) => {
+      let done = false;
+      const cleanup = (): void => {
+        if (signal !== undefined) signal.removeEventListener("abort", onAbort);
+      };
+      const finish = (out: { text: string; isError: boolean }): void => {
+        if (done) return;
+        done = true;
+        this.pending.delete(id);
+        cleanup();
+        resolveP(out);
+      };
+      const onAbort = (): void => {
+        this.writeTo(child, { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id } });
+        finish({ text: CANCELLED_LINE, isError: true });
+      };
+      if (signal !== undefined) signal.addEventListener("abort", onAbort, { once: true });
+      this.pending.set(id, {
+        resolve: (msg) => {
+          const result = (typeof msg.result === "object" && msg.result !== null ? msg.result : {}) as { isError?: boolean };
+          finish({ text: toolTextOf(result), isError: result.isError === true });
+        },
+        reject: () => finish({ text: INTERNAL_ERROR_LINE, isError: true }),
+      });
+      if (!this.writeTo(child, {
+        jsonrpc: "2.0", id, method: "tools/call",
+        params: { name, arguments: args ?? {}, _meta: meta },
+      })) {
+        finish({ text: INTERNAL_ERROR_LINE, isError: true });
+      }
+    });
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    const child = this.child;
+    this.child = undefined;
+    this.ready = undefined;
+    const entries = [...this.pending.values()];
+    this.pending.clear();
+    for (const entry of entries) {
+      entry.cleanup?.();
+      entry.reject(new Error("connection closed"));
+    }
+    if (child !== undefined) {
+      try { child.stdin?.end(); } catch {}
+      const timer = setTimeout(() => {
+        try { child.kill("SIGTERM"); } catch {}
+      }, 500);
+      timer.unref();
+    }
+  }
+}
+
+function oneToolSurface(): readonly ToolSurface[] {
+  return TOOL_SURFACE.filter((tool) => tool.name === "ctx_index");
+}
 
 /** The Pi handler context fields this file reads (impl/10 §10). */
 export interface PiContext {
@@ -123,10 +350,6 @@ export function excludedTools(pi: PiApi, host: PiHostId = "pi"): readonly string
   }
 }
 
-function errorReply(err: unknown): ToolReply {
-  return { text: err instanceof CtxError ? err.toLine() : INTERNAL_ERROR_LINE, isError: true, sandboxBytes: 0 };
-}
-
 // Pi marks a failed tool call by a throw from execute (impl/12 A26); the reply text is the message.
 // The reply's first line is the handler's own plain-text line, never a fence opener (#1094).
 function toPi(reply: ToolReply): PiToolResult {
@@ -148,14 +371,14 @@ export function hostExtension(pi: PiApi, host: PiHostId = "pi"): void {
   const env = process.env;
   let sessionId = ""; // impl/10 §10: ctx.sessionManager.getSessionId(), captured once (impl/12 §3.2)
   let cwd = ""; // impl/12 §3.2 step 2: ctx.cwd, captured once
-  let project: ProjectContext | undefined;
   let turn = 0;
   let compactPending = false; // ADR-0009 §6 Pi row: session_compact flag, then before_agent_start, once
   // D-CACHE-PI-1: the fixed text this session adds after Pi's base prompt. Pi 0.73.1 resets the system
   // prompt to base on a turn that returns no systemPrompt (agent-session.js:791-797), so every turn returns
   // base + payload, byte-identical between compactions. "" until a successful delivery (§3.3 step 8).
   let payload = "";
-  const journal = ownJournal(); // D-HF-INPROC-JOURNAL-1
+  const client = new HookServer(agent);
+  void client.start().catch(() => {});
   let toolsRegistered = false; // #1098: a failed registration at load retries on the next before_agent_start
   // D-OMP-TURN-1 (O2c): the prompt of the open agent run. OMP re-runs before_agent_start in one prompt when its
   // base changed during the call (agent-session.ts:9413-9432); the same event.prompt with no input, agent_end or
@@ -171,59 +394,34 @@ export function hostExtension(pi: PiApi, host: PiHostId = "pi"): void {
     return handleHook(agent, { ...raw, sessionId, cwd, turn: atTurn }, env);
   }
 
-  // #1246: each instance resolves its own project from its own ctx.cwd, at most once.
-  function projectOf(): ProjectContext {
-    project ??= resolveProject(agent, { env, argv: process.argv, cwd, piCwd: cwd });
-    return project;
-  }
-
-  async function runTool(tool: RegisteredTool<unknown>, params: unknown, signal: AbortSignal | undefined): Promise<ToolReply> {
-    const checked = checkCall(tool, params);
-    if (!checked.ok) return { text: checked.line, isError: true, sandboxBytes: 0 };
-    const ctx: ToolContext = {
-      get project(): ProjectContext {
-        return projectOf();
-      },
-      sessionId,
-      turn,
-      // #1182: Pi's abort signal reaches the handler, which kills the process tree and replies "Cancelled.".
-      signal: signal ?? new AbortController().signal,
-      protocolVersion: "",
-      piCwd: cwd === "" ? undefined : cwd, // D-R38-PI-D7-1 (#1312): ctx_doctor D7 compares against Pi's live ctx.cwd
-    };
-    let reply: ToolReply;
-    try {
-      reply = await tool.handler(checked.data, ctx);
-    } catch (err) {
-      return errorReply(err);
-    }
-    // D-HF-INPROC-JOURNAL-1: the row the MCP server writes; an unresolved project has no DB, so no row.
-    if (project !== undefined) await journal(project, ctx, tool.name, reply);
-    return reply;
-  }
-
-  function piTool(tool: RegisteredTool<unknown>): PiTool {
+  function piTool(tool: ToolSurface): PiTool {
     return {
       name: tool.name,
       label: tool.name,
       description: tool.description,
-      parameters: z.toJSONSchema(tool.schema),
+      parameters: tool.schema,
       loadMode: "essential",
       // #1438: Pi checks `parameters` before execute, so a bad call got Pi's multi-line text. This hook runs first
       // and throws our one line with the corrected call; a good call passes through unchanged (same object).
       prepareArguments: (args: unknown): unknown => {
-        const checked = checkCall(tool, args);
-        if (!checked.ok) throw new Error(checked.line);
         return args;
       },
-      execute: async (_toolCallId, params, signal) => toPi(await runTool(tool, params, signal)),
+      execute: async (_toolCallId, params, signal) => {
+        const reply = await client.callTool(
+          tool.name,
+          params ?? {},
+          { sessionId, turn, cwd, "context-mode/cwd": cwd, "codex/sandbox-state-meta": { sandboxCwd: cwd } },
+          signal,
+        );
+        return toPi({ text: reply.text, isError: reply.isError, sandboxBytes: 0 });
+      },
     };
   }
 
   function registerTools(): void {
     if (toolsRegistered) return;
     try {
-      for (const tool of TOOLS) pi.registerTool(piTool(tool));
+      for (const tool of oneToolSurface()) pi.registerTool(piTool(tool));
       toolsRegistered = true;
     } catch {
       // #1098: left unregistered; the next before_agent_start registers again.
