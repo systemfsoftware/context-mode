@@ -89,12 +89,14 @@ function openForSweep(dbPath: string, projectKey: string): DbHandle {
 }
 
 // D-M1-11: last access = MAX(sources.accessed_ts, events.created_at); an empty project takes
-// context.db's mtime, or undefined when that time cannot be read (keep the project).
-function lastAccess(raw: DatabaseSync, dbPath: string): number | undefined {
+// context.db's mtime, or undefined when that time cannot be read (keep the project). A zero-byte
+// file is not an initialized store and keeps the old last-access 0.
+function lastAccess(raw: DatabaseSync, dbPath: string, zeroByte: boolean): number | undefined {
   const counts = raw
     .prepare("SELECT (SELECT COUNT(*) FROM sources) AS sources, (SELECT COUNT(*) FROM events) AS events")
     .get() as { sources: number; events: number };
   if (Number(counts.sources) === 0 && Number(counts.events) === 0) {
+    if (zeroByte) return 0;
     try {
       return statSync(dbPath).mtimeMs;
     } catch {
@@ -114,12 +116,17 @@ function lastAccess(raw: DatabaseSync, dbPath: string): number | undefined {
 // (step 4 order: Windows cannot delete an open file).
 function sweepOne(configDir: string, projectKey: string, cutoff: number): boolean {
   const dir = join(configDir, PROJECTS_DIR_NAME, projectKey);
-  const db = openForSweep(join(dir, DB_FILE_NAME), projectKey);
+  const dbPath = join(dir, DB_FILE_NAME);
+  let zeroByte = false;
+  try {
+    zeroByte = statSync(dbPath).size === 0;
+  } catch {}
+  const db = openForSweep(dbPath, projectKey);
   let dead: boolean;
   try {
     dead = withWrite(db, (h) => {
       if (listLiveOwners(configDir, projectKey).length > 0) return false;
-      const access = lastAccess(h.raw, h.path);
+      const access = lastAccess(h.raw, h.path, zeroByte);
       return access !== undefined && access < cutoff;
     });
   } finally {
