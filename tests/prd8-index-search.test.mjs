@@ -32,8 +32,6 @@ import { callCtxTool, ctxIndex, ctxSearch, folderLabels, openCtxToolSession } fr
 import { TOOL_SURFACE } from "../src/prompt/_generated.ts";
 import { toolZodSchema } from "../src/entries/pi.ts";
 import { ctxBatch } from "../src/core/tools/batch.ts";
-import { ctxStats } from "../src/core/tools/stats.ts";
-import { ctxPurge } from "../src/core/tools/purge.ts";
 import { buildReport, buildReportHead } from "../src/core/ops/report.ts";
 import http, { createServer } from "node:http";
 import https from "node:https";
@@ -2445,8 +2443,8 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
             at = more === undefined ? -1 : Number(more.slice(more.indexOf("offset:") + 7, -2));
           }
           assert.equal(got, long, "label read back whole");
-          for (const out of [await ctxStats.handler({}, c)]) assert.equal(out.text.includes(wide), false, "ctx_stats: no long label echo");
-          const purged = await ctxPurge.handler({ source: handle }, c);
+          for (const out of [await callCtxTool("ctx_stats", {}, c)]) assert.equal(out.text.includes(wide), false, "ctx_stats: no long label echo");
+          const purged = await callCtxTool("ctx_purge", { source: handle }, c);
           assert.ok(Buffer.byteLength(purged.text) < 512 && !purged.text.includes(wide), purged.text.slice(0, 300));
           assert.ok(purged.text.includes("deleted") && !purged.text.includes("deleted 0 rows"), purged.text);
         } finally {
@@ -2916,7 +2914,7 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
 
       test("[NLC] stats: the reply is always under the cap, so the guard cuts nothing", async (t) => {
         const ctx = ctxFor(t);
-        const r = await ctxStats.handler({}, ctx);
+        const r = await callCtxTool("ctx_stats", {}, ctx);
         assert.ok(B(r.text) < C.OUTPUT_CAP);
       });
 
