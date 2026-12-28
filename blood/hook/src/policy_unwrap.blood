@@ -1,0 +1,354 @@
+namespace context_mode_hook
+
+// Wrapper unwrapping: sudo/env/time/nice/timeout/command/xargs/rtk, shells -c, substitutions.
+// Port of src/core/policy/unwrap.ts.
+
+struct PWrapper {
+    value_shorts: str
+    value_longs: Vec<str>
+    assignments: bool
+    duration: bool
+    refuse_shorts: str
+    subcommands: Vec<str>
+}
+
+fn pt_shells_contains(name: str) -> bool {
+    name == "bash" || name == "sh" || name == "zsh"
+}
+
+fn pt_has_any_char(s: str, set: str) -> bool {
+    let i: u64 = 0
+    while i < set.len() {
+        let t = set.byte(i)
+        let j: u64 = 0
+        while j < s.len() {
+            if s.byte(j) == t {
+                return true
+            }
+            j += 1
+        }
+        i += 1
+    }
+    false
+}
+
+fn pt_has_char(s: str, ch: u8) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == ch {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn pt_is_digit_byte(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+fn pt_is_duration(s: str) -> bool {
+    if s.len() == 0 || !pt_is_digit_byte(s.byte(0)) {
+        return false
+    }
+    let k: u64 = 0
+    while k < s.len() {
+        let c = s.byte(k)
+        if pt_is_digit_byte(c) || c == '.' {
+            k += 1
+            continue
+        }
+        return k == s.len() - 1 && (c == 's' || c == 'm' || c == 'h' || c == 'd')
+    }
+    true
+}
+
+fn pt_wrapper(name: str) -> Option<PWrapper> {
+    if name == "sudo" {
+        return .Some(PWrapper {
+            value_shorts: "ugpChDrtUTR",
+            value_longs: ["--user", "--group", "--prompt", "--chdir", "--host"],
+            assignments: true,
+            duration: false,
+            refuse_shorts: "",
+            subcommands: [],
+        })
+    }
+    if name == "env" {
+        return .Some(PWrapper {
+            value_shorts: "uCS",
+            value_longs: ["--unset", "--chdir", "--split-string"],
+            assignments: true,
+            duration: false,
+            refuse_shorts: "",
+            subcommands: [],
+        })
+    }
+    if name == "time" {
+        return .Some(PWrapper {
+            value_shorts: "fo",
+            value_longs: ["--format", "--output"],
+            assignments: false,
+            duration: false,
+            refuse_shorts: "",
+            subcommands: [],
+        })
+    }
+    if name == "nice" {
+        return .Some(PWrapper {
+            value_shorts: "n",
+            value_longs: ["--adjustment"],
+            assignments: false,
+            duration: false,
+            refuse_shorts: "",
+            subcommands: [],
+        })
+    }
+    if name == "timeout" {
+        return .Some(PWrapper {
+            value_shorts: "sk",
+            value_longs: ["--signal", "--kill-after"],
+            assignments: false,
+            duration: true,
+            refuse_shorts: "",
+            subcommands: [],
+        })
+    }
+    if name == "command" {
+        return .Some(PWrapper {
+            value_shorts: "",
+            value_longs: [],
+            assignments: false,
+            duration: false,
+            refuse_shorts: "vV",
+            subcommands: [],
+        })
+    }
+    if name == "xargs" {
+        return .Some(PWrapper {
+            value_shorts: "aEdILnPs",
+            value_longs: ["--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-chars"],
+            assignments: false,
+            duration: false,
+            refuse_shorts: "",
+            subcommands: [],
+        })
+    }
+    if name == "rtk" {
+        return .Some(PWrapper {
+            value_shorts: "",
+            value_longs: [],
+            assignments: false,
+            duration: false,
+            refuse_shorts: "",
+            subcommands: ["proxy", "bypass"],
+        })
+    }
+    .None
+}
+
+fn pt_peel(w: PWrapper, args: Vec<str>) -> Option<Vec<str>> {
+    let k: u64 = 0
+    if w.subcommands.len() > 0 {
+        if args.len() == 0 || !pt_contains(w.subcommands, args[0]) {
+            return .None
+        }
+        k = 1
+    }
+    while k < args.len() {
+        let a = args[k]
+        if a == "--" {
+            k += 1
+            break
+        }
+        if w.assignments && is_assignment(a) {
+            k += 1
+            continue
+        }
+        if a.starts_with("--") {
+            k += 1
+            if pt_contains(w.value_longs, a) {
+                k += 1
+            }
+            continue
+        }
+        if a.starts_with("-") && a.len() > 1 {
+            k += 1
+            if w.refuse_shorts.len() > 0 && pt_has_any_char(a, w.refuse_shorts) {
+                return .None
+            }
+            let j: u64 = 1
+            while j < a.len() {
+                let c = a.byte(j)
+                if !pt_has_char(w.value_shorts, c) {
+                    j += 1
+                    continue
+                }
+                if j == a.len() - 1 {
+                    k += 1
+                }
+                break
+            }
+            continue
+        }
+        break
+    }
+    if w.duration {
+        if k >= args.len() || !pt_is_duration(args[k]) {
+            return .None
+        }
+        k += 1
+    }
+    if k < args.len() {
+        let rest: Vec<str> = []
+        let j = k
+        while j < args.len() {
+            rest.push(args[j].clone())
+            j += 1
+        }
+        return .Some(rest)
+    }
+    .None
+}
+
+fn pt_shell_script(args: Vec<str>) -> Option<str> {
+    let script = false
+    let k: u64 = 0
+    while k < args.len() {
+        let a = args[k]
+        if a.starts_with("--") {
+            k += 1
+            continue
+        }
+        if a.starts_with("-") || a.starts_with("+") {
+            if pt_has_char(a, 'c') {
+                script = true
+            }
+            if a == "-o" || a == "+o" || a == "-O" || a == "+O" {
+                k += 1
+            }
+            k += 1
+            continue
+        }
+        if script {
+            return .Some(a.clone())
+        }
+        return .None
+    }
+    .None
+}
+
+fn pt_inherit(inner: PSimple, from: PSimple) -> PSimple {
+    let c = pt_clone_simple(inner)
+    match c.inside_construct {
+        .None => match from.inside_construct {
+            .Some(v) => {
+                let mut_c = c
+                mut_c.inside_construct = .Some(v.clone())
+                mut_c
+            },
+            .None => c,
+        },
+        .Some(_) => c,
+    }
+}
+
+fn pt_expand(c: PSimple, outer: Vec<str>, depth: u64, mut out: Vec<PSimple>) {
+    let by = pt_clone_strs(outer)
+    let argv0 = c.argv0.clone()
+    let args = pt_clone_strs(c.args)
+    let to_file = c.redirects_to_file
+    loop {
+        let name = std.text.lower(argv0)
+        if pt_shells_contains(name) {
+            let script_opt = pt_shell_script(args)
+            let parsed_opt: Option<PParse> = match script_opt {
+                .Some(script) => if depth < PT_MAX_NEST_DEPTH {
+                    .Some(pt_parse_shell(script))
+                } else {
+                    .None
+                },
+                .None => .None,
+            }
+            match parsed_opt {
+                .Some(r) => if r.ok {
+                    let idx: u64 = 0
+                    while idx < r.commands.len() {
+                        let inner = r.commands[idx]
+                        let spliced = pt_inherit(inner, c)
+                        spliced.redirects_to_file = inner.redirects_to_file || to_file
+                        spliced.ends_in_bounded_sink = inner.ends_in_bounded_sink || c.ends_in_bounded_sink
+                        let child_outer = pt_clone_strs(by)
+                        child_outer.push(std.text.concat(name.clone(), " -c"))
+                        pt_expand(spliced, child_outer, depth + 1, mut out)
+                        idx += 1
+                    }
+                    return
+                },
+                .None => {},
+            }
+            break
+        }
+        let wopt = pt_wrapper(name)
+        match wopt {
+            .Some(w) => {
+                let rest_opt = pt_peel(w, args)
+                match rest_opt {
+                    .Some(rest) => {
+                        by.push(name.clone())
+                        argv0 = pt_base_name(rest[0])
+                        let new_args: Vec<str> = []
+                        let ai: u64 = 1
+                        while ai < rest.len() {
+                            new_args.push(rest[ai].clone())
+                            ai += 1
+                        }
+                        args = new_args
+                        let wf = pt_writes_file(argv0, args)
+                        if wf && !to_file {
+                            // to_file is immutable after first borrow; combine when pushing instead
+                        }
+                    },
+                    .None => break,
+                }
+            },
+            .None => break,
+        }
+    }
+    let routed = pt_clone_simple(c)
+    routed.argv0 = argv0.clone()
+    routed.args = pt_clone_strs(args)
+    routed.redirects_to_file = to_file || pt_writes_file(routed.argv0, routed.args)
+    routed.wrapped_by = pt_clone_strs(by)
+    out.push(routed)
+    if depth >= PT_MAX_NEST_DEPTH {
+        return
+    }
+    let subs = substitutions(c.raw)
+    let si: u64 = 0
+    while si < subs.len() {
+        let sub = subs[si]
+        let r = pt_parse_shell(sub.body)
+        if r.ok {
+            let idx: u64 = 0
+            while idx < r.commands.len() {
+                let inherited = pt_inherit(r.commands[idx], c)
+                let child_outer = pt_clone_strs(outer)
+                child_outer.push(sub.wrapper.clone())
+                pt_expand(inherited, child_outer, depth + 1, mut out)
+                idx += 1
+            }
+        }
+        si += 1
+    }
+}
+
+pub fn pt_unwrap(commands: Vec<PSimple>) -> Vec<PSimple> {
+    let out: Vec<PSimple> = []
+    let k: u64 = 0
+    while k < commands.len() {
+        pt_expand(pt_clone_simple(commands[k]), [], 0, mut out)
+        k += 1
+    }
+    out
+}

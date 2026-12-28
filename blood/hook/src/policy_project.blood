@@ -1,0 +1,197 @@
+namespace context_mode_hook
+
+// Project resolution used by PreToolUse: the worktree holding the nearest .git, else the
+// nearest existing real dir. Port of src/core/project/resolve.ts (git-free paths only).
+
+pub struct PProject {
+    pub worktree: str
+    pub common_dir: Option<str>
+}
+
+pub enum PProjectResult {
+    Ok(PProject),
+    NoProject,
+    NoGitDir,
+    Error,
+}
+
+fn pj_first_line(file: str) -> Option<str> needs { std.sys.Fs } {
+    match pt_read_text_lossy(file) {
+        .None => .None,
+        .Some(text) => {
+            let nl = match pt_find_opt(text, "\n") {
+                .Some(v) => v,
+                .None => text.len(),
+            }
+            let line = pt_str_slice(text, 0, nl).trim()
+            if line == "" { .None } else { .Some(line) }
+        },
+    }
+}
+
+fn pj_git_dir_at(dot_git: str) -> Option<str> needs { std.sys.Fs } {
+    let git_dir: str = match stat_follow(dot_git) {
+        .None => return .None,
+        .Some(st) => if st.kind is .Dir {
+            dot_git.clone()
+        } else {
+            match pj_first_line(dot_git) {
+                .Some(line) => if line.starts_with("gitdir: ") {
+                    let rest = pt_str_slice(line, 8, line.len())
+                    let d0 = pt_dirname(dot_git)
+                    pt_path_resolve(d0.clone(), rest)
+                } else {
+                    return .None
+                },
+                .None => return .None,
+            }
+        },
+    }
+    if pt_exists(std.path.join(git_dir.clone(), "HEAD")) {
+        .Some(git_dir)
+    } else {
+        .None
+    }
+}
+
+pub fn resolve_project(agent: str, ev_cwd: str) -> PProjectResult needs { std.sys.Env, std.sys.Fs } {
+    let dir = if agent == "claude-code" {
+        match env_nonempty("CLAUDE_PROJECT_DIR") {
+            .Some(v) => v,
+            .None => if ev_cwd != "" { ev_cwd.clone() } else { pt_cwd() },
+        }
+    } else {
+        if ev_cwd == "" {
+            return .NoProject
+        }
+        ev_cwd.clone()
+    }
+    let walk = pt_is_abs(dir)
+    let d = if walk { std.path.normalize(dir) } else { dir.clone() }
+    let mut_cur = d
+    let start = loop {
+        let cur = mut_cur.clone()
+        if pt_exists(cur) {
+            match pt_real_resolve(cur) {
+                .Some(r) => break r,
+                .None => {},
+            }
+        }
+        if !walk {
+            return .NoGitDir
+        }
+        let up = pt_dirname(cur).clone()
+        if up == cur {
+            return .NoGitDir
+        }
+        mut_cur = up
+    }
+    let mut_c = start.clone()
+    loop {
+        let cur = mut_c.clone()
+        match pj_git_dir_at(std.path.join(cur.clone(), ".git")) {
+            .Some(git_dir) => {
+                let common = match pj_first_line(std.path.join(git_dir.clone(), "commondir")) {
+                    .Some(line) => pt_path_resolve(git_dir.clone(), line),
+                    .None => git_dir.clone(),
+                }
+                let common_real = match pt_real_existing(common) {
+                    .Some(r) => r,
+                    .None => return .Error,
+                }
+                return .Ok(PProject { worktree: cur.clone(), common_dir: .Some(common_real) })
+            },
+            .None => {},
+        }
+        let up = pt_dirname(cur).clone()
+        if up == cur {
+            return .Ok(PProject { worktree: start.clone(), common_dir: .None })
+        }
+        mut_c = up
+    }
+}
+
+fn pj_common_root(paths: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    let reals: Vec<str> = []
+    let i: u64 = 0
+    while i < paths.len() {
+        match pt_real_existing(paths[i]) {
+            .Some(r) => reals.push(r),
+            .None => {},
+        }
+        i += 1
+    }
+    if reals.len() == 0 {
+        return .None
+    }
+    let first = reals[0].clone()
+    let fc = pt_components(first.clone())
+    let n = fc.len()
+    let mut_n = n
+    let k: u64 = 0
+    while k < reals.len() {
+        let rc = pt_components(reals[k])
+        let i: u64 = 0
+        while i < mut_n && i < rc.len() && rc[i] == fc[i] {
+            i += 1
+        }
+        mut_n = i
+        k += 1
+    }
+    let q = first
+    while pt_components(q).len() > mut_n && pt_dirname(q) != q {
+        let d0 = pt_dirname(q)
+        q = d0.clone()
+    }
+    .Some(q.clone())
+}
+
+/// git-free equivalent of containmentRootOf: the common root of the repo parent and every listed worktree.
+pub fn containment_root(project: PProject) -> Option<str> needs { std.sys.Fs } {
+    let common = match project.common_dir {
+        .None => return .Some(project.worktree.clone()),
+        .Some(c) => c,
+    }
+    let repo_dir = if pt_basename(common) == ".git" { pt_dirname(common.clone()).clone() } else { common.clone() }
+    let paths: Vec<str> = []
+    paths.push(pt_dirname(repo_dir.clone()).clone())
+    if pt_basename(common) == ".git" {
+        paths.push(repo_dir.clone())
+    } else {
+        paths.push(common.clone())
+    }
+    let wt_root = std.path.join(common.clone(), "worktrees")
+    match pt_list_names(wt_root.clone()) {
+        .Some(names) => {
+            let i: u64 = 0
+            while i < names.len() {
+                let gd = std.path.join(std.path.join(wt_root.clone(), names[i].clone()), "gitdir")
+                match pj_first_line(gd) {
+                    .Some(line) => {
+                        paths.push(pt_dirname(line).clone())
+                    },
+                    .None => {},
+                }
+                i += 1
+            }
+        },
+        .None => {},
+    }
+    pj_common_root(paths)
+}
+
+pub fn execute_can_open(project: PProject, abs: str) -> bool needs { std.sys.Fs } {
+    let roots: Vec<str> = []
+    roots.push(project.worktree.clone())
+    if pt_is_inside_any(roots, abs.clone()) {
+        return true
+    }
+    match containment_root(project) {
+        .Some(root) => {
+            let rs: Vec<str> = []
+            rs.push(root)
+            pt_is_inside_any(rs, abs)
+        },
+        .None => false,
+    }
+}
