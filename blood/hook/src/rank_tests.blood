@@ -1,0 +1,89 @@
+namespace context_mode_hook
+
+test "word tokens split at non word chars" {
+    let a = word_tokens("foo_bar baz!")
+    assert a.len() == 2u64
+    assert a[0u64] == "foo_bar"
+    assert a[1u64] == "baz"
+    let b = word_tokens("東京 café_9")
+    assert b.len() == 2u64
+    assert b[0u64] == "東京"
+    assert b[1u64] == "café_9"
+    assert word_tokens(" !!! ").len() == 0u64
+    assert word_tokens("").len() == 0u64
+}
+
+test "blank tokens keep punctuation and split on blank chars" {
+    let a = blank_tokens("src/a.ts, x\u{0000}y\u{2028}z\u{00a0}w")
+    assert a.len() == 5u64
+    assert a[0u64] == "src/a.ts,"
+    assert a[1u64] == "x"
+    assert a[2u64] == "y"
+    assert a[3u64] == "z"
+    assert a[4u64] == "w"
+    let b = blank_tokens("hello-world:FTS* \"q\"")
+    assert b.len() == 2u64
+    assert b[0u64] == "hello-world:FTS*"
+    assert b[1u64] == "\"q\""
+}
+
+test "to_match quotes every blank separated word and doubles quotes" {
+    assert rank_to_match("") == ""
+    assert rank_to_match("   ") == ""
+    assert rank_to_match("hello world") == "\"hello\"* \"world\"*"
+    assert rank_to_match("say \"hi\"") == "\"say\"* \"\"\"hi\"\"\"*"
+    assert rank_to_match("a\u{0000}b") == "\"a\"* \"b\"*"
+}
+
+test "to_match_any dedupes and joins with OR" {
+    assert rank_to_match_any("b a b c") == "\"b\"* OR \"a\"* OR \"c\"*"
+    assert rank_to_match_any("") == ""
+}
+
+test "search terms drop stopwords unless all are stopwords" {
+    let a = rank_search_terms("the AND of alpha")
+    assert a.len() == 1u64
+    assert a[0u64] == "\"alpha\"*"
+    let b = rank_search_terms("the and of")
+    assert b.len() == 3u64
+    assert b[0u64] == "\"the\"*"
+    assert rank_is_stopword("The")
+    assert rank_is_stopword("AND")
+    assert !rank_is_stopword("alpha")
+}
+
+test "non ascii search terms are quoted as utf8" {
+    let terms = rank_search_terms("東京 alpha")
+    assert terms.len() == 2u64
+    assert terms[0u64] == "\"東京\"*"
+    assert terms[1u64] == "\"alpha\"*"
+    provide { Sqlite } {
+        let texts: Vec<str> = ["東京タワー", "大阪"]
+        let scores = rank_texts(texts, "東京", RankMode.Any)?
+        assert scores[0u64] > 0.0
+        assert scores[1u64] == 0.0
+    }
+}
+
+test "rank texts all and any modes" {
+    provide { Sqlite } {
+    let texts: Vec<str> = ["alpha beta", "alpha only", "beta gamma", "delta"]
+    let all = rank_texts(texts, "alpha beta", RankMode.All)?
+    assert all.len() == 4u64
+    assert all[0u64] > 0.0
+    assert all[1u64] == 0.0
+    assert all[2u64] == 0.0
+    assert all[3u64] == 0.0
+    let any = rank_texts(texts.clone(), "alpha beta", RankMode.Any)?
+    assert any[0u64] > 0.0
+    assert any[1u64] > 0.0
+    assert any[2u64] > 0.0
+    assert any[3u64] == 0.0
+    assert any[0u64] > any[1u64]
+    let none = rank_texts(texts, "zeta", RankMode.All)?
+    assert none[0u64] == 0.0
+    assert none[3u64] == 0.0
+    let empty = rank_texts(Vec.new<str>(), "alpha", RankMode.All)?
+    assert empty.len() == 0u64
+    }
+}
