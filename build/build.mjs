@@ -387,34 +387,27 @@ async function main(outDir, sha, version) {
   mkdirSync(outDir, { recursive: true });
   // D-M5-arch-5: the one define; a dev/test build sets none, so BUNDLE_SHA stays undefined.
   const define = sha === undefined ? {} : { [BUNDLE_SHA_DEFINE]: JSON.stringify(sha) };
-  // D-M5-P2-5: a full build deletes only the _generated.ts it wrote; one that --generated-only
-  // wrote before it (gate v2-unit, parallel test files) stays.
-  const keep = existsSync(GENERATED);
-  const keepBlood = existsSync(PROMPT_GEN);
-  try {
-    await writeGeneratedPrompt();
-    for (const bundle of BUNDLES) await buildBundle(bundle, outDir, define);
-    await buildHelper(outDir, define);
-    writeOmpWrapper(outDir); // D-OMP-MANIFEST-1: after pi/index.js, which it imports
-    generateManifests(outDir, version); // §2.2 step 4: manifests + hook configs from adapters/table.ts (impl/13 §3)
-    const sqliteDir = process.env.SQLITE_AMALGAMATION;
-    if (sqliteDir === undefined || !existsSync(path.join(sqliteDir, "sqlite3.c")) || !existsSync(path.join(sqliteDir, "sqlite3.h"))) {
-      throw new BuildError("SQLITE_AMALGAMATION must point to the SQLite 3.55.0 amalgamation; run the build inside `nix develop`");
-    }
-    // Blood keeps package C sources inside the package; the SQLite amalgamation stays in the
-    // toolchain folder and the compiler wrapper finds it through the C include search path.
-    process.env.NIX_CFLAGS_COMPILE = `${process.env.NIX_CFLAGS_COMPILE ?? ""} -isystem ${sqliteDir}`.trim();
-    process.env.CPATH = process.env.CPATH === undefined ? sqliteDir : `${process.env.CPATH}${path.delimiter}${sqliteDir}`;
-    await buildHookBinary(outDir); // non-JS native hook binary; --generated-only skips this
-    copyFixture(outDir); // §2.2 step 5
-    copySkills(outDir); // §2.2 step 6
-    copyPackageDocs(outDir, version); // D-NPM-README-1, D-NPM-README-2
-    writeHashes(outDir); // §2.2 step 8: last, so SHA256SUMS covers the full tree
-    assertOutTree(outDir); // read-only check of the finished tree (ADR-0019 D1)
-  } finally {
-    if (!keep) rmSync(GENERATED, { force: true });
-    if (!keepBlood) rmSync(PROMPT_GEN, { force: true });
+  // D-M5-P2-5: both generated prompt files stay after a full build (git-ignored, not shipped in
+  // outDir), so unit tests and the Blood hook tests run without a second generate command.
+  await writeGeneratedPrompt();
+  for (const bundle of BUNDLES) await buildBundle(bundle, outDir, define);
+  await buildHelper(outDir, define);
+  writeOmpWrapper(outDir); // D-OMP-MANIFEST-1: after pi/index.js, which it imports
+  generateManifests(outDir, version); // §2.2 step 4: manifests + hook configs from adapters/table.ts (impl/13 §3)
+  const sqliteDir = process.env.SQLITE_AMALGAMATION;
+  if (sqliteDir === undefined || !existsSync(path.join(sqliteDir, "sqlite3.c")) || !existsSync(path.join(sqliteDir, "sqlite3.h"))) {
+    throw new BuildError("SQLITE_AMALGAMATION must point to the SQLite 3.55.0 amalgamation; run the build inside `nix develop`");
   }
+  // Blood keeps package C sources inside the package; the SQLite amalgamation stays in the
+  // toolchain folder and the compiler wrapper finds it through the C include search path.
+  process.env.NIX_CFLAGS_COMPILE = `${process.env.NIX_CFLAGS_COMPILE ?? ""} -isystem ${sqliteDir}`.trim();
+  process.env.CPATH = process.env.CPATH === undefined ? sqliteDir : `${process.env.CPATH}${path.delimiter}${sqliteDir}`;
+  await buildHookBinary(outDir); // non-JS native hook binary; --generated-only skips this
+  copyFixture(outDir); // §2.2 step 5
+  copySkills(outDir); // §2.2 step 6
+  copyPackageDocs(outDir, version); // D-NPM-README-1, D-NPM-README-2
+  writeHashes(outDir); // §2.2 step 8: last, so SHA256SUMS covers the full tree
+  assertOutTree(outDir); // read-only check of the finished tree (ADR-0019 D1)
 }
 
 try {

@@ -5,7 +5,7 @@ import { describe, test } from "node:test";
 import { CONC } from "./_lib/concurrency.mjs";
 import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import ts from "typescript";
@@ -149,14 +149,27 @@ rl.on("line", (l) => {
     assert.equal(stableNodePath("/usr/local/bin/node", same), "/usr/local/bin/node"); // not a Cellar path: unchanged
   });
 
-  test("registry: hook commands start the native binary with node pinned; server stays node + server.mjs", () => {
+  test("setup verifies MCP through the built release-out hook binary, not the package stand-ins", async (t) => {
+    const s = sandbox(t);
+    copyFileSync(path.join(import.meta.dirname, "..", "release-out", "hook"), path.join(s.pkgDir, "hook"));
+    chmodSync(path.join(s.pkgDir, "hook"), 0o755);
+    // Preflight needs both files present; if either is spawned, tools/list never answers.
+    writeFileSync(path.join(s.pkgDir, "server.mjs"), "process.exit(42);");
+    writeFileSync(path.join(s.pkgDir, "hook.mjs"), "process.exit(42);");
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["codex"], runId: "r1" });
+    assert.equal(res.exitCode, 0, JSON.stringify(res, null, 2));
+    const mcp = res.agents[0].checks.find((c) => c.name === "mcp");
+    assert.ok(mcp && mcp.ok, JSON.stringify(res.agents[0].checks));
+  });
+
+  test("registry: hook and server commands start the native binary with node pinned", () => {
     const reg = buildRegistry({ home: "/h", pkgDir: "/abs/pkg", env: {} });
     for (const r of reg.filter((x) => x.hookCommand)) {
       assert.deepEqual(r.hookCommand, [path.join("/abs/pkg", "hook"), "--agent", r.id, "--node", NODE]);
       assert.deepEqual(r.hookRunCommand, [path.join("/abs/pkg", "hook"), "--agent", r.id, "--node", NODE]);
     }
     const codex = reg.find((r) => r.id === "codex");
-    assert.deepEqual(codex.serverCommand, [NODE, path.join("/abs/pkg", "server.mjs"), "--agent", "codex"]);
+    assert.deepEqual(codex.serverCommand, [path.join("/abs/pkg", "hook"), "server", "--agent", "codex", "--node", NODE]);
   });
 
   test("instruction files: the allowlist guard refuses every routing-instruction file", () => {
@@ -182,13 +195,13 @@ rl.on("line", (l) => {
     const toml = readFileSync(codexToml, "utf8");
     assert.match(toml, /model = "o3"/);
     assert.ok(toml.includes(JSON.stringify(NODE)), "absolute node");
-    assert.ok(toml.includes(JSON.stringify(path.join(s.pkgDir, "server.mjs"))), "absolute server.mjs");
+    assert.ok(toml.includes(JSON.stringify(path.join(s.pkgDir, "hook"))), "absolute hook binary");
     const hooks = JSON.parse(readFileSync(codexHooks, "utf8"));
     assert.equal(hooks.hooks.PreToolUse[0].hooks[0].command, `"${path.join(s.pkgDir, "hook")}" --agent codex --node "${NODE}"`);
     assert.equal(hooks.hooks.Stop[0].hooks[0].command, "my-own-hook");
     const k = JSON.parse(readFileSync(kiro, "utf8"));
     assert.deepEqual(k.mcpServers.other, { command: "other-server" });
-    assert.deepEqual(k.mcpServers["context-mode"], { command: NODE, args: [path.join(s.pkgDir, "server.mjs"), "--agent", "kiro"] });
+    assert.deepEqual(k.mcpServers["context-mode"], { command: path.join(s.pkgDir, "hook"), args: ["server", "--agent", "kiro", "--node", NODE] });
     for (const id of ["codex", "kiro"]) {
       const names = byId[id].checks.map((c) => c.name);
       for (const n of ["parse", "mcp", "hook"]) assert.ok(names.includes(n), `${id} check ${n}`);
@@ -1521,7 +1534,7 @@ exit 0`);
     const s = sandbox(t);
     const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["codex"], runId: "n1" });
     assert.equal(res.agents[0].status, "PASS", JSON.stringify(res.agents[0], null, 2));
-    assert.ok(readFileSync(path.join(s.home, ".codex", "config.toml"), "utf8").includes(JSON.stringify(path.join(s.pkgDir, "server.mjs"))));
+    assert.ok(readFileSync(path.join(s.home, ".codex", "config.toml"), "utf8").includes(JSON.stringify(path.join(s.pkgDir, "hook"))));
     const hookText = readFileSync(path.join(s.home, ".codex", "hooks.json"), "utf8");
     const hookBinary = `"${path.join(s.pkgDir, "hook")}"`;
     for (const ev of CODEX_CACHE_EVENTS) assert.ok(JSON.parse(hookText).hooks[ev]?.some((m) => m.hooks.some((h) => h.command.includes(hookBinary))), `${ev}\n${hookText}`);

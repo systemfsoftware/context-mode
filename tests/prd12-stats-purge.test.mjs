@@ -14,8 +14,7 @@ import { openDb, closeDb } from "../src/core/store/db.ts";
 import { OUTPUT_CAP, ISSUE_REPO_SLUG, PURGE_NO_SCOPE_LINE, PURGE_MANY_SCOPES_LINE, PURGE_BUSY_LINE, PURGE_SUMMARY } from "../src/core/contracts/constants.ts";
 import { DatabaseSync } from "node:sqlite";
 import { ctxPurge } from "../src/core/tools/purge.ts";
-import { callCtxTool, ctxIndex, HOOK_BIN } from "./_lib/binary-tools.mjs";
-import { ctxSearch } from "../src/core/tools/search.ts";
+import { callCtxTool, ctxIndex, HOOK_BIN, ctxSearch } from "./_lib/binary-tools.mjs";
 
 const STATS_UNKNOWN_FIELD_LINE = "ctx_stats: unknown field — this tool takes no arguments.";
 const STATS_COLUMNS = Object.freeze(["Scope", "Produced", "Returned", "Saved", "Reduction %"]);

@@ -9,9 +9,7 @@ import { tmpdir } from "node:os";
 import path, { dirname, join, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { handleHook } from "../src/core/hooks/dispatch.ts";
-import { callBinaryHook } from "./_lib/binary-tools.mjs";
-import { ctxSearch } from "../src/core/tools/search.ts";
-import { callCtxTool } from "./_lib/binary-tools.mjs";
+import { callBinaryHook, ctxSearch, callCtxTool } from "./_lib/binary-tools.mjs";
 import { chunkText } from "../src/core/index/chunk.ts";
 import { getAdapter, ADAPTERS, hasRecall, hasReplace } from "../src/adapters/table.ts";
 import { SEARCH_TWIN_LINE, PERSISTED_FILE_LINE, SEARCH_WRAPPER_FILE, COMPACT_POINTER_LINE, OUTPUT_CAP, REPLACE_TRIGGER_BYTES, REPLACE_RETURN_BYTES, REPLACE_CHUNK_BYTES, SYNC_INDEX_MAX_BYTES, PENDING_COMPACT_META_PREFIX, DECISION_OPTION_KEY, DECISION_SOURCE, RECALL_BUDGET_BYTES, RECALL_CLOSE_TAG, RECALL_OPEN_TAG, STATE_BUDGET, HOOK_TIMEOUT_MS,D5_LAST_HOOK_ERROR, MCP_HINT_EVERY, PARSE_ERROR_DENY_LINE, POLICY_UNREADABLE_LINE, REPLACE_HANDLE_LINE, REQUIRE_SECURITY_ENV, TOOL_ORDER, prefixToolNames } from "../src/core/contracts/constants.ts";
@@ -3182,7 +3180,7 @@ describe("PRD-v2 section 10: saving on live payload shapes", () => {
   // source and H9 listed the first chunks by position).
   test("gemini AfterTool handle line: the ctx_search it names returns the FATAL line the prompt asks for", async (t) => {
     const { repo, big, env } = sandbox(t);
-    const { ctxSearch } = await import("../src/core/tools/search.ts");
+    const { ctxSearch } = await import("./_lib/binary-tools.mjs");
     const { resolveProject } = await import("../src/core/project/resolve.ts");
     const base = { session_id: "g1", transcript_path: "", cwd: repo, timestamp: "2026-10-26T00:00:00Z" };
     await handleHook("gemini", { ...base, hook_event_name: "BeforeAgent", prompt: "read logs/app.log with a shell cat and tell me the value on the FATAL line" }, env);

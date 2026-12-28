@@ -650,8 +650,8 @@ describe("ADR-0019 host config (concurrent blocks)", { concurrency: CONC }, () =
       regenerateHostConfig(getAdapter("kiro"), home, { env: {} });
       const doc = JSON.parse(readFileSync(path.join(home, ".kiro", "settings", "mcp.json"), "utf8"));
       const entry = doc.mcpServers["context-mode"];
-      assert.equal(entry.command, "node");
-      assert.equal(entry.args[0], path.join(path.dirname(process.argv[1]), "server.mjs"));
+      assert.equal(entry.command, path.join(path.dirname(process.argv[1]), "hook"));
+      assert.deepEqual(entry.args, ["server", "--agent", "kiro"]);
     });
 
     test("[M5] host-write/codex-toml-entry-and-pi-agent-dir-env", (t) => {
