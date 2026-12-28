@@ -107,8 +107,9 @@ describe("ADR-0010 doctor D3, D4, D5b: host config, double fire, v1 leftovers", 
     }
     put(path.join(codexDir, "hooks.json"), { hooks });
     // JSON string escapes are TOML basic-string escapes: a Windows path keeps its backslashes (D-M3-F-9 rule).
-    const serverArgs = JSON.stringify([path.join(path.dirname(process.argv[1] ?? ""), "server.mjs"), "--agent", "codex"]);
-    put(path.join(codexDir, "config.toml"), `model = "o1"\n${opts.features ?? ""}\n[mcp_servers.context-mode]\ncommand = "node"\nargs = ${serverArgs}\nomit_tools_from = ["deferred"]\ndefault_tools_approval_mode = "approve"\n`);
+    const binary = path.join(path.dirname(process.argv[1] ?? ""), "hook");
+    const serverArgs = JSON.stringify(["server", "--agent", "codex"]);
+    put(path.join(codexDir, "config.toml"), `model = "o1"\n${opts.features ?? ""}\n[mcp_servers.context-mode]\ncommand = ${JSON.stringify(binary)}\nargs = ${serverArgs}\nomit_tools_from = ["deferred"]\ndefault_tools_approval_mode = "approve"\n`);
     return row;
   }
 
@@ -513,8 +514,8 @@ describe("ADR-0010 doctor D3, D4, D5b: host config, double fire, v1 leftovers", 
   const OC_OWN = [
     ["the plugin file path inside the package", JSON.stringify({ plugins: [path.join(bundle, "opencode", "plugin.js")] })],
     ["the package dir", JSON.stringify({ plugin: [bundle] })],
-    ["mcp.servers.context-mode (2.x form)", JSON.stringify({ mcp: { servers: { "context-mode": { type: "local", command: ["node", path.join(bundle, "server.mjs"), "--agent", "opencode"] } } } })],
-    ["mcp.context-mode (1.x form)", JSON.stringify({ mcp: { "context-mode": { type: "local", command: ["node", path.join(bundle, "server.mjs"), "--agent", "opencode"] } } })],
+    ["mcp.servers.context-mode (2.x form)", JSON.stringify({ mcp: { servers: { "context-mode": { type: "local", command: [path.join(bundle, "hook"), "server", "--agent", "opencode"] } } } })],
+    ["mcp.context-mode (1.x form)", JSON.stringify({ mcp: { "context-mode": { type: "local", command: [path.join(bundle, "hook"), "server", "--agent", "opencode"] } } })],
   ];
   for (const [name, text] of OC_OWN) {
     test(`[D-R44-OC-D3-1] doctor-config/D3 opencode: ${name} is PASS`, (t) => {
@@ -2240,8 +2241,9 @@ describe("ADR-0010 ctx_doctor tool: all checks and order", { concurrency: CONC }
     }
     put(path.join(home, ".codex", "hooks.json"), { hooks });
     // JSON string escapes are TOML basic-string escapes: a Windows path keeps its backslashes (D-M3-F-9 rule).
-    const serverArgs = JSON.stringify([path.join(path.dirname(process.argv[1] ?? ""), "server.mjs"), "--agent", "codex"]);
-    put(path.join(home, ".codex", "config.toml"), `model = "o1"\n\n[mcp_servers.context-mode]\ncommand = "node"\nargs = ${serverArgs}\nomit_tools_from = ["deferred"]\ndefault_tools_approval_mode = "approve"\n`);
+    const binary = path.join(path.dirname(process.argv[1] ?? ""), "hook");
+    const serverArgs = JSON.stringify(["server", "--agent", "codex"]);
+    put(path.join(home, ".codex", "config.toml"), `model = "o1"\n\n[mcp_servers.context-mode]\ncommand = ${JSON.stringify(binary)}\nargs = ${serverArgs}\nomit_tools_from = ["deferred"]\ndefault_tools_approval_mode = "approve"\n`);
     const d3 = (await doctor(home, "codex")).rows.find((r) => r.id === "D3");
     assert.equal(d3.status, "PASS", d3.detail);
   });
@@ -2274,8 +2276,9 @@ describe("ADR-0010 ctx_doctor tool: all checks and order", { concurrency: CONC }
     const home = tmp(t);
     const codexHome = path.join(home, "Codex", ".codex");
     const toml = path.join(codexHome, "config.toml");
-    const serverArgs = JSON.stringify([path.join(path.dirname(process.argv[1] ?? ""), "server.mjs"), "--agent", "codex"]);
-    put(toml, `[mcp_servers.context-mode]\ncommand = "node"\nargs = ${serverArgs}\nomit_tools_from = ["deferred"]\ndefault_tools_approval_mode = "approve"\n\n[mcp_servers.context-mode.env]\nCODEX_HOME = ${JSON.stringify(codexHome)}\n`);
+    const binary = path.join(path.dirname(process.argv[1] ?? ""), "hook");
+    const serverArgs = JSON.stringify(["server", "--agent", "codex"]);
+    put(toml, `[mcp_servers.context-mode]\ncommand = ${JSON.stringify(binary)}\nargs = ${serverArgs}\nomit_tools_from = ["deferred"]\ndefault_tools_approval_mode = "approve"\n\n[mcp_servers.context-mode.env]\nCODEX_HOME = ${JSON.stringify(codexHome)}\n`);
     put(path.join(home, ".context-mode", "backups", "r1", "manifest.json"), { runId: "r1", entries: [{ agent: "codex", file: toml, existed: false }] });
     const { rows } = await doctor(home, "codex");
     const d3 = rows.find((r) => r.id === "D3");
