@@ -31,7 +31,6 @@ const STATS_DAY_BAR: u64 = 48u64
 const STATS_PER_DAY: i64 = 86400000i64
 const STATS_OUTPUT_CAP: i64 = 16384i64
 const STATS_RUN_PREFIX: str = "run.mjs:"
-const STATS_SQLITE_NULL: i32 = 5i32
 
 const STATS_REPORT_TITLE: str = "context-mode stats"
 const STATS_NO_DATA: str = "no data — no tool calls recorded yet"
@@ -199,17 +198,6 @@ fn st_mmdd(day: i64) -> str {
     s[5u64..s.len()].clone()
 }
 
-fn st_utf16_len(s: str) -> u64 {
-    let n = s.len()
-    let i: u64 = 0u64
-    let units: u64 = 0u64
-    while i < n {
-        let d = std.text.decode_char(s, i)
-        units += if d.c >= 0x10000u32 { 2u64 } else { 1u64 }
-        i += d.len
-    }
-    units
-}
 
 fn st_cp_cmp_utf16(a: u32, b: u32) -> std.Ordering {
     let a_sup = a >= 0x10000u32
@@ -268,7 +256,7 @@ fn st_take_codepoints(s: str, count: u64) -> str {
 }
 
 fn st_pad_end(s: str, width: u64) -> str {
-    let len = st_utf16_len(s)
+    let len = fr_utf16_len(s)
     if len >= width {
         return s.clone()
     }
@@ -283,7 +271,7 @@ fn st_pad_end(s: str, width: u64) -> str {
 }
 
 fn st_pad_start(s: str, width: u64) -> str {
-    let len = st_utf16_len(s)
+    let len = fr_utf16_len(s)
     if len >= width {
         return s.clone()
     }
@@ -405,7 +393,6 @@ fn st_expand_decimal(raw: str) -> str {
         while si < joined.len() {
             if joined.byte(si) == '.' {
                 mut_saw_dot = true
-                let _ = si
             }
             si += 1u64
         }
@@ -419,7 +406,6 @@ fn st_expand_decimal(raw: str) -> str {
             return joined[0u64..mut_end].clone()
         }
     }
-    let _ = joined
     joined
 }
 
@@ -468,9 +454,6 @@ fn st_int(n: f64) -> str {
 // JS Number#toString for a finite number whose value is an integer (table cells).
 fn st_js_int_str(x: f64) -> str {
     if x == 0.0f64 {
-        if (std.f64.to_bits(x) >> 63u64) != 0u64 {
-            return "0".clone()
-        }
         return "0".clone()
     }
     let neg = x < 0.0f64
@@ -806,7 +789,7 @@ fn st_join_index(move tools: Vec<STNamed>) -> Vec<STNamed> {
     if mut_count <= 1u64 {
         return tools
     }
-    let name = "ctx_index + ctx_search".replace(" + ctx_", " + ")
+    let name = "ctx_index + search".clone()
     let diff = mut_total.produced - mut_total.returned
     let saved = if diff > 0.0f64 { diff } else { 0.0f64 }
     let one = STNamed { name, t: STTotals { calls: mut_total.calls, produced: mut_total.produced, returned: mut_total.returned, saved } }
@@ -912,34 +895,6 @@ fn st_table(title: str, rows: Vec<STNamed>) -> Vec<str> {
 
 // ---- SQLite reads ----
 
-fn st_col_text(stmt: u64, col: i32) -> str needs { Sqlite } {
-    if Sqlite.column_type(stmt, col) == STATS_SQLITE_NULL {
-        return "null".clone()
-    }
-    let n = Sqlite.column_bytes(stmt, col)
-    if n <= 0i64 {
-        return "".clone()
-    }
-    let len = n.to_u64()
-    let buf: Vec<u8> = Vec.filled<u8>(len, 0u8)
-    let got = Sqlite.column_text(stmt, col, mut buf.items.slice_mut(0u64, len))
-    let m = if got <= 0i64 {
-        0u64
-    } else {
-        let g = got.to_u64()
-        if g > len { len } else { g }
-    }
-    let view = buf.view_of()
-    std.text.from_utf8_lossy(view[0u64..m])
-}
-
-fn st_col_text_opt(stmt: u64, col: i32) -> Option<str> needs { Sqlite } {
-    if Sqlite.column_type(stmt, col) == STATS_SQLITE_NULL {
-        .None
-    } else {
-        .Some(st_col_text(stmt, col))
-    }
-}
 
 fn st_col_f64(stmt: u64, col: i32) -> f64 needs { Sqlite } {
     Sqlite.column_double(stmt, col)
@@ -985,7 +940,7 @@ fn st_read_week(store: u64, last_ms: f64) -> Result<Vec<STDay>, StoreError> need
                 continue
             }
             let di = diff.to_u64()
-            let tool = st_col_text(stmt, 1i32)
+            let tool = fr_col_text(stmt, 1i32)
             let n_calls = st_col_f64(stmt, 2i32)
             let produced = st_col_f64(stmt, 3i32)
             let returned = st_col_f64(stmt, 4i32)
@@ -1094,9 +1049,9 @@ fn st_read_facts(store: u64, session_id: str, agent: str) -> Result<STFacts, Sto
     loop {
         let rc = Sqlite.step(gstmt)
         if rc == SQLITE_ROW {
-            let session = st_col_text(gstmt, 0i32)
-            let agent = st_col_text(gstmt, 1i32)
-            let subagent = st_col_text_opt(gstmt, 2i32)
+            let session = fr_col_text(gstmt, 0i32)
+            let agent = fr_col_text(gstmt, 1i32)
+            let subagent = fr_col_text_opt(gstmt, 2i32)
             let t = st_totals(st_col_f64(gstmt, 3i32), st_col_f64(gstmt, 4i32), st_col_f64(gstmt, 5i32))
             let hcur = match host_map.lookup(agent.clone()) {
                 .Some(v) => v,
@@ -1133,7 +1088,7 @@ fn st_read_facts(store: u64, session_id: str, agent: str) -> Result<STFacts, Sto
     loop {
         let rc = Sqlite.step(tstmt)
         if rc == SQLITE_ROW {
-            let name = st_col_text(tstmt, 0i32)
+            let name = fr_col_text(tstmt, 0i32)
             let t = st_totals(st_col_f64(tstmt, 1i32), st_col_f64(tstmt, 2i32), st_col_f64(tstmt, 3i32))
             tools.push(STNamed { name, t })
         } else if rc == SQLITE_DONE {
@@ -1249,7 +1204,7 @@ fn st_read_facts(store: u64, session_id: str, agent: str) -> Result<STFacts, Sto
     loop {
         let rc = Sqlite.step(topst)
         if rc == SQLITE_ROW {
-            let name = st_col_text(topst, 0i32)
+            let name = fr_col_text(topst, 0i32)
             let t = st_totals(st_col_f64(topst, 1i32), st_col_f64(topst, 2i32), st_col_f64(topst, 3i32))
             top.push(STNamed { name, t })
         } else if rc == SQLITE_DONE {
@@ -1313,15 +1268,6 @@ fn st_read_facts(store: u64, session_id: str, agent: str) -> Result<STFacts, Sto
     })
 }
 
-fn st_subagents_of(subs: Vec<STSubRow>, agent: str) -> Vec<STNamed> {
-    let out: Vec<STNamed> = []
-    for s in subs {
-        if s.agent == agent {
-            out.push(STNamed { name: s.name.clone(), t: s.t })
-        }
-    }
-    out
-}
 
 fn st_subagents_range(subs: Vec<STSubRow>, agent: str) -> (u64, u64) {
     let n = subs.len()
@@ -1428,7 +1374,7 @@ fn st_fit(line: str) -> str {
     "${st_take_codepoints(line, STATS_WIDTH - 1u64)}…"
 }
 
-fn st_report(f: STFacts, session_id: str, agent: str) -> str {
+fn st_report(f: STFacts, session_id: str) -> str {
     let project = st_sum_groups(f.groups)
     if project.calls == 0.0f64 {
         let empty: Vec<str> = []
@@ -1494,21 +1440,6 @@ fn st_report(f: STFacts, session_id: str, agent: str) -> str {
         lines.push("".clone())
     }
 
-    // Agents: caller always has a row, subagent rows follow their host, sorted by name.
-    let agent_ids: Vec<str> = []
-    let seen: Map<str, bool> = Map.new()
-    for h in f.host_rows {
-        if seen.lookup(h.name.clone()) is .None {
-            seen.insert(h.name.clone(), true)
-            agent_ids.push(h.name.clone())
-        }
-    }
-    if seen.lookup(agent.clone()) is .None {
-        seen.insert(agent.clone(), true)
-        agent_ids.push(agent.clone())
-    }
-    agent_ids.sort_by({ (a: str, b: str) -> std.Ordering => st_cmp_utf16(a, b) })
-
     let agent_rows: Vec<STNamed> = []
     for h in f.host_rows {
         agent_rows.push(STNamed { name: h.name.clone(), t: h.t })
@@ -1539,8 +1470,6 @@ fn st_report(f: STFacts, session_id: str, agent: str) -> str {
         }
         mut_ai += 1u64
     }
-    // host_rows may include agents with no lines? table always has one row per host row; the loop above
-    // handles all agent_rows. Note host_rows and agent_rows have the same length when non-empty.
     lines.push("".clone())
 
     let mut_max_kind = 0.0f64
@@ -1636,16 +1565,8 @@ fn stats_text(store: u64, session_id: str, agent: str) -> Result<str, StoreError
     let all_pct = st_reduction_pct_str(all_time)
 
     let agent_ids: Vec<str> = []
-    let seen: Map<str, bool> = Map.new()
     for h in facts.host_rows {
-        if seen.lookup(h.name.clone()) is .None {
-            seen.insert(h.name.clone(), true)
-            agent_ids.push(h.name.clone())
-        }
-    }
-    if seen.lookup(agent.clone()) is .None {
-        seen.insert(agent.clone(), true)
-        agent_ids.push(agent.clone())
+        agent_ids.push(h.name.clone())
     }
     agent_ids.sort_by({ (a: str, b: str) -> std.Ordering => st_cmp_utf16(a, b) })
 
@@ -1669,18 +1590,16 @@ fn stats_text(store: u64, session_id: str, agent: str) -> Result<str, StoreError
             k += 1u64
         }
     }
-    let rep = st_report(facts, session_id, agent)
+    let rep = st_report(facts, session_id)
     let summary = "ctx_stats: ${all_pct}% kept out all-time, ${session_pct}% this session."
     let text = "${summary}\n\n```text\n${rep}\n```\n\n${std.text.join(md, "\n")}"
     .Ok(idx_cap_bytes(text, STATS_OUTPUT_CAP))
 }
 
-/// The report as a module: open store handle, caller's session and project folder, and the one time
-/// reading of the call. Returns the reply text. The time is carried for the call's journal row (the
-/// report itself has no clock, D-STATS-REPORT-1).
-pub fn stats_report(store: u64, session_id: str, folder: IdxProject, now_ms: i64) -> Result<str, StoreError>
+/// The report as a module: open store handle, caller's session and project folder.
+/// Returns the reply text; the report itself has no clock (D-STATS-REPORT-1).
+pub fn stats_report(store: u64, session_id: str, folder: IdxProject) -> Result<str, StoreError>
     needs { Sqlite, std.sys.Fs } {
-    let _ = now_ms
     if !pt_exists(folder.db_path.clone()) {
         return .Err(StoreError {
             kind: .DbGone,
@@ -1692,11 +1611,6 @@ pub fn stats_report(store: u64, session_id: str, folder: IdxProject, now_ms: i64
     stats_text(store, session_id, folder.agent)
 }
 
-/// Public for step 2's tool layer and tests: the report text for a session and host directly.
-pub fn stats_report_for(store: u64, session_id: str, agent: str) -> Result<str, StoreError> needs { Sqlite } {
-    stats_text(store, session_id, agent)
-}
-
 fn st_journal_reply(
     store: u64,
     project: IdxProject,
@@ -1705,7 +1619,7 @@ fn st_journal_reply(
     call_id: Option<str>,
     move reply: IndexReply,
     now_ms: i64
-) -> Result<IndexReply, StoreError> needs { Sqlite } {
+) -> IndexReply needs { Sqlite } {
     let row = JournalRow {
         session_id: session_id.clone(),
         worktree: project.worktree.clone(),
@@ -1723,39 +1637,8 @@ fn st_journal_reply(
         created_ms: now_ms,
         call_id: call_id.clone(),
     }
-    match store_append_call(store, row) {
-        .Ok(_) => .Ok(reply),
-        .Err(e) => .Err(e),
-    }
-}
-
-fn st_record_and_own(
-    store: u64,
-    project: IdxProject,
-    session_id: str,
-    turn: i64,
-    call_id: Option<str>,
-    move reply: IndexReply,
-    now_ms: i64,
-    server_id: str,
-    config_dir: str,
-    mut owned: Vec<bool>
-) -> IndexReply needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ShimSafe } {
-    match st_journal_reply(store, project.clone(), session_id, turn, call_id, move reply, now_ms) {
-        .Ok(r) => {
-            let owners = std.path.join(std.path.join(std.path.join(config_dir, "projects"), project.project_key.clone()), "owners")
-            let owner_file = std.path.join(owners, "${server_id}.pid")
-            if !pt_exists(owner_file) {
-                let should_sweep = !owned[0]
-                if !idx_write_owner(config_dir, project.project_key.clone(), server_id, should_sweep) {
-                    return idx_error_reply(idx_store_error_line(StoreError { kind: .Io, code: 0i64, message: "owner write failed".clone(), found: 0i64 }))
-                }
-                let _ = std.mem.replace(mut owned[0], true)
-            }
-            r
-        },
-        .Err(e) => idx_error_reply(idx_store_error_line(e)),
-    }
+    let _ = store_append_call(store, row)
+    reply
 }
 
 /// The native MCP tool call for ctx_stats: strict empty schema, one snapshot of the shared
@@ -1765,11 +1648,8 @@ pub fn stats_tool_run(
     agent: str,
     project_res: IdxProjectResult,
     session_id: str,
-    server_id: str,
-    config_dir: str,
-    store: u64,
-    mut owned: Vec<bool>
-) -> IndexReply needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ShimSafe } {
+    store: u64
+) -> IndexReply needs { Sqlite, std.sys.Fs, std.sys.Clock } {
     let args_raw = idx_parse_args(params_raw.clone())
     let ab = std.bytes.of_str(args_raw.clone())
     let ac = std.json.Cursor.new(ab.view_of())
@@ -1793,16 +1673,16 @@ pub fn stats_tool_run(
         if !pt_exists(project.db_path.clone()) {
             return idx_error_reply(idx_store_error_line(StoreError { kind: .DbGone, code: 0i64, message: "context.db is gone".clone(), found: 0i64 }))
         }
-        return st_record_and_own(store, project, session_id, turn, call_id, move reply, now_ms, server_id, config_dir, mut owned)
+        return st_journal_reply(store, project, session_id, turn, call_id, move reply, now_ms)
     }
     if !project_res.ok {
         return idx_error_reply(project_res.error_line.clone())
     }
     let project = project_res.project.clone()
-    let text = match stats_report(store, session_id.clone(), project.clone(), now_ms) {
+    let text = match stats_report(store, session_id.clone(), project.clone()) {
         .Ok(v) => v,
         .Err(e) => return idx_error_reply(idx_store_error_line(e)),
     }
     let reply = IndexReply { text, is_error: false, sandbox_bytes: 0i64, outside_root: false }
-    st_record_and_own(store, project, session_id, turn, call_id, move reply, now_ms, server_id, config_dir, mut owned)
+    st_journal_reply(store, project, session_id, turn, call_id, move reply, now_ms)
 }

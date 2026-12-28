@@ -203,7 +203,8 @@ describe("PRD-v2 sections 8 and 12: stats and purge (concurrent)", { concurrency
       {
         const raw = new DatabaseSync(ctx.project.dbPath);
         try {
-          raw.prepare("INSERT INTO sources (session_id, worktree, agent, kind, label, bytes_total, chunk_count, created_ts, created_at, accessed_ts) VALUES ('s1', ?, 'claude-code', 'content', 'old-source', 1000, 1, 0, '', 0)").run(ctx.project.worktree);
+          const now = Date.now();
+          raw.prepare("INSERT INTO sources (session_id, worktree, agent, kind, label, bytes_total, chunk_count, created_ts, created_at, accessed_ts) VALUES ('s1', ?, 'claude-code', 'content', 'kept-source', 1000, 1, ?, '', ?)").run(ctx.project.worktree, now, now);
         } finally { raw.close(); }
       }
       const sibling = join(root, "projects", "4".repeat(16));

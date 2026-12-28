@@ -89,8 +89,8 @@ test "empty store prints the frozen empty report for module and folder callers" 
         let dir = std.r#test.TempDir.with_prefix("ctx-stats-empty")?.keep()
         let dbp = std.path.join(dir.clone(), "context.db")
         let store = open_store(dbp.clone())?
-        let a = stats_report_for(store, "sess", "claude-code")?
-        let b = stats_report(store, "sess", st_test_folder(dbp.clone(), dir.clone(), "claude-code"), 1_767_225_600_000i64)?
+        let a = stats_report(store, "sess", st_test_folder(dbp.clone(), dir.clone(), "claude-code"))?
+        let b = stats_report(store, "sess", st_test_folder(dbp.clone(), dir.clone(), "claude-code"))?
         assert a == b
         assert a.contains("ctx_stats: 0% kept out all-time, 0% this session.")
         assert a.contains("```text\ncontext-mode stats\n────────────────────────────────────────────────────────────────────────────────")
@@ -124,7 +124,7 @@ test "report counts each call once, keeps subagents under their host and leaves 
         st_test_source(store, "s1", "claude-code", "run.mjs:abc", 20000u64, 1u64, t0 + 8000i64)?
         st_test_source(store, "s2", "claude-code", "src/a.ts", 5000u64, 2u64, t0 + 9000i64)?
 
-        let report = stats_report_for(store, "s1", "claude-code")?
+        let report = stats_report(store, "s1", st_test_folder(dbp.clone(), dir.clone(), "claude-code"))?
         assert report.contains("ctx_stats: 53.7% kept out all-time, 52.4% this session.")
         assert report.contains("This session · 2 calls · 2h 00m active")
         assert report.contains("  10.3 KB became 4.9 KB: 5.4 KB kept out (52.4%)")
@@ -148,7 +148,7 @@ test "report counts each call once, keeps subagents under their host and leaves 
         let store2 = open_store(dbp2)?
         st_test_event(store2, "s1", "claude-code", "cmd", "ctx_stats", "", 1000i64, 10i64, t0, 1i64)?
         st_test_event(store2, "s1", "claude-code", "cost", "ctx_execute", "", 2000i64, 20i64, t0, 2i64)?
-        let empty = stats_report_for(store2, "s1", "claude-code")?
+        let empty = stats_report(store2, "s1", st_test_folder(dbp2.clone(), dir2.clone(), "claude-code"))?
         assert empty.contains("Ready. Your savings show up here after the first tool call.")
         close_store(store2)
         st_test_cleanup(dir2)
@@ -163,7 +163,7 @@ test "calling host with no rows gets an empty row and labels keep wide character
         let store = open_store(dbp.clone())?
         let t0 = 1_767_225_600_000i64
         st_test_event(store, "s1", "codex", "index", "very_long_tool_日本語_name_extra", "", 9000i64, 3000i64, t0, 1i64)?
-        let report = stats_report_for(store, "s1", "claude-code")?
+        let report = stats_report(store, "s1", st_test_folder(dbp.clone(), dir.clone(), "claude-code"))?
         assert report.contains("| agent claude-code | 0 B | 0 B | 0 B | no data — no tool calls recorded yet |")
         assert report.contains("By agent (this project)")
         assert report.contains("hook very_long_tool…")
@@ -232,7 +232,7 @@ test "stats_report refuses a store whose context.db disappeared" {
         } catch {
             std.sys.IoError { .. } => ()
         }
-        let r = stats_report(store, "s1", st_test_folder(dbp.clone(), dir.clone(), "claude-code"), 1_767_225_600_000i64)
+        let r = stats_report(store, "s1", st_test_folder(dbp.clone(), dir.clone(), "claude-code"))
         match r {
             .Ok(_) => assert false,
             .Err(e) => {
