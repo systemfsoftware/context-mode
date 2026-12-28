@@ -250,66 +250,6 @@ fn call_meta_raw(params_raw: str) -> str {
     }
 }
 
-fn params_with_host_roots(params_raw: str, roots: Vec<str>) -> str {
-    if roots.len() == 0u64 {
-        return params_raw.clone()
-    }
-    let bytes = std.bytes.of_str(params_raw.clone())
-    let c = std.json.Cursor.new(bytes.view_of())
-    let result: Option<str> = try {
-        let kind = c.kind()?
-        if !(kind is .Object) {
-            return params_raw.clone()
-        }
-        let out = std.bytes.Bytes.new()
-        out.push_byte('{')
-        let first = true
-        let seen = false
-        let cur = c
-        loop {
-            match (try { cur.next_field()? }) {
-                .Ok(.Some(f)) => {
-                    if !first {
-                        out.push_byte(',')
-                    }
-                    first = false
-                    if f.key_eq(HOST_ROOTS_FIELD.clone()) {
-                        out.push_str(quote_json(HOST_ROOTS_FIELD.clone()))
-                        out.push_byte(':')
-                        out.push_str(perm_str_array(roots.clone()))
-                        seen = true
-                    } else {
-                        out.push_byte('"')
-                        out.push_bytes(f.key_raw)
-                        out.push_byte('"')
-                        out.push_byte(':')
-                        let vr = f.value.raw()?
-                        out.push_bytes(vr)
-                    }
-                }
-                .Ok(.None) => break,
-                .Err(_) => break,
-            }
-        }
-        if !seen {
-            if !first {
-                out.push_byte(',')
-            }
-            out.push_str(quote_json(HOST_ROOTS_FIELD.clone()))
-            out.push_byte(':')
-            out.push_str(perm_str_array(roots))
-        }
-        out.push_byte('}')
-        .Some(out.to_str()?)
-    } catch {
-        _ => .None,
-    }
-    match result {
-        .Some(s) => s,
-        .None => params_raw.clone(),
-    }
-}
-
 fn host_note_modern(mut state: Vec<str>, params_raw: str) {
     let _ = std.mem.replace(mut state[5], "modern".clone())
     match host_envelope_meta_from_params(params_raw.clone()) {
@@ -376,9 +316,8 @@ fn dispatch_owned_call(
             .None => {}
         }
     }
-    let job_params = params_with_host_roots(params_raw, roots)
     let sid = session_id_of(meta_raw, agent.clone(), server_id.clone())
-    let job = "{\"kind\":\"idx\",\"tool\":${quote_json(tool_name)},\"hostIdRaw\":$id_raw,\"params\":$job_params,\"sessionId\":${quote_json(sid)},\"project\":$project_raw}"
+    let job = "{\"kind\":\"idx\",\"tool\":${quote_json(tool_name)},\"hostIdRaw\":$id_raw,\"params\":$params_raw,\"hostRoots\":${perm_str_array(roots)},\"sessionId\":${quote_json(sid)},\"project\":$project_raw}"
     match idx_sink.send(job) {
         .Ok(_) => {}
         .Err(_) => emit_error(lock, id_raw.clone(), -32603i64, "ctx_index worker unavailable"),
@@ -1698,7 +1637,11 @@ priv fn idx_worker_handle_msg(
             }
         },
         .None => {
-            let project_res = idx_parse_project_result(project_raw)
+            let granted_roots = match raw_field(c, "hostRoots") {
+                .Some(v) => parse_str_array(v),
+                .None => Vec.new<str>(),
+            }
+            let project_res = idx_parse_project_result_with_roots(project_raw, granted_roots)
             let db = match worker_store_handle(mut stores, project_res.clone(), config_dir.clone(), server_id.clone()) {
                 .Ok(v) => v,
                 .Err(e) => {

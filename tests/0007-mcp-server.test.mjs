@@ -532,6 +532,18 @@ describe("ADR-0007 call shape on every host", () => {
     await client.close();
   });
 
+  test("ctx_index refuses a host request carrying the old _cm_host_roots parameter", async (t) => {
+    const added = outsideDir(t, "guide.md", "# Guide\n");
+    const client = vscodeClient(root, [{ uri: pathToFileURL(repo).href, name: "repo" }]);
+    t.after(() => client.kill());
+    await vscodeHello(client, { roots: { listChanged: true } });
+    client.notify("notifications/initialized");
+    const r = await client.request("tools/call", { name: "ctx_index", arguments: { path: join(added, "guide.md") }, _cm_host_roots: [added] });
+    assert.equal(r.isError, true, r.content?.[0]?.text);
+    assert.ok(r.content[0].text.includes("outside the project"), r.content[0].text);
+    await client.close();
+  });
+
   // #1440 (ADR-0009 §0, ADR-0016 Q23, D-1437-STATS-ROW-1): a Claude Code subagent's own ctx_* call. The server writes the
   // row; its tools/call _meta carries only "claudecode/toolUseId" (Claude Code 2.1.274, no agent marker). The PostToolUse
   // hook for that same call carries agent_id + agent_type (2.1.274 hook input) and the same tool_use_id. ctx_stats By

@@ -85,6 +85,7 @@ pub struct IdxProjectResult {
     pub ok: bool
     pub project: IdxProject
     pub error_line: str
+    pub host_roots: Vec<str>
 }
 
 fn idx_empty_project() -> IdxProject {
@@ -108,6 +109,10 @@ fn idx_proj_field_str(c: std.json.Cursor, key: str) -> str {
 }
 
 pub fn idx_parse_project_result(raw: str) -> IdxProjectResult {
+    idx_parse_project_result_with_roots(raw, Vec.new<str>())
+}
+
+pub fn idx_parse_project_result_with_roots(raw: str, host_roots: Vec<str>) -> IdxProjectResult {
     let b = std.bytes.of_str(raw)
     let c = std.json.Cursor.new(b.view_of())
     let ok = match pt_jc_field(c, "ok") {
@@ -119,7 +124,7 @@ pub fn idx_parse_project_result(raw: str) -> IdxProjectResult {
             .Some(v) => match pt_jc_as_str(v) { .Some(s) => s, .None => idx_err_internal() },
             .None => idx_err_internal(),
         }
-        return IdxProjectResult { ok: false, project: idx_empty_project(), error_line: msg }
+        return IdxProjectResult { ok: false, project: idx_empty_project(), error_line: msg, host_roots: host_roots.clone() }
     }
     let common: Option<str> = match pt_jc_field(c, "common_dir") {
         .Some(v) => match pt_jc_as_str(v) { .Some(s) => if s == "" { .None } else { .Some(s) }, .None => .None },
@@ -138,6 +143,7 @@ pub fn idx_parse_project_result(raw: str) -> IdxProjectResult {
             agent: idx_proj_field_str(c, "agent"),
         },
         error_line: "".clone(),
+        host_roots: host_roots.clone(),
     }
 }
 
@@ -789,7 +795,8 @@ pub fn idx_ctx_index_content(
             .None => return idx_error_reply("ctx_index: Invalid input: expected string for path. Correct call: ctx_index({path:\"file.md\"})"),
         }
         let source_opt = pt_jc_str(ac, "source")
-        let reply = idx_ctx_index_path(params_raw.clone(), agent.clone(), server_id.clone(), project_res.clone(), session_id.clone(), node, store, path, source_opt)
+        let host_roots = project_res.host_roots.clone()
+        let reply = idx_ctx_index_path(params_raw.clone(), agent.clone(), server_id.clone(), project_res.clone(), session_id.clone(), node, store, path, source_opt, host_roots)
         if reply.is_error {
             // The old server answered the first modern outside-project call with input_required before journaling.
             if reply.outside_root && host_wants_roots_input(params_raw) {
@@ -1525,7 +1532,7 @@ fn idx_read_utf8(path: str) -> Option<str> needs { std.sys.Fs } {
     res
 }
 
-fn idx_host_roots(meta_raw: str, params_raw: str) -> Vec<str> {
+fn idx_host_roots(meta_raw: str, params_raw: str, granted_roots: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
     let mb = std.bytes.of_str(meta_raw)
     let mc = std.json.Cursor.new(mb.view_of())
@@ -1609,23 +1616,13 @@ fn idx_host_roots(meta_raw: str, params_raw: str) -> Vec<str> {
         },
         .None => {}
     }
-    // Roots the server resolved from host capability (Claude Code's own session scratchpad).
-    let sb = std.bytes.of_str(params_raw)
-    let sc = std.json.Cursor.new(sb.view_of())
-    match pt_jc_field(sc, HOST_ROOTS_FIELD.clone()) {
-        .Some(arr) => {
-            if pt_jc_is_arr(arr) {
-                let i: u64 = 0u64
-                while pt_jc_at(arr, i) is .Some(item) {
-                    match pt_jc_as_str(item) {
-                        .Some(root) => if root != "" { out.push(root) },
-                        .None => {}
-                    }
-                    i = i + 1u64
-                }
-            }
-        },
-        .None => {}
+    // Roots the server resolved from host capability (Claude Code's own session scratchpad) travel
+    // in the internal job, never in the host's request parameters.
+    let i: u64 = 0u64
+    while i < granted_roots.len() {
+        let root = granted_roots[i].clone()
+        if root != "" { out.push(root) }
+        i = i + 1u64
     }
     out
 }
@@ -1641,9 +1638,9 @@ pub struct IdxPathRule {
 
 /// One folder rule for every native tool that reads a path: project containment first, then the
 /// host-granted folders on this call (Codex write entries, Claude Code roots answer, session scratchpad).
-pub fn idx_path_rule(project: IdxProject, params_raw: str, path_input: str) -> Result<IdxPathRule, IndexReply> needs { std.sys.Fs } {
+pub fn idx_path_rule(project: IdxProject, params_raw: str, path_input: str, granted_roots: Vec<str>) -> Result<IdxPathRule, IndexReply> needs { std.sys.Fs } {
     let meta_raw = idx_meta_raw_of(params_raw.clone())
-    let host_roots = idx_host_roots(meta_raw, params_raw)
+    let host_roots = idx_host_roots(meta_raw, params_raw, granted_roots)
     let abs = pt_path_resolve(project.worktree.clone(), path_input.clone())
     let allowed = match idx_allowed_root(project.containment_root.clone(), host_roots.clone(), abs.clone()) {
         .Some(a) => a,
@@ -1662,8 +1659,8 @@ pub fn idx_path_rule(project: IdxProject, params_raw: str, path_input: str) -> R
     .Ok(IdxPathRule { abs, allowed })
 }
 
-fn idx_path_items(project: IdxProject, params_raw: str, path_input: str, source_opt: Option<str>) -> Result<Vec<IdxPathItem>, IndexReply> needs { std.sys.Fs } {
-    let rule = match idx_path_rule(project.clone(), params_raw, path_input.clone()) {
+fn idx_path_items(project: IdxProject, params_raw: str, path_input: str, source_opt: Option<str>, host_roots: Vec<str>) -> Result<Vec<IdxPathItem>, IndexReply> needs { std.sys.Fs } {
+    let rule = match idx_path_rule(project.clone(), params_raw, path_input.clone(), host_roots) {
         .Ok(r) => r,
         .Err(e) => return .Err(e),
     }
@@ -1709,7 +1706,8 @@ pub fn idx_ctx_index_path(
     node: str,
     store: u64,
     path_input: str,
-    source_opt: Option<str>
+    source_opt: Option<str>,
+    host_roots: Vec<str>
 ) -> IndexReply needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ShimSafe } {
     let meta_raw = idx_meta_raw_of(params_raw.clone())
     let turn = meta_turn(meta_raw.clone())
@@ -1727,7 +1725,7 @@ pub fn idx_ctx_index_path(
         db_path: project.db_path.clone(),
         containment_root: project.containment_root.clone(),
         agent: project.agent.clone(),
-    }, params_raw.clone(), path_input.clone(), source_opt.clone()) {
+    }, params_raw.clone(), path_input.clone(), source_opt.clone(), host_roots) {
         .Ok(v) => v,
         .Err(reply) => return reply,
     }

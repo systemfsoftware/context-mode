@@ -14,9 +14,6 @@ const HF_SCRATCHPAD_DIR: str = "scratchpad"
 const HF_FILE_PREFIX: str = "file:"
 const HF_ROOT_URI_PREFIX: str = "file://"
 
-/// Internal job parameter carrying host-granted roots the server resolved itself (Claude Code scratchpad).
-pub const HOST_ROOTS_FIELD: str = "_cm_host_roots"
-
 /// True when a params `_meta` object carries the reserved 2026-07-28 protocol claim.
 pub fn host_is_modern_params(params_raw: str) -> bool {
     let bytes = std.bytes.of_str(params_raw)
