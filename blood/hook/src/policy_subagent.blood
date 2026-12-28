@@ -1,0 +1,630 @@
+namespace context_mode_hook
+
+// Subagent tool-set resolution and case pick, a port of src/core/policy/subagent.ts.
+
+struct PAgentDef {
+    tools: Option<Vec<str>>
+    disallowed: Vec<str>
+}
+
+@derive(Copy, Eq)
+pub enum PSubCase {
+    A,
+    B,
+    C,
+}
+
+fn psa_claude_dir() -> Option<str> needs { std.sys.Env } {
+    match env_nonempty("CLAUDE_CONFIG_DIR") {
+        .Some(v) => .Some(v),
+        .None => match home_dir() {
+            .Some(h) => .Some(std.path.join(h, ".claude")),
+            .None => .None,
+        },
+    }
+}
+
+fn psa_unquote(s: str) -> str {
+    let n = s.len()
+    if n > 1 {
+        let first = s.byte(0)
+        if (first == '"' || first == '\'') && s.byte(n - 1) == first {
+            return pt_str_slice(s, 1, n - 1)
+        }
+    }
+    s.clone()
+}
+
+fn psa_read_list(body: Vec<str>, key: str) -> Option<Vec<str>> {
+    let i: u64 = 0
+    while i < body.len() {
+        let line = body[i]
+        let prefix = std.text.concat(key.clone(), ":")
+        if !line.starts_with(prefix.clone()) {
+            i += 1
+            continue
+        }
+        let rest = pt_str_slice(line, prefix.len(), line.len())
+        let value = rest.trim()
+        let items: Vec<str> = []
+        if value == "" {
+            let j: u64 = i + 1
+            while j < body.len() {
+                let t = body[j].trim()
+                if !t.starts_with("-") {
+                    break
+                }
+                let tail = pt_str_slice(t, 1, t.len()).trim()
+                let item = psa_unquote(tail)
+                if item != "" {
+                    items.push(item)
+                }
+                j += 1
+            }
+            return .Some(items)
+        }
+        let val2 = if value.starts_with("[") && value.ends_with("]") {
+            pt_str_slice(value, 1, value.len() - 1)
+        } else {
+            value.clone()
+        }
+        let parts = val2.split(",")
+        for part in parts {
+            let item = psa_unquote(part.trim())
+            if item != "" {
+                items.push(item)
+            }
+        }
+        return .Some(items)
+    }
+    .None
+}
+
+fn psa_parse_frontmatter(text: str) -> Option<PAgentDef> {
+    let raw_lines = text.split("\n")
+    let lines: Vec<str> = []
+    for l in raw_lines {
+        if l.ends_with("\r") {
+            lines.push(pt_str_slice(l, 0, l.len() - 1))
+        } else {
+            lines.push(l.clone())
+        }
+    }
+    if lines.len() == 0 || lines[0].trim() != "---" {
+        return .None
+    }
+    let mut_end: i64 = -1
+    let i: u64 = 1
+    while i < lines.len() {
+        if lines[i].trim() == "---" {
+            mut_end = i.to_i64()
+            break
+        }
+        i += 1
+    }
+    if mut_end < 0 {
+        return .None
+    }
+    let end = mut_end.to_u64()
+    let body: Vec<str> = []
+    let k: u64 = 1
+    while k < end {
+        body.push(lines[k].clone())
+        k += 1
+    }
+    let tools_opt = psa_read_list(body.clone(), "tools")
+    let dis_opt = psa_read_list(body, "disallowedTools")
+    let tools: Option<Vec<str>> = match tools_opt {
+        .Some(v) => if v.len() > 0 { .Some(v) } else { .None },
+        .None => .None,
+    }
+    let disallowed: Vec<str> = match dis_opt {
+        .Some(v) => v,
+        .None => [],
+    }
+    .Some(PAgentDef { tools, disallowed })
+}
+
+fn psa_read_agent_file(path: str) -> Option<PAgentDef> needs { std.sys.Fs } {
+    match pt_read_text_lossy(path) {
+        .Some(text) => psa_parse_frontmatter(text),
+        .None => .None,
+    }
+}
+
+fn psa_safe_type(type: str) -> bool {
+    if type == "" || type == "." || type == ".." {
+        return false
+    }
+    if type.contains("/") || type.contains("\\") {
+        return false
+    }
+    for part in type.split(":") {
+        if part == "" || part == "." || part == ".." {
+            return false
+        }
+    }
+    true
+}
+
+fn psa_installed_plugin_agent(claude_dir: str, plugin: str, agent: str) -> Option<PAgentDef> needs { std.sys.Fs } {
+    let file2 = std.path.join(std.path.join(claude_dir, "plugins"), "installed_plugins.json")
+    let bytes = match pt_read_bytes(file2.clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let root = std.json.Cursor.new(bytes.view_of())
+    let parsed = true
+    try {
+        let scan = root
+        scan.skip_value()?
+        if !scan.at_end() {
+            parsed = false
+        }
+    } catch {
+        std.json.Bad { .. } => {
+            parsed = false
+        }
+    }
+    if !parsed || !pt_jc_is_obj(root) {
+        return .None
+    }
+    let plugins = match pt_jc_field(root, "plugins") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !pt_jc_is_obj(plugins) {
+        return .None
+    }
+    let keys = pt_jc_keys(plugins)
+    let ki: u64 = 0
+    while ki < keys.len() {
+        let key = keys[ki]
+        let at = match pt_find_opt(key, "@") {
+            .Some(v) => v,
+            .None => key.len(),
+        }
+        let key_plugin = pt_str_slice(key, 0, at)
+        if key_plugin != plugin {
+            ki += 1
+            continue
+        }
+        let entries = match pt_jc_field(plugins, key) {
+            .Some(v) => v,
+            .None => { ki += 1; continue },
+        }
+        if !pt_jc_is_arr(entries) {
+            ki += 1
+            continue
+        }
+        let ei: u64 = 0
+        while ei < 1_000_000 {
+            let e = match pt_jc_at(entries, ei) {
+                .Some(v) => v,
+                .None => break,
+            }
+            ei += 1
+            if !pt_jc_is_obj(e) {
+                continue
+            }
+            let dir = match pt_jc_str(e, "installPath") {
+                .Some(d) => if d != "" { d } else { continue },
+                .None => continue,
+            }
+            let path2 = std.path.join(std.path.join(dir, "agents"), std.text.concat(agent.clone(), ".md"))
+            match psa_read_agent_file(path2) {
+                .Some(def) => return .Some(def),
+                .None => {},
+            }
+        }
+        ki += 1
+    }
+    .None
+}
+
+fn psa_str_less(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca != cb {
+            return ca < cb
+        }
+        i += 1
+    }
+    a.len() < b.len()
+}
+
+fn psa_sorted_names(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < items.len() {
+        let x = items[i]
+        let pos: i64 = -1
+        let k: u64 = 0
+        while k < out.len() {
+            if pos < 0 && psa_str_less(x, out[k]) {
+                pos = k.to_i64()
+            }
+            k += 1
+        }
+        if pos < 0 {
+            out.push(x.clone())
+        } else {
+            let p = pos.to_u64()
+            let rebuilt: Vec<str> = []
+            let j: u64 = 0
+            while j < out.len() {
+                if j == p {
+                    rebuilt.push(x.clone())
+                }
+                rebuilt.push(out[j].clone())
+                j += 1
+            }
+            if out.len() == p {
+                rebuilt.push(x.clone())
+            }
+            out = rebuilt
+        }
+        i += 1
+    }
+    out
+}
+
+fn psa_synced_plugin_agent(claude_dir: str, plugin: str, agent: str) -> Option<PAgentDef> needs { std.sys.Fs } {
+    let root = std.path.join(std.path.join(claude_dir, "plugins"), "synced")
+    let raw_names = match pt_list_names(root.clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let names = psa_sorted_names(raw_names)
+    let i: u64 = 0
+    while i < names.len() {
+        let id = names[i]
+        if !id.starts_with(".") {
+            let p3 = std.path.join(std.path.join(std.path.join(std.path.join(root.clone(), id), plugin.clone()), "agents"), std.text.concat(agent.clone(), ".md"))
+            match psa_read_agent_file(p3) {
+                .Some(def) => return .Some(def),
+                .None => {},
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+fn psa_plugin_agent(claude_dir: str, type: str) -> Option<PAgentDef> needs { std.sys.Fs } {
+    let cut = match pt_find_opt(type, ":") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let plugin = pt_str_slice(type, 0, cut)
+    let agent = pt_str_slice(type, cut + 1, type.len())
+    if agent.contains(":") {
+        return .None
+    }
+    match psa_installed_plugin_agent(claude_dir.clone(), plugin.clone(), agent.clone()) {
+        .Some(d) => .Some(d),
+        .None => psa_synced_plugin_agent(claude_dir, plugin, agent),
+    }
+}
+
+fn psa_find_def(type: str, project_dir: str) -> Option<PAgentDef> needs { std.sys.Env, std.sys.Fs } {
+    if !psa_safe_type(type) {
+        return .None
+    }
+    let plugin = type.contains(":")
+    if !plugin {
+        let ppath = std.path.join(std.path.join(std.path.join(project_dir.clone(), ".claude"), "agents"), std.text.concat(type.clone(), ".md"))
+        match psa_read_agent_file(ppath) {
+            .Some(d) => return .Some(d),
+            .None => {},
+        }
+        match psa_claude_dir() {
+            .Some(cd) => {
+                let upath = std.path.join(std.path.join(cd, "agents"), std.text.concat(type.clone(), ".md"))
+                match psa_read_agent_file(upath) {
+                    .Some(d) => return .Some(d),
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    } else {
+        match psa_claude_dir() {
+            .Some(cd) => return psa_plugin_agent(cd, type),
+            .None => {},
+        }
+    }
+    .None
+}
+
+fn psa_builtin(agent: str, type: str) -> Option<PAgentDef> {
+    if agent != "claude-code" {
+        return .None
+    }
+    let cc_read_only = ["Agent", "Artifact", "ArtifactComments", "ArtifactData", "ArtifactCheck", "ExitPlanMode", "Edit", "Write", "NotebookEdit"]
+    if type == "general-purpose" || type == "fork" || type == "claude" {
+        return .Some(PAgentDef { tools: .None, disallowed: [] })
+    }
+    if type == "Explore" || type == "Plan" {
+        let dis: Vec<str> = []
+        let i: u64 = 0
+        while i < cc_read_only.len() {
+            dis.push(cc_read_only[i].clone())
+            i += 1
+        }
+        return .Some(PAgentDef { tools: .None, disallowed: dis })
+    }
+    if type == "claude-code-guide" {
+        return .Some(PAgentDef { tools: .Some(["Glob", "Grep", "Read", "WebFetch", "WebSearch"]), disallowed: [] })
+    }
+    if type == "statusline-setup" {
+        return .Some(PAgentDef { tools: .Some(["Read", "Edit"]), disallowed: [] })
+    }
+    if type == "web-fetch" {
+        return .Some(PAgentDef { tools: .Some(["WebFetch"]), disallowed: [] })
+    }
+    .None
+}
+
+fn psa_native_shell(agent: str) -> Vec<str> {
+    if agent == "claude-code" {
+        return ["Bash", "PowerShell"]
+    } else if agent == "codex" {
+        return ["Bash"]
+    } else if agent == "gemini" {
+        return ["run_shell_command"]
+    } else if agent == "qwen" {
+        return ["run_shell_command", "Shell"]
+    } else if agent == "copilot-cli" {
+        return ["bash", "powershell"]
+    } else if agent == "vscode" {
+        return ["run_in_terminal", "runTerminalCommand", "bash", "powershell"]
+    } else if agent == "kiro" {
+        return ["execute_bash", "execute_pwsh", "shell"]
+    } else if agent == "zcode" {
+        return ["Bash"]
+    }
+    []
+}
+
+fn psa_all_known(agent: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if agent == "claude-code" || agent == "zcode" {
+        out.push("Bash")
+        if agent == "claude-code" {
+            out.push("PowerShell")
+        }
+        out.push("Read")
+        out.push("Grep")
+        out.push("WebFetch")
+        out.push("Write")
+        out.push("Edit")
+        out.push("NotebookEdit")
+    } else if agent == "codex" {
+        out.push("Bash")
+        out.push("apply_patch")
+    } else if agent == "gemini" {
+        out.push("run_shell_command")
+        out.push("read_file")
+        out.push("grep_search")
+        out.push("web_fetch")
+    } else if agent == "qwen" {
+        out.push("run_shell_command")
+        out.push("Shell")
+        out.push("read_file")
+        out.push("grep_search")
+        out.push("web_fetch")
+    } else if agent == "copilot-cli" {
+        out.push("bash")
+        out.push("powershell")
+    } else if agent == "vscode" {
+        out.push("run_in_terminal")
+        out.push("runTerminalCommand")
+        out.push("bash")
+        out.push("powershell")
+        out.push("read_file")
+        out.push("view")
+        out.push("fetch_webpage")
+        out.push("web_fetch")
+    } else if agent == "kiro" {
+        out.push("execute_bash")
+        out.push("execute_pwsh")
+        out.push("shell")
+    }
+    let prefix = tool_prefix(agent)
+    let i: u64 = 0
+    while i < TOOL_ORDER.len() {
+        out.push(std.text.concat(prefix.clone(), TOOL_ORDER[i]))
+        i += 1
+    }
+    out
+}
+
+fn psa_gemini_valid(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '_' || c == '-' || c == '.' || c == ':'
+        if ok {
+            out.push_byte(c)
+        } else {
+            out.push_byte('_')
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+fn psa_norm(agent: str, raw: str) -> str {
+    let p = pt_find_opt(raw, "(")
+    let name_part = match p {
+        .Some(v) => pt_str_slice(raw, 0, v),
+        .None => raw.clone(),
+    }
+    let name = name_part.trim()
+    if agent == "gemini" && name.starts_with("mcp_") {
+        return psa_gemini_valid(name)
+    }
+    name.clone()
+}
+
+fn psa_grants(entry: str, name: str) -> bool {
+    if !entry.starts_with("mcp__") {
+        return false
+    }
+    let wild = "__*"
+    let end = if entry.ends_with(wild) { entry.len() - 3 } else { entry.len() }
+    let server = pt_str_slice(entry, 3, end)
+    if server == "" || server.contains("*") || server.contains("__") {
+        return false
+    }
+    name.starts_with(std.text.concat(std.text.concat("mcp__", server), "__"))
+}
+
+fn psa_denies(rule: str, name: str) -> bool {
+    if rule.ends_with("*") {
+        return name.starts_with(pt_str_slice(rule, 0, rule.len() - 1))
+    }
+    if rule == name {
+        return true
+    }
+    if rule.starts_with("mcp__") {
+        let server = pt_str_slice(rule, 3, rule.len())
+        if server != "" && !server.contains("__") {
+            return name.starts_with(std.text.concat(rule.clone(), "__"))
+        }
+    }
+    false
+}
+
+fn psa_unique(names: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < names.len() {
+        let n = names[i]
+        if n != "" {
+            let mut_has = false
+            let k: u64 = 0
+            while k < out.len() {
+                if out[k] == n {
+                    mut_has = true
+                    break
+                }
+                k += 1
+            }
+            if !mut_has {
+                out.push(n.clone())
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn tool_set_for_agent_type(agent: str, project_dir: str, agent_id: Option<str>, agent_type: Option<str>) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Fs } {
+    match agent_id {
+        .None => return .None,
+        .Some(v) => if v == "" { return .None },
+    }
+    let type = match agent_type {
+        .Some(v) => v,
+        .None => "",
+    }
+    let def_opt: Option<PAgentDef> = match psa_find_def(type.clone(), project_dir) {
+        .Some(d) => Option.Some(d),
+        .None => psa_builtin(agent, type),
+    }
+    let def = match def_opt {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    let known = psa_all_known(agent)
+    let tools: Vec<str> = []
+    match def.tools {
+        .None => {
+            let i: u64 = 0
+            while i < known.len() {
+                tools.push(known[i].clone())
+                i += 1
+            }
+        },
+        .Some(list) => {
+            let i: u64 = 0
+            while i < list.len() {
+                let n = psa_norm(agent, list[i])
+                tools.push(n.clone())
+                let k: u64 = 0
+                while k < known.len() {
+                    if psa_grants(n.clone(), known[k]) {
+                        tools.push(known[k].clone())
+                    }
+                    k += 1
+                }
+                i += 1
+            }
+        },
+    }
+    let deny: Vec<str> = []
+    let di: u64 = 0
+    while di < def.disallowed.len() {
+        deny.push(psa_norm(agent, def.disallowed[di]))
+        di += 1
+    }
+    let kept: Vec<str> = []
+    let ti: u64 = 0
+    while ti < tools.len() {
+        let n = tools[ti]
+        let mut_denied = false
+        let d: u64 = 0
+        while d < deny.len() {
+            if psa_denies(deny[d], n) {
+                mut_denied = true
+                break
+            }
+            d += 1
+        }
+        if !mut_denied {
+            kept.push(n.clone())
+        }
+        ti += 1
+    }
+    .Some(psa_unique(kept))
+}
+
+pub fn pick_subagent_case(agent: str, tool_set: Option<Vec<str>>) -> PSubCase {
+    let have = match tool_set {
+        .None => return .C,
+        .Some(v) => v,
+    }
+    let prefix = tool_prefix(agent)
+    let i: u64 = 0
+    while i < TOOL_ORDER.len() {
+        let want = std.text.concat(prefix.clone(), TOOL_ORDER[i])
+        let k: u64 = 0
+        while k < have.len() {
+            if have[k] == want {
+                return .A
+            }
+            k += 1
+        }
+        i += 1
+    }
+    let shells = psa_native_shell(agent)
+    let si: u64 = 0
+    while si < shells.len() {
+        let k: u64 = 0
+        while k < have.len() {
+            if have[k] == shells[si] {
+                return .B
+            }
+            k += 1
+        }
+        si += 1
+    }
+    .C
+}

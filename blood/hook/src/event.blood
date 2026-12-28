@@ -52,46 +52,21 @@ pub fn has_ci(list: [str], name: str) -> bool {
 }
 
 pub fn field_cursor(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
-    let res: Option<std.json.Cursor> = try {
-        match c.get_field(key)? {
-            .None => .None,
-            .Some(v) => .Some(v),
-        }
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
-    res
+    pt_jc_field(c, key)
 }
 
 pub fn field_str(c: std.json.Cursor, key: str) -> Option<str> {
-    let res: Option<str> = try {
-        match c.get_field(key)? {
-            .None => .None,
-            .Some(v) => {
-                let k: std.json.Kind = v.kind()?
-                if k is .Str {
-                    .Some(v.as_str()?)
-                } else {
-                    .None
-                }
-            }
-        }
-    } catch {
-        std.json.Bad { .. } => .None,
+    match field_cursor(c, key) {
+        .None => .None,
+        .Some(v) => pt_jc_as_str(v),
     }
-    res
 }
 
 pub fn field_kind(c: std.json.Cursor, key: str) -> Option<std.json.Kind> {
-    let res: Option<std.json.Kind> = try {
-        match c.get_field(key)? {
-            .None => .None,
-            .Some(v) => .Some(v.kind()?),
-        }
-    } catch {
-        std.json.Bad { .. } => .None,
+    match field_cursor(c, key) {
+        .None => .None,
+        .Some(v) => pt_jc_kind(v),
     }
-    res
 }
 
 pub fn cursor_is_kind(c: std.json.Cursor, want: std.json.Kind) -> bool {
