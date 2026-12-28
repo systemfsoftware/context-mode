@@ -4,12 +4,46 @@ namespace context_mode_hook
 // and one line in tool_dispatch_owns.
 
 pub fn tool_dispatch_owns(name: str) -> bool {
-    name == "ctx_index" || name == "ctx_search" || name == "ctx_stats"
+    name == "ctx_index" || name == "ctx_search" || name == "ctx_stats" || name == "ctx_purge"
+}
+
+pub fn tool_dispatch_async(name: str) -> bool {
+    name == "ctx_purge"
 }
 
 /// Tools that answer from the store before retention cleanup runs; their call settles the store after the reply.
 pub fn tool_dispatch_reads_first(name: str) -> bool {
     name == "ctx_search" || name == "ctx_stats"
+}
+
+pub enum ToolJob {
+    Purge(PurgeJob),
+}
+
+pub enum ToolJobPoll {
+    Running(ToolJob),
+    Done(IndexReply),
+}
+
+/// The store whose transaction this job holds open between polls, if any.
+pub fn tool_dispatch_job_busy_store(job: ToolJob) -> Option<str> {
+    match job {
+        .Purge(j) => purge_job_busy_store(j),
+    }
+}
+
+/// The project store this job reads or writes across its polls.
+pub fn tool_dispatch_job_store_path(job: ToolJob) -> Option<str> {
+    match job {
+        .Purge(j) => purge_job_store_path(j),
+    }
+}
+
+pub fn tool_dispatch_params_error(tool_name: str, params_raw: str) -> Option<str> {
+    if tool_name == "ctx_purge" {
+        return purge_params_error(params_raw)
+    }
+    .None
 }
 
 pub fn tool_dispatch_url_request(tool_name: str, params_raw: str) -> Option<str> {
@@ -38,7 +72,48 @@ pub fn tool_dispatch_run(
     if tool_name == "ctx_stats" {
         return stats_tool_run(params_raw, agent, project_res, session_id, store)
     }
+    if tool_name == "ctx_purge" {
+        return purge_run_to_reply(params_raw, agent, server_id, project_res, session_id, store)
+    }
     IndexReply { text: "Unknown tool. Fix: run ctx_doctor.".clone(), is_error: true, sandbox_bytes: 0i64, outside_root: false }
+}
+
+pub fn tool_dispatch_start_job(
+    tool_name: str,
+    params_raw: str,
+    agent: str,
+    server_id: str,
+    project_res: IdxProjectResult,
+    session_id: str,
+    store: u64
+) -> ToolJob needs { Sqlite, std.sys.Fs, std.sys.Clock } {
+    let _ = tool_name
+    ToolJob.Purge(purge_job_start(params_raw, agent, server_id, project_res, session_id, store))
+}
+
+pub fn tool_dispatch_poll_job(move job: ToolJob) -> ToolJobPoll needs { Sqlite, std.sys.Fs, std.sys.Clock } {
+    match job {
+        .Purge(j) => match purge_job_poll(move j) {
+            .Running(next) => ToolJobPoll.Running(ToolJob.Purge(next)),
+            .Done(reply) => ToolJobPoll.Done(reply),
+        },
+    }
+}
+
+pub fn tool_dispatch_cancel_job(mut job: ToolJob) -> () {
+    match move job {
+        .Purge(j) => {
+            let inner = j
+            purge_job_cancel(mut inner)
+            job = ToolJob.Purge(inner)
+        },
+    }
+}
+
+pub fn tool_dispatch_abort_job(move job: ToolJob) -> () needs { Sqlite } {
+    match job {
+        .Purge(j) => purge_job_abort(move j),
+    }
 }
 
 pub fn tool_dispatch_url_start_failed(

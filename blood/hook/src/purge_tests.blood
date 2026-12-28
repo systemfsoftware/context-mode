@@ -1,0 +1,299 @@
+namespace context_mode_hook
+
+fn pt_test_count(store: u64, sql: str) -> i64 needs { Sqlite } {
+    let stmt = match db_prepare(store, sql) {
+        .Ok(s) => s,
+        .Err(_) => {
+            assert false
+            0u64
+        },
+    }
+    let rc = Sqlite.step(stmt)
+    assert rc == 100i32
+    let n = Sqlite.column_int64(stmt, 0i32)
+    let _ = Sqlite.finalize(stmt)
+    n
+}
+
+fn pt_test_event(store: u64, session: str, body: str, turn: i64) -> Result<(), StoreError> needs { Sqlite } {
+    let row = JournalRow {
+        session_id: session.clone(),
+        worktree: "/wt".clone(),
+        agent: "claude-code".clone(),
+        kind: "prompt".clone(),
+        tool: "".clone(),
+        key: .None,
+        path: .None,
+        ok: 1i64,
+        bytes: 1i64,
+        body: body.clone(),
+        turn,
+        sandbox_bytes: 0i64,
+        returned_bytes: 0i64,
+        created_ms: 1_700_000_000_000i64,
+        call_id: .None,
+    }
+    let _ = store_append_call(store, row)?
+    .Ok(())
+}
+
+fn pt_test_source(store: u64, label: str, body: str) -> Result<i64, StoreError> needs { Sqlite } {
+    let chunks: Vec<StoreChunk> = [
+        StoreChunk { ord: 0i64, body: body.clone(), title: "" },
+        StoreChunk { ord: 1i64, body: "${body} second".clone(), title: "" },
+    ]
+    let id = store_index_text(store, "s1".clone(), "/wt".clone(), "claude-code".clone(), "content".clone(), label, 1_700_000_000_000i64, chunks)?
+    let units: Vec<HookUnit> = [
+        HookUnit { ord: 0i64, body: body.clone() },
+        HookUnit { ord: 1i64, body: "${body} second".clone() },
+    ]
+    let _ = hook_insert_units_tx(store, id, "s1".clone(), units)?
+    .Ok(id)
+}
+
+fn pt_test_project(db_path: str) -> IdxProjectResult {
+    let raw = "{\"ok\":true,\"worktree\":\"/wt\",\"project_key\":\"k\",\"config_dir\":\"/cfg\",\"project_dir\":\"/cfg/projects/k\",\"db_path\":${quote_json(db_path)},\"containment_root\":\"/wt\",\"agent\":\"claude-code\"}"
+    idx_parse_project_result(raw)
+}
+
+fn pt_test_run(params_raw: str, proj: IdxProjectResult, store: u64) -> IndexReply needs { Sqlite, std.sys.Fs, std.sys.Clock } {
+    let job = purge_job_start(params_raw, "claude-code".clone(), "srv".clone(), proj, "s1".clone(), store)
+    loop (current: PurgeJob = move job) {
+        match purge_job_poll(move current) {
+            .Done(r) => break r,
+            .Running(next) => {
+                std.time.sleep(std.time.millis(1i64))
+                continue(next)
+            },
+        }
+    }
+}
+
+fn pt_test_params(args: str) -> str {
+    "{\"arguments\":${args},\"_meta\":{\"sessionId\":\"s1\",\"turn\":3}}"
+}
+
+test "delete helpers remove chunks line units and trigram rows together" {
+    provide { Sqlite, std.sys.Host, ShimSafe } {
+        let tmp = std.r#test.TempDir.with_prefix("ctx-purge-del-")?
+        defer tmp.close_quiet()
+        let store = open_store(std.path.join(tmp.path().clone(), "store.db"))?
+        let id_a = pt_test_source(store, "a.txt", "needle alpha")?
+        let id_b = pt_test_source(store, "b.txt", "needle beta")?
+        assert pt_test_count(store, "SELECT COUNT(*) FROM chunks") == 4i64
+        assert pt_test_count(store, "SELECT COUNT(*) FROM line_units") == 4i64
+        assert pt_test_count(store, "SELECT COUNT(*) FROM chunks_tri WHERE chunks_tri MATCH '\"needle\"'") == 4i64
+
+        let deleted_a = store_delete_source_chunks(store, id_a)?
+        assert deleted_a == 2i64
+        assert pt_test_count(store, "SELECT COUNT(*) FROM chunks") == 2i64
+        assert pt_test_count(store, "SELECT COUNT(*) FROM line_units") == 2i64
+        assert pt_test_count(store, "SELECT COUNT(*) FROM chunks WHERE source_id = ${id_a}") == 0i64
+        assert pt_test_count(store, "SELECT COUNT(*) FROM chunks WHERE source_id = ${id_b}") == 2i64
+
+        let label_rows = store_delete_chunk_rows(store, StoreChunkScope.Label { label: "b.txt".clone() })?
+        assert label_rows == 2i64
+        assert pt_test_count(store, "SELECT COUNT(*) FROM chunks") == 0i64
+        assert pt_test_count(store, "SELECT COUNT(*) FROM line_units") == 0i64
+        assert pt_test_count(store, "SELECT COUNT(*) FROM chunks_tri WHERE chunks_tri MATCH '\"needle\"'") == 0i64
+
+        let _ = pt_test_source(store, "c.txt", "gamma only")?
+        let all_rows = store_delete_chunk_rows(store, StoreChunkScope.All)?
+        assert all_rows == 2i64
+        assert pt_test_count(store, "SELECT COUNT(*) FROM chunks") == 0i64
+        assert pt_test_count(store, "SELECT COUNT(*) FROM line_units") == 0i64
+        close_store(store)
+    }
+}
+
+test "range delete helpers clear sparse labels and walk rowids" {
+    provide { Sqlite, std.sys.Host, ShimSafe } {
+        let tmp = std.r#test.TempDir.with_prefix("ctx-purge-range-")?
+        defer tmp.close_quiet()
+        let store = open_store(std.path.join(tmp.path().clone(), "store.db"))?
+        let _ = pt_test_source(store, "sparse-a.txt", "needle alpha")?
+        let id_b = pt_test_source(store, "sparse-b.txt", "needle beta")?
+        let mut_chunk_rows = 0i64
+        let mut_chunk_cursor = 0i64
+        let mut_chunk_steps = 0i64
+        let mut_chunk_done = false
+        while !mut_chunk_done {
+            let step = store_delete_chunks_range(store, StoreChunkScope.Label { label: "sparse-a.txt".clone() }, mut_chunk_cursor, 1i64)?
+            mut_chunk_rows = mut_chunk_rows + step.rows
+            mut_chunk_cursor = step.next
+            mut_chunk_steps = mut_chunk_steps + 1i64
+            mut_chunk_done = step.done
+        }
+        assert mut_chunk_rows == 2i64
+        assert mut_chunk_steps >= 3i64
+        assert pt_test_count(store, "SELECT COUNT(*) FROM chunks") == 2i64
+        assert pt_test_count(store, "SELECT COUNT(*) FROM chunks WHERE source_id = ${id_b}") == 2i64
+        assert pt_test_count(store, "SELECT COUNT(*) FROM chunks_tri WHERE chunks_tri MATCH '\"beta\"'") == 2i64
+        assert pt_test_count(store, "SELECT COUNT(*) FROM chunks_tri WHERE chunks_tri MATCH '\"alpha\"'") == 0i64
+        let mut_unit_rows = 0i64
+        let mut_unit_cursor = 0i64
+        let mut_unit_done = false
+        while !mut_unit_done {
+            let step = store_delete_line_units_range(store, StoreChunkScope.Label { label: "sparse-a.txt".clone() }, mut_unit_cursor, 1i64)?
+            mut_unit_rows = mut_unit_rows + step.rows
+            mut_unit_cursor = step.next
+            mut_unit_done = step.done
+        }
+        assert mut_unit_rows == 2i64
+        assert pt_test_count(store, "SELECT COUNT(*) FROM line_units WHERE source_id = ${id_b}") == 2i64
+        let mut_all_done = false
+        let mut_all_cursor = 0i64
+        while !mut_all_done {
+            let step = store_delete_chunks_range(store, StoreChunkScope.All, mut_all_cursor, 1i64)?
+            mut_all_cursor = step.next
+            mut_all_done = step.done
+        }
+        assert pt_test_count(store, "SELECT COUNT(*) FROM chunks") == 0i64
+        assert pt_test_count(store, "SELECT COUNT(*) FROM chunks_tri WHERE chunks_tri MATCH '\"needle\"'") == 0i64
+        let mut_units_all_done = false
+        let mut_units_all_cursor = 0i64
+        while !mut_units_all_done {
+            let step = store_delete_line_units_range(store, StoreChunkScope.All, mut_units_all_cursor, 1i64)?
+            mut_units_all_cursor = step.next
+            mut_units_all_done = step.done
+        }
+        assert pt_test_count(store, "SELECT COUNT(*) FROM line_units") == 0i64
+        close_store(store)
+    }
+}
+
+test "purge validation matches the old argument lines" {
+    let cases: [str; 7] = [
+        "{}",
+        "{\"project\":false}",
+        "{\"session\":\"a\",\"source\":\"b\"}",
+        "{\"session\":\"a\",\"project\":true}",
+        "{\"bogus\":1}",
+        "{\"session\":5}",
+        "[]",
+    ]
+    let expected: [str; 7] = [
+        "ctx_purge: pick one scope — session, source, or project.",
+        "ctx_purge: pick one scope — session, source, or project.",
+        "ctx_purge: pick only one scope — session, source, or project.",
+        "ctx_purge: pick only one scope — session, source, or project.",
+        "ctx_purge: Unknown field \"bogus\". Fix: use \"queries\". Correct call: ctx_purge({source:\"old-docs\"})",
+        "ctx_purge: session: Invalid input: expected string, received number. Correct call: ctx_purge({source:\"old-docs\"})",
+        "ctx_purge: Invalid input: expected object, received array. Correct call: ctx_purge({source:\"old-docs\"})",
+    ]
+    let i: u64 = 0u64
+    while i < 7u64 {
+        let b = std.bytes.of_str(cases[i].clone())
+        let c = std.json.Cursor.new(b.view_of())
+        match purge_validate(c) {
+            .Error { line } => assert line == expected[i],
+            .Scope { .. } => assert false,
+        }
+        i = i + 1u64
+    }
+    let b2 = std.bytes.of_str("{\"session\":\"\",\"project\":false}")
+    let c2 = std.json.Cursor.new(b2.view_of())
+    match purge_validate(c2) {
+        .Scope { scope, value } => {
+            assert scope is .Session
+            assert value == ""
+        },
+        .Error { .. } => assert false,
+    }
+    assert purge_params_error("{\"arguments\":null}").is_some()
+    let missing = purge_params_error("{}")
+    assert missing.is_none()
+    let good = purge_params_error("{\"arguments\":{\"source\":\"x\"}}")
+    assert good.is_none()
+}
+
+test "purge session deletes that session and journals the call" {
+    provide { Sqlite, std.sys.Host, ShimSafe } {
+        let tmp = std.r#test.TempDir.with_prefix("ctx-purge-session-")?
+        defer tmp.close_quiet()
+        let dbp = std.path.join(tmp.path().clone(), "context.db")
+        let store = open_store(dbp.clone())?
+        pt_test_event(store, "s1", "p1", 1i64)?
+        pt_test_event(store, "s1", "p2", 2i64)?
+        pt_test_event(store, "s2", "keep", 1i64)?
+        let proj = pt_test_project(dbp.clone())
+        let out = pt_test_run(pt_test_params("{\"session\":\"s1\"}"), proj, store)
+        assert !out.is_error
+        assert out.text == "ctx_purge: deleted 2 rows (scope: session). This cannot be undone."
+        assert pt_test_count(store, "SELECT COUNT(*) FROM events WHERE session_id = 's2'") == 1i64
+        assert pt_test_count(store, "SELECT COUNT(*) FROM events WHERE session_id = 's1'") == 1i64
+        assert pt_test_count(store, "SELECT COUNT(*) FROM events WHERE session_id = 's1' AND tool = 'ctx_purge' AND kind = 'cmd' AND ok = 1 AND turn = 3") == 1i64
+        assert pt_test_count(store, "SELECT COUNT(*) FROM events WHERE body = '${out.text}' AND returned_bytes = ${out.text.len().to_i64()}") == 1i64
+        close_store(store)
+    }
+}
+
+test "purge source deletes exactly that label rows and not suffix lookalikes" {
+    provide { Sqlite, std.sys.Host, ShimSafe } {
+        let tmp = std.r#test.TempDir.with_prefix("ctx-purge-source-")?
+        defer tmp.close_quiet()
+        let dbp = std.path.join(tmp.path().clone(), "context.db")
+        let store = open_store(dbp.clone())?
+        let id_gone = pt_test_source(store, "gone", "goneword")?
+        let _id_suffix = pt_test_source(store, "gone#1", "suffixword")?
+        let id_kept = pt_test_source(store, "kept", "keptword")?
+        assert id_gone > 0i64 && id_kept > 0i64
+        let proj = pt_test_project(dbp.clone())
+        let out = pt_test_run(pt_test_params("{\"source\":\"gone\"}"), proj.clone(), store)
+        assert out.text == "ctx_purge: deleted 3 rows (scope: source). This cannot be undone."
+        assert pt_test_count(store, "SELECT COUNT(*) FROM sources WHERE label = 'gone'") == 0i64
+        assert pt_test_count(store, "SELECT COUNT(*) FROM sources WHERE label = 'gone#1'") == 1i64
+        assert pt_test_count(store, "SELECT COUNT(*) FROM sources WHERE label = 'kept'") == 1i64
+
+        let none = pt_test_run(pt_test_params("{\"source\":\"ghost\"}"), proj.clone(), store)
+        assert none.text == "ctx_purge: deleted 0 rows (scope: source). This cannot be undone."
+
+        // A short handle names a stored source when no label has that name.
+        let kept_handle = source_handle(id_kept)
+        let by_handle = pt_test_run(pt_test_params("{\"source\":\"${kept_handle}\"}"), proj.clone(), store)
+        assert by_handle.text == "ctx_purge: deleted 3 rows (scope: source). This cannot be undone."
+        assert pt_test_count(store, "SELECT COUNT(*) FROM sources WHERE label = 'kept'") == 0i64
+        assert pt_test_count(store, "SELECT COUNT(*) FROM sources WHERE label = 'gone#1'") == 1i64
+        close_store(store)
+    }
+}
+
+test "purge project clears both indexes and leaves only its own journal row" {
+    provide { Sqlite, std.sys.Host, ShimSafe } {
+        let tmp = std.r#test.TempDir.with_prefix("ctx-purge-project-")?
+        defer tmp.close_quiet()
+        let dbp = std.path.join(tmp.path().clone(), "context.db")
+        let store = open_store(dbp.clone())?
+        pt_test_event(store, "s1", "p1", 1i64)?
+        let _ = pt_test_source(store, "one", "projectword")?
+        let proj = pt_test_project(dbp.clone())
+        let out = pt_test_run(pt_test_params("{\"project\":true}"), proj, store)
+        assert !out.is_error
+        // 1 event + 1 source + 2 chunks
+        assert out.text == "ctx_purge: deleted 4 rows (scope: project). This cannot be undone."
+        assert pt_test_count(store, "SELECT COUNT(*) FROM sources") == 0i64
+        assert pt_test_count(store, "SELECT COUNT(*) FROM chunks") == 0i64
+        assert pt_test_count(store, "SELECT COUNT(*) FROM line_units") == 0i64
+        assert pt_test_count(store, "SELECT COUNT(*) FROM chunks_tri WHERE chunks_tri MATCH '\"projectword\"'") == 0i64
+        assert pt_test_count(store, "SELECT COUNT(*) FROM events") == 1i64
+        assert pt_test_count(store, "SELECT COUNT(*) FROM events WHERE tool = 'ctx_purge'") == 1i64
+        close_store(store)
+    }
+}
+
+test "purge without a scope deletes nothing and journals the error" {
+    provide { Sqlite, std.sys.Host, ShimSafe } {
+        let tmp = std.r#test.TempDir.with_prefix("ctx-purge-noscope-")?
+        defer tmp.close_quiet()
+        let dbp = std.path.join(tmp.path().clone(), "context.db")
+        let store = open_store(dbp.clone())?
+        pt_test_event(store, "s1", "p1", 1i64)?
+        let proj = pt_test_project(dbp.clone())
+        let out = pt_test_run(pt_test_params("{}"), proj, store)
+        assert out.is_error
+        assert out.text == "ctx_purge: pick one scope — session, source, or project."
+        assert pt_test_count(store, "SELECT COUNT(*) FROM events WHERE body = 'p1'") == 1i64
+        assert pt_test_count(store, "SELECT COUNT(*) FROM events WHERE tool = 'ctx_purge' AND kind = 'toolerr' AND ok = 0") == 1i64
+        close_store(store)
+    }
+}

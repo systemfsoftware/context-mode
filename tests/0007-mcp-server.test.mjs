@@ -18,7 +18,6 @@ import * as C from "../src/core/contracts/constants.ts";
 import { ERROR_TEXT } from "../src/core/contracts/errors.ts";
 import { DESCRIPTION_CAP, SURFACE_CAP } from "../src/core/contracts/constants.ts";
 import { ctxResume } from "../src/core/tools/resume.ts";
-import { ctxPurge } from "../src/core/tools/purge.ts";
 import { ctxDoctor } from "../src/core/tools/doctor.ts";
 import { ctxUpgrade } from "../src/core/tools/upgrade.ts";
 import { installExitGuard } from "../src/core/lifecycle/exit.ts";
@@ -29,8 +28,8 @@ import * as opencodePlugin from "../src/entries/opencode.ts";
 import { spawnBundle } from "../e2e/harness/mcp-client.mjs";
 
 describe("ADR-0005 tool registry", { concurrency: CONC }, () => {
-  test("TOOLS has exactly the 6 built tools in TOOL_ORDER order (ctx_index, ctx_search and ctx_stats are served by Blood)", () => {
-    assert.deepEqual(TOOLS.map((t) => t.name), C.TOOL_ORDER.filter((name) => name !== "ctx_index" && name !== "ctx_search" && name !== "ctx_stats"));
+  test("TOOLS has exactly the 5 built tools in TOOL_ORDER order (ctx_index, ctx_search, ctx_stats and ctx_purge are served by Blood)", () => {
+    assert.deepEqual(TOOLS.map((t) => t.name), C.TOOL_ORDER.filter((name) => name !== "ctx_index" && name !== "ctx_search" && name !== "ctx_stats" && name !== "ctx_purge"));
   });
 
   test("TOOLS is frozen", () => {
@@ -62,7 +61,7 @@ describe("ADR-0005 tool registry", { concurrency: CONC }, () => {
 
   // impl/11 §1 step 1, D-M4-arch-3: from M4 the session tools are the real modules, not the not-built stub.
 
-  for (const [name, mod] of [["ctx_resume", ctxResume], ["ctx_purge", ctxPurge]]) {
+  for (const [name, mod] of [["ctx_resume", ctxResume]]) {
     test(name + " uses the real module's handler and schema (M4 stub dropped)", () => {
       const t = TOOLS.find((x) => x.name === name);
       assert.equal(t.handler, mod.handler);

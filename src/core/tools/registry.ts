@@ -8,7 +8,6 @@ import { TOOL_DESCRIPTIONS } from "../../prompt/_generated.ts";
 import { ctxBatch } from "./batch.ts";
 import { ctxDoctor } from "./doctor.ts";
 import { ctxExecute } from "./execute.ts";
-import { ctxPurge } from "./purge.ts";
 import { ctxResume } from "./resume.ts";
 import { ctxUpgrade } from "./upgrade.ts";
 
@@ -29,7 +28,7 @@ export interface RegisteredTool<I> {
 const READ_ONLY: ReadonlySet<ToolName> = new Set<ToolName>(["ctx_search", "ctx_resume"]);
 const ALWAYS_LOAD: ReadonlySet<ToolName> = new Set<ToolName>(["ctx_execute"]);
 
-type BuiltToolName = Exclude<ToolName, "ctx_index" | "ctx_search" | "ctx_stats">;
+type BuiltToolName = Exclude<ToolName, "ctx_index" | "ctx_search" | "ctx_stats" | "ctx_purge">;
 interface BuiltTool {
   schema: z.ZodType;
   handler(input: never, ctx: ToolContext): Promise<ToolReply>;
@@ -40,7 +39,6 @@ const BUILT: Readonly<Record<BuiltToolName, BuiltTool>> = Object.freeze({
   ctx_resume: ctxResume, // D-M4-arch-3: handler (input, ctx), session from ctx.sessionId
   ctx_doctor: ctxDoctor, // D-M5-arch-6
   ctx_upgrade: ctxUpgrade, // D-M5-arch-6
-  ctx_purge: ctxPurge,
 });
 
 function define(name: BuiltToolName): RegisteredTool<unknown> {
@@ -58,7 +56,7 @@ function define(name: BuiltToolName): RegisteredTool<unknown> {
 // §1 steps 3 and 6. Built from TOOL_ORDER itself, so the order is TOOL_ORDER by construction (§1 step 7
 // as a compile-time check).
 export const TOOLS: readonly RegisteredTool<unknown>[] = Object.freeze(
-  TOOL_ORDER.filter((name): name is BuiltToolName => name !== "ctx_index" && name !== "ctx_search" && name !== "ctx_stats").map(define),
+  TOOL_ORDER.filter((name): name is BuiltToolName => name !== "ctx_index" && name !== "ctx_search" && name !== "ctx_stats" && name !== "ctx_purge").map(define),
 );
 
 // D-CALL-SHAPE-1: the exact example call is the first backtick span of the description (src/prompt/tools/<tool>.md).
