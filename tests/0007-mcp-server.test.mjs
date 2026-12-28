@@ -4,7 +4,7 @@
 import { describe, test, before, after } from "node:test";
 import { CONC } from "./_lib/concurrency.mjs";
 import assert from "node:assert/strict";
-import { spawnSync, execFileSync } from "node:child_process";
+import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, realpathSync, readdirSync, existsSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -408,6 +408,60 @@ describe("ADR-0007 call shape on every host", () => {
   const vscodeClient = (cwd, roots) => spawnBundle(join(bundleDir, "server.mjs"), { HOME: root, USERPROFILE: root }, ["--agent", "vscode"],
     { cwd, onRequest: (method) => (method === "roots/list" ? { roots } : undefined) });
   const vscodeHello = (client, caps) => client.request("initialize", { protocolVersion: "2025-06-18", capabilities: caps, clientInfo: { name: "Visual Studio Code", version: "1.145.0" } });
+  const rawVscode = (t) => {
+    const child = spawn(join(bundleDir, "hook"), ["server", "--agent", "vscode"], {
+      cwd: root, env: { HOME: root, USERPROFILE: root, PATH: process.env.PATH ?? "" }, stdio: ["pipe", "pipe", "pipe"],
+    });
+    t.after(() => child.kill("SIGKILL"));
+    let buf = "";
+    let nextId = 1;
+    const pending = new Map();
+    const questions = [];
+    const waiters = [];
+    const fail = (err) => {
+      for (const p of pending.values()) p.reject(err);
+      pending.clear();
+      for (const w of waiters.splice(0)) w.reject(err);
+    };
+    child.once("error", fail);
+    child.once("exit", (code, signal) => fail(new Error(`mcp client: server exited (${code ?? signal})`)));
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      buf += chunk;
+      let at;
+      while ((at = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, at);
+        buf = buf.slice(at + 1);
+        if (!line.trim()) continue;
+        let msg;
+        try { msg = JSON.parse(line); } catch { continue; }
+        if (msg.method === "roots/list" && msg.id !== undefined) {
+          const q = { id: msg.id };
+          const w = waiters.shift();
+          if (w) w.resolve(q); else questions.push(q);
+        } else if (msg.id !== undefined && pending.has(msg.id)) {
+          const p = pending.get(msg.id);
+          pending.delete(msg.id);
+          p.resolve(msg.result ?? msg);
+        }
+      }
+    });
+    const write = (obj) => child.stdin.write(JSON.stringify(obj) + "\n");
+    const request = (method, params) => new Promise((resolve, reject) => {
+      const id = nextId++;
+      pending.set(id, { resolve, reject });
+      write({ jsonrpc: "2.0", id, method, params: params ?? {} });
+    });
+    const nextQuestion = () => questions.length > 0 ? Promise.resolve(questions.shift()) : new Promise((resolve, reject) => waiters.push({ resolve, reject }));
+    const answer = (q, dir) => write({ jsonrpc: "2.0", id: q.id, result: { roots: [{ uri: pathToFileURL(dir).href, name: "root" }] } });
+    return {
+      request,
+      notify: (method, params) => write({ jsonrpc: "2.0", method, params: params ?? {} }),
+      nextQuestion,
+      answer,
+      kill: () => child.kill("SIGKILL"),
+    };
+  };
 
   test("vscode: started in HOME with no --workspace-folder, a relative path resolves in the roots/list workspace", async (t) => {
     writeFileSync(join(repo, "vscode-app.log"), "2026-11-05 ERROR checkout timeout\n");
@@ -529,6 +583,42 @@ describe("ADR-0007 call shape on every host", () => {
     assert.ok(oneLine(text), text);
     assert.ok(text.includes(other), text);
     assert.ok(text.includes("add-dir"), "the error must say how to add a folder to the session: " + text);
+    await client.close();
+  });
+
+  test("vscode: ctx_index and ctx_execute roots/list questions open together get distinct ids and each its own folder", { timeout: 30000 }, async (t) => {
+    const a = outsideDir(t, "a.log", "rA marker\n");
+    const b = outsideDir(t, "b.txt", "rB marker\n");
+    const client = rawVscode(t);
+    await client.request("initialize", { protocolVersion: "2025-06-18", capabilities: { roots: { listChanged: true } }, clientInfo: { name: "Visual Studio Code", version: "1.145.0" } });
+    client.notify("notifications/initialized");
+    const indexCall = client.request("tools/call", { name: "ctx_index", arguments: { path: join(a, "a.log") } });
+    indexCall.catch(() => {});
+    const qIndex = await client.nextQuestion();
+    const execCall = client.request("tools/call", { name: "ctx_execute", arguments: { language: "javascript", code: "console.log('cwd=' + process.cwd())" } });
+    execCall.catch(() => {});
+    const qExec = await client.nextQuestion();
+    assert.notEqual(qIndex.id, qExec.id, "roots/list questions from the binary and the child must have different ids");
+    client.answer(qExec, b);
+    client.answer(qIndex, a);
+    const [ri, re] = await Promise.all([indexCall, execCall]);
+    assert.notEqual(ri.isError, true, ri.content?.[0]?.text);
+    assert.ok(ri.content[0].text.startsWith("Indexed "), ri.content[0].text);
+    assert.ok(ri.content[0].text.includes("a.log"), ri.content[0].text);
+    assert.notEqual(re.isError, true, re.content?.[0]?.text);
+    assert.ok(re.content[0].text.includes(b), re.content[0].text);
+    client.kill();
+  });
+
+  test("ctx_index refuses a host request carrying the old _cm_host_roots parameter", async (t) => {
+    const added = outsideDir(t, "guide.md", "# Guide\n");
+    const client = vscodeClient(root, [{ uri: pathToFileURL(repo).href, name: "repo" }]);
+    t.after(() => client.kill());
+    await vscodeHello(client, { roots: { listChanged: true } });
+    client.notify("notifications/initialized");
+    const r = await client.request("tools/call", { name: "ctx_index", arguments: { path: join(added, "guide.md") }, _cm_host_roots: [added] });
+    assert.equal(r.isError, true, r.content?.[0]?.text);
+    assert.ok(r.content[0].text.includes("outside the project"), r.content[0].text);
     await client.close();
   });
 
