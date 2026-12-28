@@ -1,0 +1,1030 @@
+namespace context_mode_hook
+
+// Port of src/core/compaction/candidates.ts, score.ts, render.ts and recall.ts.
+// Building functions are pure over rows: rows in, text out. Recall ranks texts with rank_texts, which
+// uses a private in-memory FTS5 table, and takes no store handle.
+
+const SS_MAX_CANDIDATES: i64 = 85i64
+const SS_MAX_CANDIDATES_TOTAL: i64 = 340i64
+const SS_STATE_BUDGET: i64 = 2048i64
+const SS_POINTER_MIN: i64 = 640i64
+const SS_RATIO_SECTION_DECAY: f64 = 0.7f64
+const SS_STATE_CLOSE_TAG: str = "</context_mode_state>"
+const SS_DECAY_SCALE: i64 = 1000i64
+const SS_DECAY_MAX_AGE: i64 = 127i64
+const SS_RECALL_BUDGET_BYTES: i64 = 2048i64
+const SS_RECALL_MIN_SCORE: f64 = 5.0f64
+const SS_RECALL_OPEN_TAG: str = "<context_mode_recall>"
+const SS_RECALL_CLOSE_TAG: str = "</context_mode_recall>"
+const SS_MMR_RELEVANCE_WEIGHT: f64 = 0.7f64
+const SS_MMR_REDUNDANCY_WEIGHT: f64 = 0.3f64
+
+const SS_DECAY_X1000: [i64; 128] = [
+    1000, 881, 780, 696, 625, 565, 515, 473, 438, 408, 383, 361, 344, 329, 316, 306,
+    297, 289, 283, 278, 273, 270, 267, 264, 262, 260, 258, 257, 256, 255, 254, 253,
+    253, 252, 252, 252, 251, 251, 251, 251, 251, 251, 251, 250, 250, 250, 250, 250,
+    250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250,
+    250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250,
+    250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250,
+    250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250,
+    250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250,
+]
+
+@derive(Copy, Eq)
+pub enum CandidateSection {
+    LastRequest,
+    OpenErrors,
+    ChangedFiles,
+    Decisions,
+    EarlierRequests,
+    IndexedSources,
+}
+
+@derive(Copy, Eq)
+pub enum WeightKey {
+    Toolerr,
+    Decision,
+    Prompt,
+    Edit,
+    Index,
+}
+
+pub struct Candidate {
+    pub section: CandidateSection
+    pub seq: i64
+    pub turn: i64
+    pub text: str
+    pub bytes: i64
+    pub repeat_count: i64
+    pub pinned: bool
+    pub query: Option<str>
+    pub edit_count: i64 = 0i64
+    pub score: i64 = 0i64
+}
+
+pub struct CandidateSet {
+    pub last_request: Option<Candidate>
+    pub open_errors: Vec<Candidate>
+    pub changed_files: Vec<Candidate>
+    pub decisions: Vec<Candidate>
+    pub earlier_requests: Vec<Candidate>
+    pub indexed_sources: Vec<Candidate>
+}
+
+pub struct ScoreInput {
+    pub section: WeightKey
+    pub current_turn: i64
+    pub item_turn: i64
+    pub repeat_count: i64
+}
+
+pub struct StateExtras {
+    pub sources: Vec<str>
+    pub units: Vec<UnitCandidate>
+}
+
+pub struct Recall {
+    pub text: str
+    pub seqs: Vec<i64>
+    pub units: Option<Vec<str>>
+}
+
+fn ss_candidate_clone(c: Candidate) -> Candidate {
+    Candidate {
+        section: c.section,
+        seq: c.seq,
+        turn: c.turn,
+        text: c.text.clone(),
+        bytes: c.bytes,
+        repeat_count: c.repeat_count,
+        pinned: c.pinned,
+        query: fr_opt_clone(c.query),
+        edit_count: c.edit_count,
+        score: c.score,
+    }
+}
+
+fn ss_unit_clone(u: UnitCandidate) -> UnitCandidate {
+    UnitCandidate {
+        source_id: u.source_id,
+        ord: u.ord,
+        label: u.label.clone(),
+        body: u.body.clone(),
+        score: u.score,
+    }
+}
+
+fn ss_first_line(body: str) -> str {
+    let i = js_trim_start_idx(body)
+    if i >= body.len() { return "" }
+    let start: u64 = if i == 0u64 {
+        0u64
+    } else {
+        let mut_nl: i64 = -1i64
+        let mut_k = i
+        while mut_k > 0u64 {
+            mut_k -= 1u64
+            if body.byte(mut_k) == 0x0Au8 {
+                mut_nl = mut_k.to_i64()
+                break
+            }
+        }
+        if mut_nl < 0i64 { 0u64 } else { (mut_nl + 1i64).to_u64() }
+    }
+    let mut_end = body.len()
+    let mut_k2 = i
+    while mut_k2 < body.len() {
+        if body.byte(mut_k2) == 0x0Au8 {
+            mut_end = mut_k2
+            break
+        }
+        mut_k2 += 1u64
+    }
+    let line = body[start..mut_end].clone()
+    std.text.replace(line, "\r", " ")
+}
+
+fn ss_make(
+    section: CandidateSection, seq: i64, turn: i64, move text: str, repeat_count: i64, move query: Option<str>,
+) -> Candidate {
+    Candidate {
+        section,
+        seq,
+        turn,
+        bytes: text.len().to_i64(),
+        text,
+        repeat_count,
+        pinned: match section {
+            .LastRequest => true,
+            .OpenErrors => false,
+            .ChangedFiles => false,
+            .Decisions => false,
+            .EarlierRequests => false,
+            .IndexedSources => false,
+        },
+        query,
+    }
+}
+
+fn ss_weight_value(key: WeightKey) -> i64 {
+    match key {
+        .Toolerr => 900i64,
+        .Decision => 700i64,
+        .Prompt => 500i64,
+        .Edit => 400i64,
+        .Index => 200i64,
+    }
+}
+
+pub fn score_candidate(input: ScoreInput) -> i64 {
+    let weight = ss_weight_value(input.section)
+    let raw_age = input.current_turn - input.item_turn
+    let age = if raw_age < 0i64 { 0i64 } else if raw_age > SS_DECAY_MAX_AGE { SS_DECAY_MAX_AGE } else { raw_age }
+    let decay = SS_DECAY_X1000[age.to_u64()]
+    let mut_n = if input.repeat_count < 1i64 { 1i64 } else { input.repeat_count }
+    let mut_bonus: i64 = 1i64
+    while mut_n > 1i64 {
+        mut_bonus += 1i64
+        mut_n = mut_n >> 1i64
+    }
+    let n = weight * decay * mut_bonus
+    (n + 500i64) / SS_DECAY_SCALE
+}
+
+fn ss_weight_key(section: CandidateSection) -> WeightKey {
+    match section {
+        .LastRequest => .Prompt,
+        .OpenErrors => .Toolerr,
+        .ChangedFiles => .Edit,
+        .Decisions => .Decision,
+        .EarlierRequests => .Prompt,
+        .IndexedSources => .Index,
+    }
+}
+
+pub fn score_candidates(candidates: [Candidate], current_turn: i64) -> Vec<Candidate> {
+    let out: Vec<Candidate> = Vec.with_capacity(candidates.len())
+    let i: u64 = 0u64
+    while i < candidates.len() {
+        let mut_c = ss_candidate_clone(candidates[i])
+        mut_c.score = score_candidate(ScoreInput {
+            section: ss_weight_key(mut_c.section),
+            current_turn,
+            item_turn: mut_c.turn,
+            repeat_count: mut_c.repeat_count,
+        })
+        out.push(mut_c)
+        i += 1u64
+    }
+    out
+}
+
+fn ss_empty_set() -> CandidateSet {
+    CandidateSet {
+        last_request: .None,
+        open_errors: [],
+        changed_files: [],
+        decisions: [],
+        earlier_requests: [],
+        indexed_sources: [],
+    }
+}
+
+fn ss_cap_start(len: u64) -> u64 {
+    if len > SS_MAX_CANDIDATES.to_u64() { len - SS_MAX_CANDIDATES.to_u64() } else { 0u64 }
+}
+
+pub fn build_candidates(rows: [JournalEventRow], session_id: str) -> CandidateSet {
+    if session_id == "" { return ss_empty_set() }
+
+    let own: Vec<u64> = []
+    let row_i: u64 = 0u64
+    while row_i < rows.len() {
+        if rows[row_i].session_id == session_id { own.push(row_i) }
+        row_i += 1u64
+    }
+    own.sort_by { (a: u64, b: u64) -> std.Ordering => {
+        let sa = rows[a].seq
+        let sb = rows[b].seq
+        if sa != sb { return sa.cmp(sb) }
+        a.cmp(b)
+    } }
+
+    let prompts: Vec<u64> = []
+    let pi: u64 = 0u64
+    while pi < own.len() {
+        if rows[own[pi]].kind == "prompt" { prompts.push(own[pi]) }
+        pi += 1u64
+    }
+    let mut_last_request: Option<Candidate> = .None
+    if prompts.len() > 0u64 {
+        let lidx = prompts[prompts.len() - 1u64]
+        let text = "now: ${ss_first_line(rows[lidx].body)}"
+        mut_last_request = .Some(ss_make(.LastRequest, rows[lidx].seq, rows[lidx].turn, move text, 1i64, .None))
+    }
+
+    let earlier_requests: Vec<Candidate> = []
+    if prompts.len() > 1u64 {
+        let earlier_len = prompts.len() - 1u64
+        let start = ss_cap_start(earlier_len)
+        let ei = start
+        while ei < earlier_len {
+            let ridx = prompts[ei]
+            let text = "asked #${rows[ridx].seq}: ${ss_first_line(rows[ridx].body)}"
+            earlier_requests.push(ss_make(.EarlierRequests, rows[ridx].seq, rows[ridx].turn, move text, 1i64, .None))
+            ei += 1u64
+        }
+    }
+
+    // Latest failing cmd/toolerr row per key, open unless a later row of that key succeeded.
+    let fail_keys: Vec<str> = []
+    let fail_index = Map.new<str, u64>()
+    let fail_row: Vec<u64> = []
+    let fail_count: Vec<i64> = []
+    let last_ok = Map.new<str, i64>()
+    let oi: u64 = 0u64
+    while oi < own.len() {
+        let idx = own[oi]
+        let kind = rows[idx].kind
+        if kind == "cmd" || kind == "toolerr" {
+            match rows[idx].key {
+                .Some(key) => {
+                    if rows[idx].ok == 1i64 {
+                        last_ok.insert(key.clone(), rows[idx].seq)
+                    } else {
+                        match fail_index.lookup(key) {
+                            .Some(fi) => {
+                                fail_row[fi] = idx
+                                fail_count[fi] += 1i64
+                            },
+                            .None => {
+                                let fi = fail_keys.len()
+                                fail_index.insert(key.clone(), fi)
+                                fail_keys.push(key.clone())
+                                fail_row.push(idx)
+                                fail_count.push(1i64)
+                            },
+                        }
+                    }
+                },
+                .None => {},
+            }
+        }
+        oi += 1u64
+    }
+    let open_order: Vec<u64> = []
+    let fi: u64 = 0u64
+    while fi < fail_keys.len() {
+        let key = fail_keys[fi]
+        let last_ok_seq: i64 = match last_ok.lookup(key) {
+            .Some(v) => v,
+            .None => 0i64,
+        }
+        if !(last_ok_seq > rows[fail_row[fi]].seq) { open_order.push(fi) }
+        fi += 1u64
+    }
+    open_order.sort_by { (a: u64, b: u64) -> std.Ordering => {
+        let sa = rows[fail_row[a]].seq
+        let sb = rows[fail_row[b]].seq
+        if sa != sb { return sa.cmp(sb) }
+        a.cmp(b)
+    } }
+    let open_errors: Vec<Candidate> = []
+    let os = ss_cap_start(open_order.len())
+    let oi2 = os
+    while oi2 < open_order.len() {
+        let fi = open_order[oi2]
+        let ridx = fail_row[fi]
+        let tool = match rows[ridx].tool {
+            .Some(t) => t,
+            .None => "",
+        }
+        let text = "error #${rows[ridx].seq} ${tool}: ${fail_keys[fi]}"
+        open_errors.push(ss_make(.OpenErrors, rows[ridx].seq, rows[ridx].turn, move text, fail_count[fi], .Some(fail_keys[fi].clone())))
+        oi2 += 1u64
+    }
+
+    // Last write wins per path; repeatCount is the count of edit rows for that path.
+    let edit_paths: Vec<str> = []
+    let edit_index = Map.new<str, u64>()
+    let edit_row: Vec<u64> = []
+    let edit_counts: Vec<i64> = []
+    let ei: u64 = 0u64
+    while ei < own.len() {
+        let idx = own[ei]
+        if rows[idx].kind == "edit" {
+            match rows[idx].path {
+                .Some(path) => {
+                    match edit_index.lookup(path) {
+                        .Some(pi) => {
+                            edit_row[pi] = idx
+                            edit_counts[pi] += 1i64
+                        },
+                        .None => {
+                            let pi = edit_paths.len()
+                            edit_index.insert(path.clone(), pi)
+                            edit_paths.push(path.clone())
+                            edit_row.push(idx)
+                            edit_counts.push(1i64)
+                        },
+                    }
+                },
+                .None => {},
+            }
+        }
+        ei += 1u64
+    }
+    let edit_order: Vec<u64> = []
+    let eo: u64 = 0u64
+    while eo < edit_paths.len() {
+        edit_order.push(eo)
+        eo += 1u64
+    }
+    edit_order.sort_by { (a: u64, b: u64) -> std.Ordering => {
+        let sa = rows[edit_row[a]].seq
+        let sb = rows[edit_row[b]].seq
+        if sa != sb { return sa.cmp(sb) }
+        a.cmp(b)
+    } }
+    let changed_files: Vec<Candidate> = []
+    let es = ss_cap_start(edit_order.len())
+    let eo2 = es
+    while eo2 < edit_order.len() {
+        let pi = edit_order[eo2]
+        let ridx = edit_row[pi]
+        let text = "edited ${edit_paths[pi]} x${edit_counts[pi]}"
+        let mut_c = ss_make(.ChangedFiles, rows[ridx].seq, rows[ridx].turn, move text, edit_counts[pi], .Some(edit_paths[pi].clone()))
+        mut_c.edit_count = edit_counts[pi]
+        changed_files.push(mut_c)
+        eo2 += 1u64
+    }
+
+    // One candidate per decision key; the latest row wins and repeatCount is rows of that key.
+    let dec_keys: Vec<str> = []
+    let dec_index = Map.new<str, u64>()
+    let dec_row: Vec<u64> = []
+    let dec_counts: Vec<i64> = []
+    let di: u64 = 0u64
+    while di < own.len() {
+        let idx = own[di]
+        if rows[idx].kind == "decision" && rows[idx].body != "" {
+            let key: str = match rows[idx].key {
+                .Some(k) => k.clone(),
+                .None => rows[idx].body.clone(),
+            }
+            match dec_index.lookup(key) {
+                .Some(k) => {
+                    dec_row[k] = idx
+                    dec_counts[k] += 1i64
+                },
+                .None => {
+                    let k = dec_keys.len()
+                    dec_index.insert(key.clone(), k)
+                    dec_keys.push(key.clone())
+                    dec_row.push(idx)
+                    dec_counts.push(1i64)
+                },
+            }
+        }
+        di += 1u64
+    }
+    let dec_order: Vec<u64> = []
+    let do_i: u64 = 0u64
+    while do_i < dec_keys.len() {
+        dec_order.push(do_i)
+        do_i += 1u64
+    }
+    dec_order.sort_by { (a: u64, b: u64) -> std.Ordering => {
+        let sa = rows[dec_row[a]].seq
+        let sb = rows[dec_row[b]].seq
+        if sa != sb { return sa.cmp(sb) }
+        a.cmp(b)
+    } }
+    let decisions: Vec<Candidate> = []
+    let ds = ss_cap_start(dec_order.len())
+    let do_i2 = ds
+    while do_i2 < dec_order.len() {
+        let k = dec_order[do_i2]
+        let ridx = dec_row[k]
+        let text = "decided #${rows[ridx].seq}: ${ss_first_line(rows[ridx].body)}"
+        decisions.push(ss_make(.Decisions, rows[ridx].seq, rows[ridx].turn, move text, dec_counts[k], .Some(dec_keys[k].clone())))
+        do_i2 += 1u64
+    }
+
+    let idx_rows: Vec<u64> = []
+    let ii: u64 = 0u64
+    while ii < own.len() {
+        if rows[own[ii]].kind == "index" { idx_rows.push(own[ii]) }
+        ii += 1u64
+    }
+    let indexed_sources: Vec<Candidate> = []
+    let is = ss_cap_start(idx_rows.len())
+    let ii2 = is
+    while ii2 < idx_rows.len() {
+        let ridx = idx_rows[ii2]
+        let key_text = match rows[ridx].key {
+            .Some(k) => k,
+            .None => "",
+        }
+        let query: Option<str> = match rows[ridx].key {
+            .Some(k) => .Some(k.clone()),
+            .None => .None,
+        }
+        let text = "indexed ${key_text}"
+        indexed_sources.push(ss_make(.IndexedSources, rows[ridx].seq, rows[ridx].turn, move text, 1i64, move query))
+        ii2 += 1u64
+    }
+
+    let mut_set = CandidateSet {
+        last_request: mut_last_request,
+        open_errors,
+        changed_files,
+        decisions,
+        earlier_requests,
+        indexed_sources,
+    }
+    let mut_rest_seqs: Vec<i64> = []
+    let r1: u64 = 0u64
+    while r1 < mut_set.open_errors.len() {
+        mut_rest_seqs.push(mut_set.open_errors[r1].seq)
+        r1 += 1u64
+    }
+    let r2: u64 = 0u64
+    while r2 < mut_set.changed_files.len() {
+        mut_rest_seqs.push(mut_set.changed_files[r2].seq)
+        r2 += 1u64
+    }
+    let r3: u64 = 0u64
+    while r3 < mut_set.decisions.len() {
+        mut_rest_seqs.push(mut_set.decisions[r3].seq)
+        r3 += 1u64
+    }
+    let r4: u64 = 0u64
+    while r4 < mut_set.earlier_requests.len() {
+        mut_rest_seqs.push(mut_set.earlier_requests[r4].seq)
+        r4 += 1u64
+    }
+    let r5: u64 = 0u64
+    while r5 < mut_set.indexed_sources.len() {
+        mut_rest_seqs.push(mut_set.indexed_sources[r5].seq)
+        r5 += 1u64
+    }
+    let pinned_count: i64 = match mut_set.last_request {
+        .Some(_) => 1i64,
+        .None => 0i64,
+    }
+    let total = mut_rest_seqs.len().to_i64() + pinned_count
+    if total <= SS_MAX_CANDIDATES_TOTAL { return mut_set }
+    mut_rest_seqs.sort()
+    let drop_n = (total - SS_MAX_CANDIDATES_TOTAL).to_u64()
+    let drop_set = std.Set.new<i64>()
+    let d: u64 = 0u64
+    while d < drop_n {
+        let _ = drop_set.insert(mut_rest_seqs[d])
+        d += 1u64
+    }
+    mut_set.open_errors.retain { c => !drop_set.contains(c.seq) }
+    mut_set.changed_files.retain { c => !drop_set.contains(c.seq) }
+    mut_set.decisions.retain { c => !drop_set.contains(c.seq) }
+    mut_set.earlier_requests.retain { c => !drop_set.contains(c.seq) }
+    mut_set.indexed_sources.retain { c => !drop_set.contains(c.seq) }
+    mut_set
+}
+
+fn ss_line_of(c: Candidate, prefix: str) -> str {
+    if c.bytes > SS_POINTER_MIN {
+        "#${c.seq} (${c.bytes} B) ${prefix}ctx_resume(seq:${c.seq})"
+    } else {
+        c.text.clone()
+    }
+}
+
+fn ss_more_line(queries: [str], prefix: str) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("more: ")
+    b.push_str(prefix)
+    b.push_str("ctx_search(queries:[")
+    let i: u64 = 0u64
+    while i < queries.len() {
+        if i > 0u64 { b.push_str(",") }
+        b.push_str(quote_json(queries[i]))
+        i += 1u64
+    }
+    b.push_str("], scope:\"session\")")
+    b.finish()
+}
+
+fn ss_emit_section(
+    mut lines: Vec<str>, taken: [u64], remaining: [Candidate], section: CandidateSection, prefix: str,
+) {
+    let picked: Vec<u64> = []
+    let ti: u64 = 0u64
+    while ti < taken.len() {
+        if remaining[taken[ti]].section == section { picked.push(ti) }
+        ti += 1u64
+    }
+    picked.sort_by { (a: u64, b: u64) -> std.Ordering => {
+        let sa = remaining[taken[a]].seq
+        let sb = remaining[taken[b]].seq
+        if sa != sb { return sa.cmp(sb) }
+        a.cmp(b)
+    } }
+    let pi: u64 = 0u64
+    while pi < picked.len() {
+        lines.push(ss_line_of(remaining[taken[picked[pi]]], prefix))
+        pi += 1u64
+    }
+}
+
+fn ss_section_list(remaining: [Candidate], section: CandidateSection) -> Vec<u64> {
+    let list: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < remaining.len() {
+        if remaining[i].section == section { list.push(i) }
+        i += 1u64
+    }
+    list.sort_by { (a: u64, b: u64) -> std.Ordering => {
+        let ra = remaining[a].score.to_f64() / remaining[a].bytes.to_f64()
+        let rb = remaining[b].score.to_f64() / remaining[b].bytes.to_f64()
+        if ra != rb { return if rb < ra { .Less } else { .Greater } }
+        let sa = remaining[a].seq
+        let sb = remaining[b].seq
+        if sa != sb { return sb.cmp(sa) }
+        a.cmp(b)
+    } }
+    list
+}
+
+pub fn render_state(rows: [JournalEventRow], turn: i64, extras: Option<StateExtras>, prefix: str) -> str {
+    let mut_has_newest = false
+    let mut_newest_idx: u64 = 0u64
+    let mut_newest_seq: i64 = 0i64
+    let ni: u64 = 0u64
+    while ni < rows.len() {
+        if !mut_has_newest || rows[ni].seq > mut_newest_seq {
+            mut_has_newest = true
+            mut_newest_idx = ni
+            mut_newest_seq = rows[ni].seq
+        }
+        ni += 1u64
+    }
+    let session_id: str = if mut_has_newest { rows[mut_newest_idx].session_id.clone() } else { "" }
+    let upto: i64 = if !mut_has_newest || session_id == "" { 0i64 } else { mut_newest_seq }
+    let set = build_candidates(rows, session_id)
+
+    let open_tag = "<context_mode_state session=\"${session_id}\" upto=\"${upto}\">"
+    let no_queries: Vec<str> = []
+    let empty_more_bytes = ss_more_line(no_queries, prefix).len().to_i64()
+    let budget = SS_STATE_BUDGET -
+        (open_tag.len().to_i64() + 1i64 + empty_more_bytes + 1i64 + SS_STATE_CLOSE_TAG.len().to_i64())
+    let mut_used: i64 = 0i64
+    let mut_pinned_line: Option<str> = .None
+    match set.last_request {
+        .Some(c) => {
+            let pl = ss_line_of(c, prefix)
+            mut_used += pl.len().to_i64() + 1i64
+            mut_pinned_line = .Some(pl)
+        },
+        .None => {},
+    }
+
+    let mut_remaining: Vec<Candidate> = []
+    let mut_ci: u64 = 0u64
+    while mut_ci < set.open_errors.len() {
+        mut_remaining.push(ss_candidate_clone(set.open_errors[mut_ci]))
+        mut_ci += 1u64
+    }
+    mut_ci = 0u64
+    while mut_ci < set.changed_files.len() {
+        mut_remaining.push(ss_candidate_clone(set.changed_files[mut_ci]))
+        mut_ci += 1u64
+    }
+    mut_ci = 0u64
+    while mut_ci < set.decisions.len() {
+        mut_remaining.push(ss_candidate_clone(set.decisions[mut_ci]))
+        mut_ci += 1u64
+    }
+    mut_ci = 0u64
+    while mut_ci < set.earlier_requests.len() {
+        mut_remaining.push(ss_candidate_clone(set.earlier_requests[mut_ci]))
+        mut_ci += 1u64
+    }
+    mut_ci = 0u64
+    while mut_ci < set.indexed_sources.len() {
+        mut_remaining.push(ss_candidate_clone(set.indexed_sources[mut_ci]))
+        mut_ci += 1u64
+    }
+    let mut_si: u64 = 0u64
+    while mut_si < mut_remaining.len() {
+        let c = mut_remaining[mut_si]
+        mut_remaining[mut_si].score = score_candidate(ScoreInput {
+            section: ss_weight_key(c.section),
+            current_turn: turn,
+            item_turn: c.turn,
+            repeat_count: c.repeat_count,
+        })
+        mut_si += 1u64
+    }
+
+    let pows: Vec<f64> = Vec.with_capacity(SS_MAX_CANDIDATES.to_u64() + 1u64)
+    let mut_pi: u64 = 0u64
+    while mut_pi <= SS_MAX_CANDIDATES.to_u64() {
+        pows.push(std.f64.pow(SS_RATIO_SECTION_DECAY, mut_pi.to_f64()))
+        mut_pi += 1u64
+    }
+
+    let sec0 = ss_section_list(mut_remaining, .OpenErrors)
+    let sec1 = ss_section_list(mut_remaining, .ChangedFiles)
+    let sec2 = ss_section_list(mut_remaining, .Decisions)
+    let sec3 = ss_section_list(mut_remaining, .EarlierRequests)
+    let sec4 = ss_section_list(mut_remaining, .IndexedSources)
+    let lists: Vec<Vec<u64>> = [sec0, sec1, sec2, sec3, sec4]
+    let heads: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64]
+    let ks: Vec<i64> = [0i64, 0i64, 0i64, 0i64, 0i64]
+    let taken: Vec<u64> = []
+    let skipped: Vec<u64> = []
+
+    loop {
+        let mut_found = false
+        let mut_best_idx: u64 = 0u64
+        let mut_best_sec: u64 = 0u64
+        let mut_best_ratio: f64 = 0.0f64
+        let s: u64 = 0u64
+        while s < 5u64 {
+            if heads[s] < lists[s].len() {
+                let ci = lists[s][heads[s]]
+                let ratio = (mut_remaining[ci].score.to_f64() * pows[ks[s].to_u64()]) /
+                    mut_remaining[ci].bytes.to_f64()
+                if !mut_found || ratio > mut_best_ratio ||
+                    (ratio == mut_best_ratio && mut_remaining[ci].seq > mut_remaining[mut_best_idx].seq)
+                {
+                    mut_found = true
+                    mut_best_ratio = ratio
+                    mut_best_idx = ci
+                    mut_best_sec = s
+                }
+            }
+            s += 1u64
+        }
+        if !mut_found { break }
+        heads[mut_best_sec] += 1u64
+        let line_bytes = ss_line_of(mut_remaining[mut_best_idx], prefix).len().to_i64() + 1i64
+        if mut_used + line_bytes <= budget {
+            mut_used += line_bytes
+            taken.push(mut_best_idx)
+            ks[mut_best_sec] += 1i64
+        } else {
+            skipped.push(mut_best_idx)
+        }
+    }
+
+    let lines: Vec<str> = []
+    lines.push(open_tag)
+    match mut_pinned_line {
+        .Some(pl) => {
+            lines.push(pl)
+        },
+        .None => {},
+    }
+    ss_emit_section(mut lines, taken, mut_remaining, .OpenErrors, prefix)
+    ss_emit_section(mut lines, taken, mut_remaining, .ChangedFiles, prefix)
+    ss_emit_section(mut lines, taken, mut_remaining, .Decisions, prefix)
+    ss_emit_section(mut lines, taken, mut_remaining, .EarlierRequests, prefix)
+    ss_emit_section(mut lines, taken, mut_remaining, .IndexedSources, prefix)
+
+    match extras {
+        .Some(ex) => {
+            let si: u64 = 0u64
+            while si < ex.sources.len() {
+                let b = ex.sources[si].len().to_i64() + 1i64
+                if mut_used + b <= budget {
+                    mut_used += b
+                    lines.push(ex.sources[si].clone())
+                }
+                si += 1u64
+            }
+            let no_seen = std.Set.new<str>()
+            let picked_units = pick_units(ex.units, no_seen, budget - mut_used)
+            let ui: u64 = 0u64
+            while ui < picked_units.len() {
+                let l = unit_line(picked_units[ui])
+                mut_used += l.len().to_i64() + 1i64
+                lines.push(l)
+                ui += 1u64
+            }
+        },
+        .None => {},
+    }
+
+    let skip_order: Vec<u64> = []
+    let so: u64 = 0u64
+    while so < skipped.len() {
+        skip_order.push(so)
+        so += 1u64
+    }
+    skip_order.sort_by { (a: u64, b: u64) -> std.Ordering => {
+        let sa = mut_remaining[skipped[a]].seq
+        let sb = mut_remaining[skipped[b]].seq
+        if sa != sb { return sa.cmp(sb) }
+        a.cmp(b)
+    } }
+    let queries: Vec<str> = []
+    let seen_q = std.Set.new<str>()
+    let sq: u64 = 0u64
+    while sq < skip_order.len() {
+        let c = mut_remaining[skipped[skip_order[sq]]]
+        match c.query {
+            .Some(q) => {
+                if !seen_q.contains(q) {
+                    let qbytes = quote_json(q).len().to_i64()
+                    let delta = if queries.len() == 0u64 { qbytes } else { qbytes + 1i64 }
+                    if delta > budget - mut_used { break }
+                    queries.push(q.clone())
+                    let _ = seen_q.insert(q.clone())
+                }
+            },
+            .None => {},
+        }
+        sq += 1u64
+    }
+    lines.push(ss_more_line(queries, prefix))
+    lines.push(SS_STATE_CLOSE_TAG.clone())
+    std.text.join(lines, "\n")
+}
+
+pub fn unit_key(u: UnitCandidate) -> str {
+    "${u.source_id}:${u.ord}"
+}
+
+pub fn unit_line(u: UnitCandidate) -> str {
+    "@${u.label} line ${u.ord + 1i64}:\n${u.body}"
+}
+
+fn ss_words_of(s: str) -> Set<str> {
+    let lower = fr_js_lower(s)
+    let toks = word_tokens(lower)
+    let set = std.Set.new<str>()
+    for w in move toks {
+        let _ = set.insert(w)
+    }
+    set
+}
+
+fn ss_overlap(a: Set<str>, b: Set<str>) -> f64 {
+    let n: u64 = 0u64
+    let items = a.items_view()
+    let i: u64 = 0u64
+    while i < items.len() {
+        if b.contains(items[i]) { n += 1u64 }
+        i += 1u64
+    }
+    let denom = a.len() + b.len() - n
+    if denom == 0u64 { 0.0f64 } else { n.to_f64() / denom.to_f64() }
+}
+
+pub fn pick_units(cands: [UnitCandidate], seen: Set<str>, budget: i64) -> Vec<UnitCandidate> {
+    let pool: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < cands.len() {
+        if !seen.contains(unit_key(cands[i])) && cands[i].score >= SS_RECALL_MIN_SCORE {
+            pool.push(i)
+        }
+        i += 1u64
+    }
+    if pool.len() == 0u64 { return [] }
+
+    let mut_top = cands[pool[0u64]].score
+    let ti: u64 = 1u64
+    while ti < pool.len() {
+        let s = cands[pool[ti]].score
+        if s > mut_top { mut_top = s }
+        ti += 1u64
+    }
+    let words: Vec<Set<str>> = Vec.with_capacity(pool.len())
+    let wi: u64 = 0u64
+    while wi < pool.len() {
+        words.push(ss_words_of(cands[pool[wi]].body))
+        wi += 1u64
+    }
+    let active: Vec<bool> = Vec.filled<bool>(pool.len(), true)
+    let max_sim: Vec<f64> = Vec.filled<f64>(pool.len(), 0.0f64)
+    let taken: Vec<u64> = []
+    let mut_left = pool.len()
+    let mut_used: i64 = 0i64
+    while mut_left > 0u64 {
+        let mut_best: u64 = 0u64
+        let mut_best_val = std.f64.NEG_INFINITY
+        let ai: u64 = 0u64
+        while ai < pool.len() {
+            if active[ai] {
+                let rel = cands[pool[ai]].score / mut_top
+                let val = SS_MMR_RELEVANCE_WEIGHT * rel - SS_MMR_REDUNDANCY_WEIGHT * max_sim[ai]
+                if val > mut_best_val {
+                    mut_best_val = val
+                    mut_best = ai
+                }
+            }
+            ai += 1u64
+        }
+        active[mut_best] = false
+        mut_left -= 1u64
+        let cost = unit_line(cands[pool[mut_best]]).len().to_i64() + 1i64
+        if mut_used + cost > budget { continue }
+        mut_used += cost
+        taken.push(mut_best)
+        let ai2: u64 = 0u64
+        while ai2 < pool.len() {
+            if active[ai2] {
+                let sim = ss_overlap(words[ai2], words[mut_best])
+                if sim > max_sim[ai2] { max_sim[ai2] = sim }
+            }
+            ai2 += 1u64
+        }
+    }
+    let out: Vec<UnitCandidate> = Vec.with_capacity(taken.len())
+    let oi: u64 = 0u64
+    while oi < taken.len() {
+        out.push(ss_unit_clone(cands[pool[taken[oi]]]))
+        oi += 1u64
+    }
+    out
+}
+
+fn ss_text_of(r: JournalEventRow) -> str {
+    let b = std.text.Builder.new()
+    let mut_any = false
+    match r.key {
+        .Some(k) => {
+            if k != "" {
+                b.push_str(k)
+                mut_any = true
+            }
+        },
+        .None => {},
+    }
+    match r.path {
+        .Some(p) => {
+            if p != "" {
+                if mut_any { b.push_str("\n") }
+                b.push_str(p)
+                mut_any = true
+            }
+        },
+        .None => {},
+    }
+    if r.body != "" {
+        if mut_any { b.push_str("\n") }
+        b.push_str(r.body)
+    }
+    b.finish()
+}
+
+pub fn recall_line(r: JournalEventRow) -> str {
+    let tool_part = match r.tool {
+        .Some(t) => " ${t}",
+        .None => "",
+    }
+    "#${r.seq} ${r.kind}${tool_part}: ${ss_text_of(r)}"
+}
+
+fn ss_recall_none() -> Recall {
+    Recall { text: "", seqs: [], units: .None }
+}
+
+pub fn pick_recall(
+    rows: [JournalEventRow], prompt: str, seen: Set<i64>, units: [UnitCandidate], seen_units: Set<str>,
+) -> Result<Recall, StoreError> needs { Sqlite } {
+    if js_trim_start_idx(prompt) >= prompt.len() { return .Ok(ss_recall_none()) }
+    let pool: Vec<u64> = []
+    let texts: Vec<str> = []
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let r = rows[i]
+        if !seen.contains(r.seq) && r.kind != "cost" && !(r.kind == "prompt" && r.body == prompt) {
+            let txt = ss_text_of(r)
+            if txt.len() > 0u64 {
+                pool.push(i)
+                texts.push(txt)
+            }
+        }
+        i += 1u64
+    }
+    let scores: Vec<f64> = if pool.len() == 0u64 {
+        []
+    } else {
+        rank_texts(texts, prompt, .Any)?
+    }
+    let order: Vec<u64> = []
+    let oi: u64 = 0u64
+    while oi < pool.len() {
+        if scores[oi] >= SS_RECALL_MIN_SCORE { order.push(oi) }
+        oi += 1u64
+    }
+    order.sort_by { (a: u64, b: u64) -> std.Ordering => {
+        let sa = scores[a]
+        let sb = scores[b]
+        if sa != sb { return if sb < sa { .Less } else { .Greater } }
+        let qa = rows[pool[a]].seq
+        let qb = rows[pool[b]].seq
+        if qa != qb { return qb.cmp(qa) }
+        a.cmp(b)
+    } }
+
+    let mut_used = SS_RECALL_OPEN_TAG.len().to_i64() + 1i64 + SS_RECALL_CLOSE_TAG.len().to_i64()
+    let taken: Vec<u64> = []
+    let or: u64 = 0u64
+    while or < order.len() {
+        let pos = order[or]
+        let cost = recall_line(rows[pool[pos]]).len().to_i64() + 1i64
+        if mut_used + cost <= SS_RECALL_BUDGET_BYTES {
+            mut_used += cost
+            taken.push(pos)
+        }
+        or += 1u64
+    }
+    let picked = pick_units(units, seen_units, SS_RECALL_BUDGET_BYTES - mut_used)
+    if taken.len() == 0u64 && picked.len() == 0u64 { return .Ok(ss_recall_none()) }
+
+    let taken_order: Vec<u64> = []
+    let to: u64 = 0u64
+    while to < taken.len() {
+        taken_order.push(to)
+        to += 1u64
+    }
+    taken_order.sort_by { (a: u64, b: u64) -> std.Ordering => {
+        let sa = rows[pool[taken[a]]].seq
+        let sb = rows[pool[taken[b]]].seq
+        if sa != sb { return sa.cmp(sb) }
+        a.cmp(b)
+    } }
+    let lines: Vec<str> = []
+    let seqs: Vec<i64> = []
+    let ti: u64 = 0u64
+    while ti < taken_order.len() {
+        let pos = taken[taken_order[ti]]
+        lines.push(recall_line(rows[pool[pos]]))
+        seqs.push(rows[pool[pos]].seq)
+        ti += 1u64
+    }
+    let unit_keys: Option<Vec<str>> = if picked.len() == 0u64 {
+        .None
+    } else {
+        let keys: Vec<str> = Vec.with_capacity(picked.len())
+        let ui: u64 = 0u64
+        while ui < picked.len() {
+            lines.push(unit_line(picked[ui]))
+            keys.push(unit_key(picked[ui]))
+            ui += 1u64
+        }
+        .Some(keys)
+    }
+    let out_lines: Vec<str> = Vec.with_capacity(lines.len() + 2u64)
+    out_lines.push(SS_RECALL_OPEN_TAG.clone())
+    let li: u64 = 0u64
+    while li < lines.len() {
+        out_lines.push(lines[li].clone())
+        li += 1u64
+    }
+    out_lines.push(SS_RECALL_CLOSE_TAG.clone())
+    .Ok(Recall { text: std.text.join(out_lines, "\n"), seqs, units: unit_keys })
+}

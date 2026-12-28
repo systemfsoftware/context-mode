@@ -1,0 +1,293 @@
+namespace context_mode_hook
+
+// Port of src/core/journal/read.ts. Every function takes an already-open store handle and never
+// opens, closes or locks a store. SQL text is the old statements' own, so a large body stays out of
+// read_state_rows' result for every row whose line does not carry it.
+
+pub struct JournalEventRow {
+    pub seq: i64
+    pub session_id: str
+    pub worktree: str
+    pub agent: str
+    pub kind: str
+    pub tool: Option<str> = .None
+    pub key: Option<str> = .None
+    pub path: Option<str> = .None
+    pub ok: i64 = 1i64
+    pub exit_code: Option<i64> = .None
+    pub bytes: i64 = 0i64
+    pub body: str = ""
+    pub turn: i64 = 0i64
+    pub sandbox_bytes: i64 = 0i64
+    pub returned_bytes: i64 = 0i64
+    pub created_at: i64 = 0i64
+    pub accessed_at: i64 = 0i64
+    pub subagent: Option<str> = .None
+    pub call_id: Option<str> = .None
+}
+
+const JR_MAX_CANDIDATES: i64 = 85i64
+
+fn jr_col_opt_i64(stmt: u64, col: i32) -> Option<i64> needs { Sqlite } {
+    if Sqlite.column_type(stmt, col) == FR_SQLITE_NULL {
+        .None
+    } else {
+        .Some(Sqlite.column_int64(stmt, col))
+    }
+}
+
+fn jr_read_row_at(stmt: u64, state_cols: bool) -> JournalEventRow needs { Sqlite } {
+    let subagent: Option<str> = if state_cols { .None } else { fr_col_text_opt(stmt, 17i32) }
+    let call_id: Option<str> = if state_cols { .None } else { fr_col_text_opt(stmt, 18i32) }
+    JournalEventRow {
+        seq: Sqlite.column_int64(stmt, 0i32),
+        session_id: fr_col_text(stmt, 1i32),
+        worktree: fr_col_text(stmt, 2i32),
+        agent: fr_col_text(stmt, 3i32),
+        kind: fr_col_text(stmt, 4i32),
+        tool: fr_col_text_opt(stmt, 5i32),
+        key: fr_col_text_opt(stmt, 6i32),
+        path: fr_col_text_opt(stmt, 7i32),
+        ok: Sqlite.column_int64(stmt, 8i32),
+        exit_code: jr_col_opt_i64(stmt, 9i32),
+        bytes: Sqlite.column_int64(stmt, 10i32),
+        body: fr_col_text(stmt, 11i32),
+        turn: Sqlite.column_int64(stmt, 12i32),
+        sandbox_bytes: Sqlite.column_int64(stmt, 13i32),
+        returned_bytes: Sqlite.column_int64(stmt, 14i32),
+        created_at: Sqlite.column_int64(stmt, 15i32),
+        accessed_at: Sqlite.column_int64(stmt, 16i32),
+        subagent,
+        call_id,
+    }
+}
+
+const JR_SESSION_EVENTS_SQL: str = "SELECT seq, session_id, worktree, agent, kind, tool, key, path, ok, exit_code, bytes, body, turn, sandbox_bytes, returned_bytes, created_at, accessed_at, subagent, call_id FROM events WHERE session_id = ?1 ORDER BY seq ASC"
+const JR_SESSION_EVENTS_KIND_SQL: str = "SELECT seq, session_id, worktree, agent, kind, tool, key, path, ok, exit_code, bytes, body, turn, sandbox_bytes, returned_bytes, created_at, accessed_at, subagent, call_id FROM events WHERE session_id = ?1 AND kind = ?2 ORDER BY seq ASC"
+const JR_STATE_OLDEST_SQL: str = "SELECT seq FROM events WHERE session_id = ?1 AND kind = 'prompt' ORDER BY seq DESC LIMIT 1 OFFSET ?2"
+const JR_STATE_ROWS_SQL: str = "SELECT seq, session_id, worktree, agent, kind, tool, key, path, ok, exit_code, bytes, CASE WHEN kind = 'decision' OR (kind = 'prompt' AND seq >= ?1) THEN body ELSE '' END AS body, turn, sandbox_bytes, returned_bytes, created_at, accessed_at FROM events WHERE session_id = ?2 ORDER BY seq ASC"
+const JR_EVENT_BY_SEQ_SQL: str = "SELECT seq, session_id, worktree, agent, kind, tool, key, path, ok, exit_code, bytes, body, turn, sandbox_bytes, returned_bytes, created_at, accessed_at, subagent, call_id FROM events WHERE seq = ?1"
+const JR_LAST_PROMPT_SQL: str = "SELECT body FROM events WHERE session_id = ?1 AND kind = 'prompt' ORDER BY seq DESC LIMIT 1"
+const JR_FIRST_PROMPT_SQL: str = "SELECT body FROM events WHERE session_id = ?1 AND kind = 'prompt' ORDER BY seq ASC LIMIT 1"
+const JR_RECALL_ROWS_SQL: str = "SELECT seq, session_id, worktree, agent, kind, tool, key, path, ok, exit_code, bytes, body, turn, sandbox_bytes, returned_bytes, created_at, accessed_at, subagent, call_id FROM events WHERE kind <> 'cost' AND ((session_id = ?1 AND seq <= ?2) OR (worktree = ?3 AND session_id <> ?4)) ORDER BY seq DESC LIMIT ?5"
+const JR_MAX_SEQ_SQL: str = "SELECT COALESCE(MAX(seq), 0) AS n FROM events"
+const JR_HAS_AGENT_SQL: str = "SELECT 1 FROM events WHERE worktree = ?1 AND agent = ?2 LIMIT 1"
+const JR_HAS_SESSION_SQL: str = "SELECT 1 FROM events WHERE session_id = ?1 LIMIT 1"
+const JR_LAST_SESSION_SEQ_SQL: str = "SELECT MAX(seq) AS m FROM events WHERE session_id = ?1"
+
+/// Rows of one session in seq order, optionally of one kind. An empty or unknown session id returns [].
+pub fn read_session_events(store: u64, session_id: str, kind: Option<str>) -> Result<Vec<JournalEventRow>, StoreError> needs { Sqlite } {
+    if session_id == "" { return .Ok([]) }
+    let sql = match kind {
+        .Some(_) => JR_SESSION_EVENTS_KIND_SQL,
+        .None => JR_SESSION_EVENTS_SQL,
+    }
+    let stmt = db_prepare(store, sql)?
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 1i32, session_id.clone()))?;
+    match kind {
+        .Some(k) => {
+            fr_bind_ok(stmt, bind_text_checked(store, stmt, 2i32, k.clone()))?;
+        },
+        .None => {},
+    }
+    let out: Vec<JournalEventRow> = []
+    loop {
+        let rc = Sqlite.step(stmt)
+        if rc == SQLITE_ROW {
+            out.push(jr_read_row_at(stmt, false))
+            continue
+        }
+        if rc == SQLITE_DONE { break }
+        let e = sqlite_error(store, rc)
+        stmt_finalize(stmt)
+        return .Err(e)
+    }
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(store, frc)) }
+    .Ok(out)
+}
+
+/// This session's rows for the state block, seq order. The body is read only where it makes a block
+/// line: decision rows and the MAX_CANDIDATES + 1 newest prompt rows; every other row gives "".
+pub fn read_state_rows(store: u64, session_id: str) -> Result<Vec<JournalEventRow>, StoreError> needs { Sqlite } {
+    if session_id == "" { return .Ok([]) }
+    let oldest_stmt = db_prepare(store, JR_STATE_OLDEST_SQL)?
+    fr_bind_ok(oldest_stmt, bind_text_checked(store, oldest_stmt, 1i32, session_id.clone()))?;
+    fr_bind_ok(oldest_stmt, bind_int64_checked(store, oldest_stmt, 2i32, JR_MAX_CANDIDATES))?;
+    let orc = Sqlite.step(oldest_stmt)
+    let mut_oldest: i64 = 0i64
+    if orc == SQLITE_ROW {
+        mut_oldest = Sqlite.column_int64(oldest_stmt, 0i32)
+    } else if orc != SQLITE_DONE {
+        let e = sqlite_error(store, orc)
+        stmt_finalize(oldest_stmt)
+        return .Err(e)
+    }
+    let ofrc = Sqlite.finalize(oldest_stmt)
+    if ofrc != 0i32 { return .Err(sqlite_error(store, ofrc)) }
+
+    let stmt = db_prepare(store, JR_STATE_ROWS_SQL)?
+    fr_bind_ok(stmt, bind_int64_checked(store, stmt, 1i32, mut_oldest))?;
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 2i32, session_id.clone()))?;
+    let out: Vec<JournalEventRow> = []
+    loop {
+        let rc = Sqlite.step(stmt)
+        if rc == SQLITE_ROW {
+            out.push(jr_read_row_at(stmt, true))
+            continue
+        }
+        if rc == SQLITE_DONE { break }
+        let e = sqlite_error(store, rc)
+        stmt_finalize(stmt)
+        return .Err(e)
+    }
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(store, frc)) }
+    .Ok(out)
+}
+
+/// Primary-key read behind ctx_resume(seq:N). A missing row is .None.
+pub fn read_event_by_seq(store: u64, seq: i64) -> Result<Option<JournalEventRow>, StoreError> needs { Sqlite } {
+    let stmt = db_prepare(store, JR_EVENT_BY_SEQ_SQL)?
+    fr_bind_ok(stmt, bind_int64_checked(store, stmt, 1i32, seq))?;
+    let rc = Sqlite.step(stmt)
+    let mut_found: Option<JournalEventRow> = .None
+    if rc == SQLITE_ROW {
+        mut_found = .Some(jr_read_row_at(stmt, false))
+    } else if rc != SQLITE_DONE {
+        let e = sqlite_error(store, rc)
+        stmt_finalize(stmt)
+        return .Err(e)
+    }
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(store, frc)) }
+    .Ok(mut_found)
+}
+
+fn jr_read_one_text(store: u64, sql: str, session_id: str) -> Result<str, StoreError> needs { Sqlite } {
+    let stmt = db_prepare(store, sql)?
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 1i32, session_id.clone()))?;
+    let rc = Sqlite.step(stmt)
+    let mut_out = "".clone()
+    if rc == SQLITE_ROW {
+        mut_out = fr_col_text(stmt, 0i32)
+    } else if rc != SQLITE_DONE {
+        let e = sqlite_error(store, rc)
+        stmt_finalize(stmt)
+        return .Err(e)
+    }
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(store, frc)) }
+    .Ok(mut_out)
+}
+
+/// Body of the newest prompt row of one session, or "" when there is none.
+pub fn read_last_prompt(store: u64, session_id: str) -> Result<str, StoreError> needs { Sqlite } {
+    if session_id == "" { return .Ok("") }
+    jr_read_one_text(store, JR_LAST_PROMPT_SQL, session_id)
+}
+
+/// The session goal, read as the first prompt of the session ("" when none).
+pub fn read_first_prompt(store: u64, session_id: str) -> Result<str, StoreError> needs { Sqlite } {
+    if session_id == "" { return .Ok("") }
+    jr_read_one_text(store, JR_FIRST_PROMPT_SQL, session_id)
+}
+
+/// Recall candidates, newest first: this session's rows up to max_seq plus the same worktree's rows
+/// of prior sessions. Cost rows carry no text and are left out.
+pub fn read_recall_rows(
+    store: u64, session_id: str, worktree: str, limit: i64, max_seq: i64,
+) -> Result<Vec<JournalEventRow>, StoreError> needs { Sqlite } {
+    if session_id == "" { return .Ok([]) }
+    let stmt = db_prepare(store, JR_RECALL_ROWS_SQL)?
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 1i32, session_id.clone()))?;
+    fr_bind_ok(stmt, bind_int64_checked(store, stmt, 2i32, max_seq))?;
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 3i32, worktree.clone()))?;
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 4i32, session_id.clone()))?;
+    fr_bind_ok(stmt, bind_int64_checked(store, stmt, 5i32, limit))?;
+    let out: Vec<JournalEventRow> = []
+    loop {
+        let rc = Sqlite.step(stmt)
+        if rc == SQLITE_ROW {
+            out.push(jr_read_row_at(stmt, false))
+            continue
+        }
+        if rc == SQLITE_DONE { break }
+        let e = sqlite_error(store, rc)
+        stmt_finalize(stmt)
+        return .Err(e)
+    }
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(store, frc)) }
+    .Ok(out)
+}
+
+/// The newest journal seq (0 for an empty journal).
+pub fn read_max_seq(store: u64) -> Result<i64, StoreError> needs { Sqlite } {
+    let stmt = db_prepare(store, JR_MAX_SEQ_SQL)?
+    let rc = Sqlite.step(stmt)
+    let mut_n: i64 = 0i64
+    if rc == SQLITE_ROW {
+        mut_n = Sqlite.column_int64(stmt, 0i32)
+    } else if rc != SQLITE_DONE {
+        let e = sqlite_error(store, rc)
+        stmt_finalize(stmt)
+        return .Err(e)
+    }
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(store, frc)) }
+    .Ok(mut_n)
+}
+
+fn jr_exists(store: u64, sql: str, first: str, second: Option<str>) -> Result<bool, StoreError> needs { Sqlite } {
+    let stmt = db_prepare(store, sql)?
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 1i32, first.clone()))?;
+    match second {
+        .Some(v) => {
+            fr_bind_ok(stmt, bind_text_checked(store, stmt, 2i32, v.clone()))?;
+        },
+        .None => {},
+    }
+    let rc = Sqlite.step(stmt)
+    let mut_found = false
+    if rc == SQLITE_ROW {
+        mut_found = true
+    } else if rc != SQLITE_DONE {
+        let e = sqlite_error(store, rc)
+        stmt_finalize(stmt)
+        return .Err(e)
+    }
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(store, frc)) }
+    .Ok(mut_found)
+}
+
+/// True when this worktree holds at least one journal row written by this agent.
+pub fn has_agent_rows(store: u64, worktree: str, agent: str) -> Result<bool, StoreError> needs { Sqlite } {
+    jr_exists(store, JR_HAS_AGENT_SQL, worktree, .Some(agent.clone()))
+}
+
+/// True when this session already holds a journal row.
+pub fn has_session_rows(store: u64, session_id: str) -> Result<bool, StoreError> needs { Sqlite } {
+    jr_exists(store, JR_HAS_SESSION_SQL, session_id, .None)
+}
+
+/// Newest journal seq of one session, or 0 when it has none.
+pub fn last_session_seq(store: u64, session_id: str) -> Result<i64, StoreError> needs { Sqlite } {
+    let stmt = db_prepare(store, JR_LAST_SESSION_SEQ_SQL)?
+    fr_bind_ok(stmt, bind_text_checked(store, stmt, 1i32, session_id.clone()))?;
+    let rc = Sqlite.step(stmt)
+    let mut_out: i64 = 0i64
+    if rc == SQLITE_ROW {
+        if Sqlite.column_type(stmt, 0i32) != FR_SQLITE_NULL {
+            mut_out = Sqlite.column_int64(stmt, 0i32)
+        }
+    } else if rc != SQLITE_DONE {
+        let e = sqlite_error(store, rc)
+        stmt_finalize(stmt)
+        return .Err(e)
+    }
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(store, frc)) }
+    .Ok(mut_out)
+}

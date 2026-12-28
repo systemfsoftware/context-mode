@@ -1,5 +1,9 @@
 namespace context_mode_hook
 
+fn exe_test_project_res(project: IdxProject) -> IdxProjectResult {
+    IdxProjectResult { ok: true, project: project.clone(), error_line: "".clone(), host_roots: Vec.new<str>() }
+}
+
 fn exe_test_project(dir: str, dbp: str) -> IdxProject {
     IdxProject {
         worktree: dir.clone()
@@ -38,7 +42,7 @@ fn exe_test_drive(move job: ExecuteJob) -> IndexReply needs {
 test "ctx_execute validation lines match zod" {
     provide { Sqlite, std.sys.Host, ShimSafe, std.os.Libc, ProcHost } {
         let empty_project = exe_test_project("/tmp", "/tmp/x.db")
-        let project_res = IdxProjectResult { ok: false, project: empty_project, error_line: "no project".clone() }
+        let project_res = IdxProjectResult { ok: false, project: empty_project, error_line: "no project".clone(), host_roots: Vec.new<str>() }
         let r1 = exe_test_drive(execute_start("{\"name\":\"ctx_execute\",\"arguments\":{}}", "claude-code".clone(), "s".clone(), project_res.clone(), "sess".clone(), 0u64))
         assert r1.text == "ctx_execute: language: missing; code: missing. Correct call: ctx_execute({language:\"shell\",code:\"git log --oneline -5\"})"
         assert r1.is_error
@@ -89,13 +93,14 @@ test "ctx_execute file containment resolves links including broken targets" {
         let s3 = try { std.sys.Fs.symlink(outside.clone(), std.path.join(root.clone(), "linkdir"))? }
         let _ = s3
         let none: Vec<str> = Vec.new<str>()
-        let broken = exe_file_error("broken".clone(), std.path.join(root.clone(), "broken"), root.clone(), none.clone())
+        let project = exe_test_project(root.clone(), std.path.join(root.clone(), "context.db"))
+        let broken = exe_file_error("broken".clone(), std.path.join(root.clone(), "broken"), project.clone(), "{}".clone(), none.clone())
         assert broken.is_some()
-        let linked = exe_file_error("linkdir/x.txt".clone(), std.path.join(root.clone(), "linkdir/x.txt"), root.clone(), none.clone())
+        let linked = exe_file_error("linkdir/x.txt".clone(), std.path.join(root.clone(), "linkdir/x.txt"), project.clone(), "{}".clone(), none.clone())
         assert linked.is_some()
-        let inside_link = exe_file_error("inside-link".clone(), std.path.join(root.clone(), "inside-link"), root.clone(), none.clone())
+        let inside_link = exe_file_error("inside-link".clone(), std.path.join(root.clone(), "inside-link"), project.clone(), "{}".clone(), none.clone())
         assert inside_link.is_none()
-        let missing = exe_file_error("missing.txt".clone(), std.path.join(root.clone(), "missing.txt"), root.clone(), none.clone())
+        let missing = exe_file_error("missing.txt".clone(), std.path.join(root.clone(), "missing.txt"), project.clone(), "{}".clone(), none.clone())
         assert missing.is_none()
         let rm: Result<(), std.sys.IoError> = try { std.sys.Fs.remove_tree(base.clone())? }
         match rm { .Ok(_) => {}, .Err(_) => {} }
@@ -108,7 +113,7 @@ test "ctx_execute foreground reply, journal and temp dir cleanup" {
         let dbp = std.path.join(dir.clone(), "context.db")
         let store = open_store(dbp.clone())?
         let project = exe_test_project(dir.clone(), dbp.clone())
-        let project_res = IdxProjectResult { ok: true, project, error_line: "".clone() }
+        let project_res = exe_test_project_res(project)
         let r = exe_test_drive(execute_start(
             "{\"arguments\":{\"language\":\"shell\",\"code\":\"echo hello\"}}",
             "claude-code".clone(), "s".clone(), project_res.clone(), "sess".clone(), store

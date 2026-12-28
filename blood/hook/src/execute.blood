@@ -636,8 +636,6 @@ fn exe_takes_dash_c(language: str, runtime: str) -> bool {
     name == "sh" || name == "bash" || name == "zsh" || name == "dash" || name == "ksh" || name == "fish"
 }
 
-// ---------- host-granted roots (temporary copy until the shared helper lands on main) ----------
-
 fn exe_parse_args(params_raw: str) -> str {
     let pb = std.bytes.of_str(params_raw)
     let pc = std.json.Cursor.new(pb.view_of())
@@ -654,192 +652,6 @@ fn exe_meta_raw(params_raw: str) -> str {
         .Some(v) => if v == "null" { "{}".clone() } else { v },
         .None => "{}".clone(),
     }
-}
-
-fn exe_input_responses_roots(params_raw: str, mut out: Vec<str>) {
-    let pb = std.bytes.of_str(params_raw)
-    let pc = std.json.Cursor.new(pb.view_of())
-    match pt_jc_field(pc, "inputResponses") {
-        .Some(responses) => match pt_jc_field(responses, "roots") {
-            .Some(entry) => {
-                if pt_jc_is_obj(entry) {
-                    let action = pt_jc_str(entry, "action")
-                    match action {
-                        .Some(_) => {}
-                        .None => match pt_jc_field(entry, "roots") {
-                            .Some(arr) => if pt_jc_is_arr(arr) {
-                                let i: u64 = 0u64
-                                while pt_jc_at(arr, i) is .Some(item) {
-                                    match pt_jc_str(item, "uri") {
-                                        .Some(uri) => match exe_file_url_to_path(uri) {
-                                            .Some(p) => out.push(p.clone()),
-                                            .None => {}
-                                        },
-                                        .None => {}
-                                    }
-                                    i = i + 1u64
-                                }
-                            },
-                            .None => {}
-                        },
-                    }
-                }
-            },
-            .None => {}
-        },
-        .None => {}
-    }
-}
-
-fn exe_percent_decode(s: str) -> str {
-    let out = std.bytes.Bytes.new()
-    let i: u64 = 0u64
-    while i < s.len() {
-        if s.byte(i) == 37u8 && i + 2u64 < s.len() {
-            let h1 = exe_hex(s.byte(i + 1u64))
-            let h2 = exe_hex(s.byte(i + 2u64))
-            match (h1, h2) {
-                (.Some(a), .Some(b)) => {
-                    out.push_byte(a * 16u8 + b)
-                    i = i + 3u64
-                    continue
-                },
-                _ => {}
-            }
-        }
-        out.push_byte(s.byte(i))
-        i = i + 1u64
-    }
-    out.into_str_lossy()
-}
-
-fn exe_hex(b: u8) -> Option<u8> {
-    if b >= 48u8 && b <= 57u8 { .Some(b - 48u8) }
-    else if b >= 97u8 && b <= 102u8 { .Some(b - 97u8 + 10u8) }
-    else if b >= 65u8 && b <= 70u8 { .Some(b - 65u8 + 10u8) }
-    else { .None }
-}
-
-fn exe_file_url_to_path(uri: str) -> Option<str> {
-    if !uri.starts_with("file:") { return .None }
-    let rest = uri[5u64..uri.len()].clone()
-    if rest.starts_with("//") {
-        let after = rest[2u64..rest.len()].clone()
-        if after.starts_with("/") { return .Some(exe_percent_decode(after)) }
-        if after.starts_with("localhost/") {
-            let path = after[9u64..after.len()].clone()
-            return .Some(exe_percent_decode(path))
-        }
-        return .None
-    }
-    .Some(exe_percent_decode(rest))
-}
-
-fn exe_own_dir(p: str, uid: u32) -> bool needs { std.os.Libc } {
-    let r: Result<std.sys.CStat, std.os.Errno> = try { .Ok(std.os.lstat_bytes(std.bytes.of_str(p.clone()))?) } catch {
-        std.os.Errno { .. } => .Err(std.os.Errno { code: 0i32 }),
-    }
-    match r {
-        .Ok(st) => {
-            let mode = std.sys.stat_mode(st).to_u32()
-            (mode & 61440u32) == 16384u32 && std.sys.stat_uid(st) == uid
-        },
-        .Err(_) => false,
-    }
-}
-
-fn exe_scratchpad(meta_raw: str, agent: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
-    if agent != "claude-code" { return .None }
-    let uid = match std.os.current_euid() {
-        .Some(u) => u,
-        .None => return .None,
-    }
-    let mb = std.bytes.of_str(meta_raw)
-    let mc = std.json.Cursor.new(mb.view_of())
-    let sid = match pt_jc_str(mc, "claudecode/sessionId") {
-        .Some(v) => if v != "" { v } else { match env_nonempty("CLAUDE_CODE_SESSION_ID") { .Some(s) => s, .None => "".clone() } },
-        .None => match env_nonempty("CLAUDE_CODE_SESSION_ID") { .Some(s) => s, .None => "".clone() },
-    }
-    if sid == "" || sid == "." || sid == ".." || sid.contains("/") { return .None }
-    let tmp_root = match env_nonempty("CLAUDE_CODE_TMPDIR") {
-        .Some(v) => v,
-        .None => "/tmp".clone(),
-    }
-    let user_dir = std.path.join(tmp_root, "claude-${uid}")
-    if !exe_own_dir(user_dir.clone(), uid) { return .None }
-    let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { std.sys.Fs.list(user_dir.clone())? }
-    let entries = match listed {
-        .Ok(v) => v,
-        .Err(_) => return .None,
-    }
-    let i: u64 = 0u64
-    while i < entries.len() {
-        let slug_dir = std.path.join(user_dir.clone(), entries[i].name.clone())
-        let session_dir = std.path.join(slug_dir.clone(), sid.clone())
-        let dir = std.path.join(session_dir.clone(), "scratchpad")
-        if exe_own_dir(dir.clone(), uid) && exe_own_dir(session_dir.clone(), uid) && exe_own_dir(slug_dir.clone(), uid) {
-            return .Some(dir)
-        }
-        i = i + 1u64
-    }
-    .None
-}
-
-fn exe_host_roots(meta_raw: str, params_raw: str, agent: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
-    let out: Vec<str> = []
-    let mb = std.bytes.of_str(meta_raw)
-    let mc = std.json.Cursor.new(mb.view_of())
-    match pt_jc_field(mc, "codex/sandbox-state-meta") {
-        .Some(state) => match pt_jc_field(state, "permissionProfile") {
-            .Some(profile) => match pt_jc_field(profile, "file_system") {
-                .Some(fs) => match pt_jc_field(fs, "entries") {
-                    .Some(entries) => if pt_jc_is_arr(entries) {
-                        let i: u64 = 0u64
-                        while pt_jc_at(entries, i) is .Some(e) {
-                            if pt_jc_str(e, "access") is .Some(av) && av == "write" {
-                                match pt_jc_field(e, "path") {
-                                    .Some(pobj) => {
-                                        if pt_jc_str(pobj, "type") is .Some(tv) && tv == "path" {
-                                            match pt_jc_str(pobj, "path") {
-                                                .Some(pv) => if pv != "" { out.push(pv) },
-                                                .None => {}
-                                            }
-                                        }
-                                    },
-                                    .None => {}
-                                }
-                            }
-                            i = i + 1u64
-                        }
-                    },
-                    .None => {}
-                },
-                .None => {}
-            },
-            .None => {}
-        },
-        .None => {}
-    }
-    exe_input_responses_roots(params_raw, mut out)
-    match exe_scratchpad(meta_raw, agent) {
-        .Some(s) => out.push(s),
-        .None => {}
-    }
-    out
-}
-
-fn exe_allowed_root(containment_root: str, host_roots: Vec<str>, p: str) -> Option<str> needs { std.sys.Fs } {
-    if idx_is_inside(containment_root.clone(), p.clone()) {
-        return .Some(containment_root.clone())
-    }
-    let i: u64 = 0u64
-    while i < host_roots.len() {
-        if idx_is_inside(host_roots[i].clone(), p.clone()) {
-            return .Some(host_roots[i].clone())
-        }
-        i = i + 1u64
-    }
-    .None
 }
 
 fn exe_resolve_links(abs: str) -> str needs { std.sys.Fs } {
@@ -919,18 +731,18 @@ fn exe_resolve_links(abs: str) -> str needs { std.sys.Fs } {
     if mut_cur == "" { "/".clone() } else { mut_cur }
 }
 
-fn exe_file_error(given: str, abs: str, root: str, host_roots: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+fn exe_file_error(given: str, abs: str, project: IdxProject, params_raw: str, granted_roots: Vec<str>) -> Option<str> needs { std.sys.Fs } {
     let resolved = exe_resolve_links(abs.clone())
-    let mut_dir = resolved
-    loop {
-        if pt_exists(mut_dir.clone()) { break }
-        let parent = pt_dirname(mut_dir.clone()).clone()
-        if parent == mut_dir { break }
-        mut_dir = parent
-    }
-    match exe_allowed_root(root.clone(), host_roots, mut_dir) {
-        .Some(_) => .None,
-        .None => .Some(exe_outside_line(given, root)),
+    match idx_path_rule(project.clone(), params_raw, resolved, granted_roots) {
+        .Ok(_) => .None,
+        .Err(reply) => {
+            if reply.outside_root {
+                .Some(exe_outside_line(given.clone(), project.containment_root.clone()))
+            } else {
+                // ctx_execute accepts a file that does not exist yet under an allowed root.
+                .None
+            }
+        },
     }
 }
 
@@ -968,6 +780,31 @@ struct ExecPending {
 pub enum ExecutePoll {
     Running(ExecuteJob),
     Done(IndexReply),
+}
+
+/// Placeholder used to take an enum-owned job out of a mut place while cancelling it.
+pub fn execute_placeholder_job() -> ExecuteJob {
+    ExecuteJob {
+        run: .None
+        tmp_dir: .None
+        handed_off: false
+        cancel_requested: false
+        cancel_sent: false
+        is_background: false
+        input: exe_default_input()
+        runtime_argv0: "".clone()
+        cwd: "".clone()
+        session_id: "".clone()
+        worktree: "".clone()
+        agent: "".clone()
+        db_path: "".clone()
+        turn: 0i64
+        call_id: .None
+        store: 0u64
+        can_journal: false
+        pending: .None
+        journal_deadline_ns: .None
+    }
 }
 
 fn exe_reply(text: str, is_error: bool, sandbox_bytes: i64) -> IndexReply {
@@ -1126,14 +963,13 @@ pub fn execute_start(
     }
     let project = project_res.project.clone()
     let cwd = project.worktree.clone()
-    let host_roots = exe_host_roots(meta_raw.clone(), params_raw.clone(), agent.clone())
     let extra: Vec<str> = ["NO_COLOR=1".clone(), "FORCE_COLOR=0".clone()]
     let env = child_env(extra)
     let mut_file_abs: Option<str> = .None
     match input.file.clone() {
         .Some(file) => {
             let abs = pt_path_resolve(cwd.clone(), file.clone())
-            match exe_file_error(file.clone(), abs.clone(), project.containment_root.clone(), host_roots.clone()) {
+            match exe_file_error(file.clone(), abs.clone(), project.clone(), params_raw.clone(), project_res.host_roots.clone()) {
                 .Some(line) => {
                     return exe_pending_error_job_full(line, .None, .None, project_res, session_id, turn, call_id, store, input, true)
                 },
@@ -1211,9 +1047,11 @@ pub fn execute_start(
         }
         argv_launch = launch
     }
-    let run = start(argv_launch, RunOptions { cwd: cwd.clone(), env: env, timeout_ms: input.timeout_ms })
+    let mut_run = start(argv_launch, RunOptions { cwd: cwd.clone(), env: env, timeout_ms: input.timeout_ms })
+    // The old timeout clock starts once the child is spawned, not before.
+    mut_run.started_ns = std.perf.now_ns()
     ExecuteJob {
-        run: .Some(run)
+        run: .Some(mut_run)
         tmp_dir: mut_tmp_dir
         handed_off: false
         cancel_requested: false
@@ -1659,6 +1497,9 @@ fn exe_bg_run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.E
     loop (current: Run = run) {
         match current.poll() {
             .Running(r) => {
+                // Background output is discarded like the old launcher's stdio ignore.
+                r.stdout.clear()
+                r.stderr.clear()
                 std.time.sleep(std.time.millis(5i64))
                 continue(r)
             },
@@ -1674,26 +1515,6 @@ fn exe_bg_run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.E
     0u8
 }
 
-/// Synchronous convenience path (tool_dispatch_run fallback; the server worker drives jobs with poll).
-pub fn execute_run_to_reply(
-    params_raw: str,
-    agent: str,
-    server_id: str,
-    project_res: IdxProjectResult,
-    session_id: str,
-    store: u64
-) -> IndexReply needs { Sqlite, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, ShimSafe, ProcHost } {
-    let job = execute_start(params_raw, agent, server_id, project_res, session_id, store)
-    loop (current: ExecuteJob = move job) {
-        match execute_poll(move current) {
-            .Done(reply) => break reply,
-            .Running(next) => {
-                std.time.sleep(std.time.millis(2i64))
-                continue(next)
-            },
-        }
-    }
-}
 
 /// Hidden background mode entry point. Called from main.blood before ordinary argument parsing:
 /// argv[0] == EXE_HIDDEN_ARG, argv[1] is "start" (launcher) or "run" (detached supervisor).

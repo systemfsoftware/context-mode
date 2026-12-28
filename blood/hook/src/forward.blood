@@ -55,7 +55,7 @@ pub fn stdin_failure(agent: str, message: str) -> u8
 }
 
 pub fn forward(args: Args, bytes: [u8], raw: Option<std.json.Cursor>) -> u8
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Shim } {
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Shim, ShimSafe, Sqlite } {
     match raw {
         .Some(root) => match hook_answer(args.agent.clone(), root) {
             .Some(ans) => {

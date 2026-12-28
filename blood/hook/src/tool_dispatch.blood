@@ -34,37 +34,61 @@ pub fn tool_dispatch_run(
     session_id: str,
     node: str,
     store: u64
-) -> IndexReply needs { Sqlite, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Stdio, ShimSafe, ProcHost } {
+) -> IndexReply needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ShimSafe } {
     if tool_name == "ctx_index" {
         return idx_ctx_index_content(params_raw, agent, server_id, project_res, session_id, node, store)
-    }
-    if tool_name == "ctx_execute" {
-        return execute_run_to_reply(params_raw, agent, server_id, project_res, session_id, store)
     }
     IndexReply { text: "Unknown tool. Fix: run ctx_doctor.".clone(), is_error: true, sandbox_bytes: 0i64, outside_root: false }
 }
 
+pub enum ToolJob {
+    Execute(ExecuteJob),
+}
+
+pub enum ToolJobPoll {
+    Running(ToolJob),
+    Done(IndexReply),
+}
+
 pub fn tool_dispatch_start_job(
+    tool_name: str,
     params_raw: str,
     agent: str,
     server_id: str,
     project_res: IdxProjectResult,
     session_id: str,
     store: u64
-) -> ExecuteJob needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, ShimSafe } {
-    execute_start(params_raw, agent, server_id, project_res, session_id, store)
+) -> ToolJob needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, ShimSafe } {
+    if tool_name == "ctx_execute" {
+        return ToolJob.Execute(execute_start(params_raw, agent, server_id, project_res, session_id, store))
+    }
+    ToolJob.Execute(execute_start(params_raw, agent, server_id, project_res, session_id, store))
 }
 
-pub fn tool_dispatch_poll_job(move job: ExecuteJob) -> ExecutePoll needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, ProcHost } {
-    execute_poll(move job)
+pub fn tool_dispatch_poll_job(move job: ToolJob) -> ToolJobPoll needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, ProcHost } {
+    match move job {
+        ToolJob.Execute(j) => match execute_poll(move j) {
+            .Done(reply) => ToolJobPoll.Done(reply),
+            .Running(next) => ToolJobPoll.Running(ToolJob.Execute(next)),
+        },
+    }
 }
 
-pub fn tool_dispatch_cancel_job(mut job: ExecuteJob) -> () {
-    execute_cancel(mut job)
+pub fn tool_dispatch_cancel_job(mut job: ToolJob) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Clock, ProcHost } {
+    let old = std.mem.replace(mut job, ToolJob.Execute(execute_placeholder_job()))
+    match move old {
+        ToolJob.Execute(j) => {
+            execute_cancel(mut j)
+            let placeholder = std.mem.replace(mut job, ToolJob.Execute(j))
+            tool_dispatch_abort_job(move placeholder)
+        },
+    }
 }
 
-pub fn tool_dispatch_abort_job(move job: ExecuteJob) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Clock, ProcHost } {
-    execute_abort(move job)
+pub fn tool_dispatch_abort_job(move job: ToolJob) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Clock, ProcHost } {
+    match move job {
+        ToolJob.Execute(j) => execute_abort(move j),
+    }
 }
 
 pub fn tool_dispatch_url_start_failed(

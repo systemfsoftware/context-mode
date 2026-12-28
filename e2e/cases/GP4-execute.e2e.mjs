@@ -8,7 +8,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -129,9 +129,13 @@ syncBuiltinESMExports();
     await client.request("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "e2e", version: "0.0.0" } });
     const atBoot = readFileSync(probeLog, "utf8");
     assert.equal(atBoot, "", `cold start probed PATH entries before the initialize reply: ${atBoot.split("\n").length - 1} calls`);
+    // Sanity-check the preload counter itself on a real Node PATH probe, then clear it.
+    spawnSync(process.execPath, ["-e", `try { require("node:fs").statSync(${JSON.stringify(path.join(tmpdir(), marker + "0", "sh"))}); } catch {}`], { env: bloatedEnv, encoding: "utf8" });
+    assert.notEqual(readFileSync(probeLog, "utf8"), "", "probe counter saw no PATH lookup in a Node sanity check");
+    writeFileSync(probeLog, "");
     const reply = await client.request("tools/call", { name: "ctx_execute", arguments: { language: "shell", code: "echo hi" } });
     assert.equal(reply.isError, false, `first ctx_execute failed: ${reply.content?.[0]?.text}`);
-    assert.notEqual(readFileSync(probeLog, "utf8"), "", "probe counter saw no PATH lookup on first use; the check is blind");
+    assert.equal(readFileSync(probeLog, "utf8"), "", "native ctx_execute probed PATH through Node");
   } finally {
     await client.close();
   }
