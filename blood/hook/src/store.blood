@@ -225,7 +225,7 @@ fn io_error(message: str) -> StoreError {
     StoreError { kind: .Io, code: 0i64, message: message.clone(), found: 0i64 }
 }
 
-fn store_io_label(kind: std.sys.IoKind) -> str {
+pub fn store_io_label(kind: std.sys.IoKind) -> str {
     match kind {
         .NotFound => "ENOENT".clone(),
         .Denied => "EACCES".clone(),
@@ -250,7 +250,7 @@ fn store_io_label(kind: std.sys.IoKind) -> str {
     }
 }
 
-fn store_io_desc(kind: std.sys.IoKind) -> str {
+pub fn store_io_desc(kind: std.sys.IoKind) -> str {
     match kind {
         .NotFound => "no such file or directory".clone(),
         .Denied => "permission denied".clone(),

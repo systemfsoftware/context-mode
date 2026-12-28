@@ -27,7 +27,7 @@ export function callBinaryHook(agent, raw, { env = process.env, cwd, timeoutMs =
     timeout: timeoutMs,
   });
   if (res.error !== undefined) throw res.error;
-  return { stdout: res.stdout, exitCode: res.status ?? 0 };
+  return { stdout: res.stdout, stderr: res.stderr, exitCode: res.status ?? 0 };
 }
 
 export async function callBinaryTool(agent, toolName, args, { meta = {}, env = process.env, cwd, timeoutMs = 60000 } = {}) {

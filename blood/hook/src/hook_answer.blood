@@ -10,9 +10,6 @@ pub fn hook_answer(agent: str, root: std.json.Cursor) -> Option<Answer> needs { 
             if ev.is_usage {
                 return Option.Some(hook_usage_answer(agent, ev.session_id, ev.cwd, ev.turn))
             }
-            if ev.is_session_compact {
-                return Option.Some(hook_pi_compact_answer(agent, ev.session_id, ev.cwd))
-            }
             return Option.Some(hook_precompact_answer(agent, ev.session_id, ev.cwd))
         },
         .None => {}
