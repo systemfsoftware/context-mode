@@ -23,7 +23,7 @@ import { appendEvent } from "../src/core/journal/append.ts";
 import { listLiveOwners, removeOwnerPid, writeOwnerPid } from "../src/core/store/owners.ts";
 import { cleanupProject, sweepDeadProjects } from "../src/core/store/cleanup.ts";
 import { ctxStats } from "../src/core/tools/stats.ts";
-import { ctxSearch } from "../src/core/tools/search.ts";
+import { ctxSearch } from "./_lib/binary-tools.mjs";
 import { installExitGuard } from "../src/core/lifecycle/exit.ts";
 
 describe("ADR-0002: config dir resolution", { concurrency: CONC }, () => {

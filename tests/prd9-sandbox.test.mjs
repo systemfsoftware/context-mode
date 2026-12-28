@@ -20,8 +20,7 @@ import { killTree } from "../src/core/sandbox/kill.ts";
 import { findRuntime } from "../src/core/sandbox/runtimes.ts";
 import { runProcess } from "../src/core/sandbox/spawn.ts";
 import { ctxBatch, runBatch, runPool } from "../src/core/tools/batch.ts";
-import { ctxSearch } from "../src/core/tools/search.ts";
-import { callCtxTool, HOOK_BIN } from "./_lib/binary-tools.mjs";
+import { callCtxTool, ctxSearch, HOOK_BIN } from "./_lib/binary-tools.mjs";
 
 const ctxExecute = { handler: (input, ctx, opts) => callCtxTool("ctx_execute", input, ctx, opts) };
 
@@ -490,7 +489,7 @@ describe("PRD-v2 section 9: ctx_batch", { concurrency: CONC }, () => {
       const lb = b.text.match(/source:"([^"]+)"/)[1];
       assert.notEqual(la, lb);
       assert.ok(la.startsWith("ctx_batch:1"), la);
-      const { ctxSearch } = await import("../src/core/tools/search.ts");
+      const { ctxSearch } = await import("./_lib/binary-tools.mjs");
       const sb = await ctxSearch.handler({ queries: ["three"], source: lb }, ctx);
       assert.ok(sb.text.includes("three-"), sb.text);
       const sa = await ctxSearch.handler({ queries: ["three"], source: la }, ctx);

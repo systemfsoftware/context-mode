@@ -15,7 +15,7 @@ import { OUTPUT_CAP, ISSUE_REPO_SLUG, STATS_COLUMNS, STATS_NO_DATA, STATS_SUMMAR
 import { DatabaseSync } from "node:sqlite";
 import { ctxPurge } from "../src/core/tools/purge.ts";
 import { ctxIndex } from "./_lib/binary-tools.mjs";
-import { ctxSearch } from "../src/core/tools/search.ts";
+import { ctxSearch } from "./_lib/binary-tools.mjs";
 
 // Concurrent.
 describe("PRD-v2 sections 8 and 12: stats and purge (concurrent)", { concurrency: CONC }, () => {

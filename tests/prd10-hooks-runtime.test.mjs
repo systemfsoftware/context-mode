@@ -9,8 +9,7 @@ import { tmpdir } from "node:os";
 import path, { dirname, join, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { handleHook } from "../src/core/hooks/dispatch.ts";
-import { callBinaryHook } from "./_lib/binary-tools.mjs";
-import { ctxSearch } from "../src/core/tools/search.ts";
+import { callBinaryHook, ctxSearch } from "./_lib/binary-tools.mjs";
 import { ctxStats } from "../src/core/tools/stats.ts";
 import { chunkText } from "../src/core/index/chunk.ts";
 import { getAdapter, ADAPTERS, hasRecall, hasReplace } from "../src/adapters/table.ts";
@@ -3182,7 +3181,7 @@ describe("PRD-v2 section 10: saving on live payload shapes", () => {
   // source and H9 listed the first chunks by position).
   test("gemini AfterTool handle line: the ctx_search it names returns the FATAL line the prompt asks for", async (t) => {
     const { repo, big, env } = sandbox(t);
-    const { ctxSearch } = await import("../src/core/tools/search.ts");
+    const { ctxSearch } = await import("./_lib/binary-tools.mjs");
     const { resolveProject } = await import("../src/core/project/resolve.ts");
     const base = { session_id: "g1", transcript_path: "", cwd: repo, timestamp: "2026-10-26T00:00:00Z" };
     await handleHook("gemini", { ...base, hook_event_name: "BeforeAgent", prompt: "read logs/app.log with a shell cat and tell me the value on the FATAL line" }, env);

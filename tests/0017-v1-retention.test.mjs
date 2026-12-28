@@ -7,8 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, before, after, describe } from "node:test";
 import { CONC } from "./_lib/concurrency.mjs";
-import { ctxIndex, callCtxTool } from "./_lib/binary-tools.mjs";
-import { ctxSearch } from "../src/core/tools/search.ts";
+import { ctxIndex, callCtxTool, ctxSearch } from "./_lib/binary-tools.mjs";
 
 describe("ADR-0017: every v1 PreToolUse call through the built v2 hook bundle", () => {
   // Differential test: every PreToolUse call the v1 suite makes (tests/fixtures/v1-cases/pretooluse.json, recorded from
