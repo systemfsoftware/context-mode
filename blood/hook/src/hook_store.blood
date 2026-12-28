@@ -164,3 +164,257 @@ pub fn hook_open_store(project: HookProject) -> Result<u64, HookStoreError> need
     let _ = Sqlite.busy_timeout(db, HOOK_BUSY_MS)
     .Ok(db)
 }
+
+// ---------- event decode (PreCompact and Usage) ----------
+
+pub struct HookEvent {
+    pub is_usage: bool
+    pub agent: str
+    pub session_id: str
+    pub cwd: str
+    pub turn: i64
+}
+
+fn hs_js_string_depth(c: std.json.Cursor, depth: u64) -> str {
+    if depth > PT_MAX_NEST_DEPTH {
+        return ""
+    }
+    match pt_jc_kind(c) {
+        .None => "",
+        .Some(k) => {
+            if k is .Str {
+                match pt_jc_as_str(c) {
+                    .Some(s) => s.clone(),
+                    .None => "",
+                }
+            } else if k is .Number {
+                match pt_jc_as_f64(c) {
+                    .Some(n) => pt_f64_to_str(n),
+                    .None => "",
+                }
+            } else if k is .Bool {
+                match pt_jc_as_bool(c) {
+                    .Some(b) => if b { "true" } else { "false" },
+                    .None => "",
+                }
+            } else if k is .Null {
+                "null"
+            } else if k is .Array {
+                let out = std.bytes.Bytes.new()
+                let first = true
+                try {
+                    let it = c
+                    while (it.next_elem()?) is .Some(e) {
+                        if !first {
+                            out.push_byte(',')
+                        }
+                        first = false
+                        match pt_jc_kind(e) {
+                            .Some(ek) => if !(ek is .Null) {
+                                out.push_str(hs_js_string_depth(e, depth + 1u64))
+                            },
+                            .None => {},
+                        }
+                    }
+                } catch {
+                    std.json.Bad { .. } => {}
+                }
+                out.to_str() ?? ""
+            } else {
+                "[object Object]"
+            }
+        },
+    }
+}
+
+fn hs_field_js(c: std.json.Cursor, key: str) -> str {
+    match pt_jc_field(c, key) {
+        .None => "",
+        .Some(v) => if pt_jc_is_null(v) { "" } else { hs_js_string_depth(v, 0u64) },
+    }
+}
+
+fn hs_field_str(c: std.json.Cursor, key: str) -> Option<str> {
+    match pt_jc_field(c, key) {
+        .Some(v) => if pt_jc_is_str(v) { pt_jc_as_str(v) } else { .None },
+        .None => .None,
+    }
+}
+
+fn hs_turn_of(c: std.json.Cursor) -> i64 {
+    match pt_jc_field(c, "turn") {
+        .Some(v) => match pt_jc_kind(v) {
+            .Some(k) => if k is .Number {
+                match pt_jc_as_f64(v) {
+                    .Some(n) => n.to_i64(),
+                    .None => 0i64,
+                }
+            } else {
+                0i64
+            }
+            .None => 0i64,
+        },
+        .None => 0i64,
+    }
+}
+
+pub fn hook_decode_event(agent: str, root: std.json.Cursor) -> Option<HookEvent> {
+    if agent == "vscode" {
+        let camel = pt_jc_has(root, "hookEventName")
+        if camel {
+            let name = match hs_field_str(root, "hookEventName") {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            if name != "preCompact" && name != "PreCompact" {
+                return .None
+            }
+            return .Some(HookEvent {
+                is_usage: false,
+                agent: agent.clone(),
+                session_id: hs_field_js(root, "sessionId"),
+                cwd: hs_field_js(root, "cwd"),
+                turn: 0i64,
+            })
+        }
+        if pt_jc_has(root, "hook_event_name") {
+            let name = match hs_field_str(root, "hook_event_name") {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            if name == "PreCompact" {
+                return .Some(HookEvent {
+                    is_usage: false,
+                    agent: agent.clone(),
+                    session_id: hs_field_js(root, "session_id"),
+                    cwd: hs_field_js(root, "cwd"),
+                    turn: 0i64,
+                })
+            }
+            return .None
+        }
+        let key_order: [str; 5] = ["toolResult", "toolName", "prompt", "source", "trigger"]
+        for key in key_order {
+            if pt_jc_has(root, key) {
+                if key == "trigger" {
+                    return .Some(HookEvent {
+                        is_usage: false,
+                        agent: agent.clone(),
+                        session_id: hs_field_js(root, "sessionId"),
+                        cwd: hs_field_js(root, "cwd"),
+                        turn: 0i64,
+                    })
+                }
+                return .None
+            }
+        }
+        return .None
+    }
+    if agent == "gemini" {
+        match hs_field_str(root, "hook_event_name") {
+            .Some(name) => if name == "PreCompress" {
+                return .Some(HookEvent {
+                    is_usage: false,
+                    agent: agent.clone(),
+                    session_id: hs_field_js(root, "session_id"),
+                    cwd: hs_field_js(root, "cwd"),
+                    turn: 0i64,
+                })
+            },
+            .None => {}
+        }
+        return .None
+    }
+    if agent == "opencode" {
+        let native = match hs_field_str(root, "type") {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        if native == "compaction" {
+            return .Some(HookEvent {
+                is_usage: false,
+                agent: agent.clone(),
+                session_id: hs_field_js(root, "sessionID"),
+                cwd: hs_field_js(root, "directory"),
+                turn: 0i64,
+            })
+        }
+        if native == "step-finish" {
+            return .Some(HookEvent {
+                is_usage: true,
+                agent: agent.clone(),
+                session_id: hs_field_js(root, "sessionID"),
+                cwd: hs_field_js(root, "directory"),
+                turn: hs_turn_of(root),
+            })
+        }
+        return .None
+    }
+    .None
+}
+
+// ---------- fault reporting and answers ----------
+
+fn hook_log(agent: str, stage: str, label: str, message: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    log_hook_error(HookLog { agent: agent.clone(), stage: stage.clone(), label: label.clone(), message: message.clone() })
+}
+
+fn hook_project_fault(agent: str, label: str, message: str) -> Answer needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let _ = hook_log(agent.clone(), "project".clone(), label.clone(), message.clone())
+    std.sys.Stdio.eprintln("hooks: no project: ${label} ${message}")
+    allow_answer()
+}
+
+fn hook_store_fault(agent: str, e: HookStoreError) -> Answer needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let _ = hook_log(agent.clone(), "store".clone(), e.label.clone(), e.message.clone())
+    std.sys.Stdio.eprintln("hooks: store failed: ${e.message}")
+    allow_answer()
+}
+
+fn hook_project_of(agent: str, session_id: str, cwd: str) -> Result<HookProject, Answer> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match hook_resolve_project(agent.clone(), session_id, cwd) {
+        .Ok(p) => .Ok(p),
+        .NoProject { kind } => {
+            let message = "Project source ${kind} is missing. Fix: run ctx_doctor."
+            .Err(hook_project_fault(agent, "NO_PROJECT".clone(), message))
+        },
+        .NoGitDir { path } => {
+            let message = "No git repository at ${path}. Fix: run context-mode inside a git repository."
+            .Err(hook_project_fault(agent, "NO_GIT_DIR".clone(), message))
+        },
+        .Error { label, message } => .Err(hook_project_fault(agent, label, message)),
+    }
+}
+
+// ---------- PreCompact ----------
+
+pub fn hook_precompact_write(db: u64, agent: str, session_id: str) -> Result<(), StoreError> needs { Sqlite } {
+    store_meta_set(db, "pending_compact:${session_id.clone()}", "1")?
+    if (agent == "gemini" || agent == "vscode") && session_id != "" {
+        let seq = store_max_seq(db)?
+        let source = store_max_source_id(db)?
+        let value = "{\"seq\":${seq},\"source\":${source}}"
+        store_meta_set(db, "compacted:${session_id.clone()}", value)?
+    }
+    if session_id != "" {
+        let _ = store_clear_lost_bets(db, session_id.clone())
+    }
+    .Ok(())
+}
+
+pub fn hook_precompact_answer(agent: str, session_id: str, cwd: str) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, ShimSafe, Sqlite } {
+    let project = match hook_project_of(agent.clone(), session_id.clone(), cwd) {
+        .Ok(p) => p,
+        .Err(ans) => return ans,
+    }
+    let db = match hook_open_store(project) {
+        .Ok(v) => v,
+        .Err(e) => return hook_store_fault(agent, e),
+    }
+    let result = hook_precompact_write(db, agent.clone(), session_id)
+    close_store(db)
+    match result {
+        .Ok(_) => allow_answer(),
+        .Err(e) => hook_store_fault(agent, hook_store_error(e)),
+    }
+}

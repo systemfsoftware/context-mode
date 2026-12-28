@@ -344,7 +344,7 @@ fn maybe_stop_for_marker(server_id: str, config_dir: str) needs { std.sys.Fs, st
     }
 }
 
-fn handle_hook_request(lock: Shared<Mutex<u64>>, id_raw: str, params_raw: str, agent: str, ctl: std.sync.Sink<str>) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn handle_hook_request(lock: Shared<Mutex<u64>>, id_raw: str, params_raw: str, agent: str, ctl: std.sync.Sink<str>) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ShimSafe, Sqlite } {
     let pb = std.bytes.of_str(params_raw.clone())
     let root = valid_json_root(pb.view_of())
     match root {
