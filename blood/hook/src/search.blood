@@ -1244,9 +1244,37 @@ fn sr_ordered_read(store: u64, input: SrEffective, scope: SearchScope, session_i
     let cursor_total = "offset:${total}"
     let more_total = "More: ${sr_call_text(empty_queries.clone(), scope, nm.arg.clone(), cursor_total)}"
     if sr_bytes(head_total) + 1i64 + (total - start) > OUTPUT_CAP.to_i64() {
-        end = start + OUTPUT_CAP.to_i64() - sr_bytes("Source ${name} in order, bytes ${start}-${total} of ${total}:${note}") - 1i64 - sr_bytes(more_total) - 1i64
-        while end > start && end < total && (buf.byte(end.to_u64()) & 0xc0u8) == 0x80u8 {
-            end -= 1i64
+        end = start + OUTPUT_CAP.to_i64() - sr_bytes(head_total) - 1i64 - sr_bytes(more_total) - 1i64
+        if end >= total { end = total - 1i64 }
+        // The header and More line print `end`, so their byte width can be narrower than at
+        // `total`; size the cut from the bytes the reply actually carries and verify it fits.
+        let fit_iter: u64 = 0u64
+        while end > start && fit_iter < 8u64 {
+            while end > start && (buf.byte(end.to_u64()) & 0xc0u8) == 0x80u8 {
+                end -= 1i64
+            }
+            let head_try = "Source ${name} in order, bytes ${start}-${end} of ${total}:${note}"
+            let cursor_try = "offset:${end}"
+            let more_try = "More: ${sr_call_text(empty_queries.clone(), scope, nm.arg.clone(), cursor_try)}"
+            let len_try = sr_bytes(head_try) + 1i64 + (end - start) + 1i64 + sr_bytes(more_try)
+            if len_try > OUTPUT_CAP.to_i64() {
+                end -= len_try - OUTPUT_CAP.to_i64()
+                fit_iter += 1u64
+                continue
+            }
+            let spare = OUTPUT_CAP.to_i64() - len_try
+            if spare == 0i64 || end + spare >= total {
+                break
+            }
+            let cand = end + spare
+            while cand > end && (buf.byte(cand.to_u64()) & 0xc0u8) == 0x80u8 {
+                cand -= 1i64
+            }
+            if cand <= end {
+                break
+            }
+            end = cand
+            fit_iter += 1u64
         }
         let nl: i64 = 0i64 - 1i64
         if end > 0i64 {
