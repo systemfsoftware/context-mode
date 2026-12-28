@@ -244,7 +244,7 @@ function hookProgram(command) {
   // #890 — built bundles must carry no `with { type: "json" }` / `assert { type: "json" }`
   // import attribute (some runtimes this plugin targets do not support them).
   test("[M0] GP1/bundle-no-import-attributes", () => {
-    const bundles = ["server.mjs", "hook.mjs", "run.mjs"].map((f) => path.join(RELEASE_OUT, f));
+    const bundles = ["server.mjs", "hook.mjs", "helper.mjs", "run.mjs"].map((f) => path.join(RELEASE_OUT, f));
     let matchCount = 0;
     for (const bundlePath of bundles) {
       assert.ok(existsSync(bundlePath), `bundle not found: ${bundlePath} (run build/build.mjs first)`);
@@ -377,12 +377,19 @@ function hookProgram(command) {
 
   test("[M7] GP1/absolute-node-path-cursor-windows: every written command is the bare 'node', never a resolved interpreter path (A12)", () => {
     assert.ok(existsSync(OUT), "release-out/ missing (run build/build.mjs first)");
+    const EXT = "${extensionPath}${/}";
+    const binary = (raw) => {
+      let p = String(raw).split('"').join("");
+      if (p.startsWith(EXT)) p = p.slice(EXT.length);
+      if (p.startsWith("${CLAUDE_PLUGIN_ROOT}/")) p = p.slice("${CLAUDE_PLUGIN_ROOT}/".length);
+      return p;
+    };
     for (const m of MANIFESTS) {
       const file = path.join(OUT, m);
       if (!existsSync(file)) continue;
       const servers = Object.values(readJson(m).mcpServers ?? {});
       for (const s of servers) {
-        assert.equal(path.basename(String(s.command)), "node", `${m}: server command is not the bare node name`);
+        assert.equal(binary(s.command), "hook", `${m}: server command is not the portable native binary`);
       }
     }
     for (const h of hookFiles()) {
@@ -598,7 +605,7 @@ function hookProgram(command) {
       const hooks = readJson(m).hooks;
       if (typeof hooks === "string") named.add(hooks.startsWith("./") ? hooks.slice(2) : hooks); // qwen names "hooks/qwen.json" (D-FU-RM-QWEN-1)
     }
-    for (const s of servers()) named.add(strip(s.args[0]));
+    for (const s of servers()) named.add(strip(s.command));
     for (const h of hookFiles()) {
       named.add(h);
       for (const c of commands(readJson(h))) named.add(hookProgram(c));
@@ -613,7 +620,7 @@ function hookProgram(command) {
   });
 
   test("[M6] GP1/plugin-json-unpinned-node: every manifest MCP command is the bare node (#1090)", () => {
-    for (const s of servers()) assert.equal(s.command, "node");
+    for (const s of servers()) assert.equal(strip(s.command), "hook");
   });
 
   test("[M6] GP1/stable-interpreter-path: every written hook command starts with the bare node, never a pinned path (#1183)", () => {
@@ -632,7 +639,7 @@ function hookProgram(command) {
   // esbuild `__require` shim throws `Dynamic require of "node:..." is not supported` at run time under Node ESM.
   // A bare `require("node:...")` is allowed only inside a string literal (the detached-child CJS source), which
   // is spawned as its own CJS process and never loaded as part of the bundle.
-  const BUNDLES = ["hook.mjs", "run.mjs", "search.mjs", "server.mjs", "pi/index.js", "opencode/plugin.js"];
+  const BUNDLES = ["hook.mjs", "helper.mjs", "run.mjs", "search.mjs", "server.mjs", "pi/index.js", "opencode/plugin.js"];
   const jsFiles = (dir) => readdirSync(path.join(OUT, dir)).filter((f) => /\.(m?js)$/.test(f)).map((f) => (dir === "" ? f : dir + "/" + f));
 
   test("[M7] GP1/no-dynamic-require: no bundle holds an esbuild __require shim, and a bare require(\"node:...\") sits only inside a string literal (#511)", () => {

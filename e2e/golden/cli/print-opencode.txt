@@ -7,10 +7,12 @@ and keep the rest. These paths are for this machine.)
     "context-mode": {
       "type": "local",
       "command": [
-        "<NODE>",
-        "<PKG>/server.mjs",
+        "<PKG>/hook",
+        "server",
         "--agent",
-        "opencode"
+        "opencode",
+        "--node",
+        "<NODE>"
       ],
       "enabled": true
     }

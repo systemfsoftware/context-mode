@@ -6,7 +6,7 @@
 // until those land — never a syntax error in this file.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { readFileSync, existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -84,7 +84,21 @@ test("[M2] GP2/lint-exit-zero", () => {
   // "always pass" lint.mjs cannot hide behind this test either.
   const tmp = mkdtempSync(path.join(tmpdir(), "cm-gp2-lint-bad-"));
   mkdirSync(path.join(tmp, "release-out"), { recursive: true });
-  writeFileSync(path.join(tmp, "release-out", "server.mjs"), "export const __tools = [{ name: 'ctx_execute', description: 'x'.repeat(100000) }];\n");
+  const stub = path.join(tmp, "release-out", "hook");
+  writeFileSync(stub, [
+    "#!/bin/sh",
+    "big=$(head -c 100000 /dev/zero | tr '\\0' x)",
+    "while IFS= read -r line; do",
+    "  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')",
+    "  case \"$line\" in",
+    "    *'\"method\":\"initialize\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"serverInfo\":{\"name\":\"context-mode\",\"version\":\"dev\"},\"instructions\":\"\"}}\\n' \"$id\" ;;",
+    "    *'\"method\":\"server/discover\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":{},\"instructions\":\"\",\"resultType\":\"complete\",\"ttlMs\":3600000,\"cacheScope\":\"public\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"context-mode\",\"version\":\"dev\"}}}}\\n' \"$id\" ;;",
+    "    *'\"method\":\"tools/list\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"tools\":[{\"name\":\"ctx_execute\",\"description\":\"%s\",\"inputSchema\":{}}]}}\\n' \"$id\" \"$big\" ;;",
+    "  esac",
+    "done",
+    "",
+  ].join("\n"), { mode: 0o755 });
+  chmodSync(stub, 0o755);
   let badExit = 0;
   try {
     execFileSync(process.execPath, [lintScript, "--out", path.join(tmp, "release-out")], { stdio: "pipe" });

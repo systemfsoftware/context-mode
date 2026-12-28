@@ -5,11 +5,13 @@ and keep the rest. These paths are for this machine.)
 {
   "servers": {
     "context-mode": {
-      "command": "<NODE>",
+      "command": "<PKG>/hook",
       "args": [
-        "<PKG>/server.mjs",
+        "server",
         "--agent",
-        "vscode"
+        "vscode",
+        "--node",
+        "<NODE>"
       ]
     }
   }

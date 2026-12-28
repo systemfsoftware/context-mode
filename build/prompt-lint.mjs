@@ -124,18 +124,18 @@ function walk(dir, base = dir) {
 
 async function bundleMode(outArg) {
   const outDir = path.resolve(process.cwd(), outArg);
-  const bundle = path.join(outDir, "server.mjs");
+  const binary = path.join(outDir, "hook");
   const failures = [];
   const fail = (rule, msg) => failures.push(`${rule}: ${msg}`);
-  if (!fs.existsSync(bundle)) {
-    console.error(`FAIL setup: ${bundle} missing; run node build/build.mjs --out ${outArg} first`);
+  if (!fs.existsSync(binary)) {
+    console.error(`FAIL setup: ${binary} missing; run node build/build.mjs --out ${outArg} first`);
     process.exit(1);
   }
   const k = readConstants();
 
-  const a = await legacySession(bundle);
-  const b = await legacySession(bundle);
-  const m = await modernSession(bundle);
+  const a = await legacySession(binary);
+  const b = await legacySession(binary);
+  const m = await modernSession(binary);
 
   const instructions = a.init.instructions;
   const tools = a.list.tools ?? [];
