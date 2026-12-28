@@ -1,0 +1,823 @@
+namespace context_mode_hook
+
+// Port of src/core/index/chunk.ts: block splitting and chunk merging over UTF-8 byte offsets.
+// Chunks are spans of the normalized input; the only cut is the code-point-safe split of a block
+// over the cap, whose remainder starts the next chunk.
+
+pub const MAX_CHUNK_BYTES: i64 = 4096i64
+
+pub struct IndexChunk {
+    pub ord: i64
+    pub text: str
+    pub bytes: i64
+    pub title: str
+}
+
+struct HeadInfo {
+    level: i64
+    text: str
+}
+
+@derive(Copy)
+struct RawChunk {
+    bytes: i64
+    start: u64
+    end: u64
+}
+
+@derive(Copy)
+struct Span {
+    start: u64
+    end: u64
+    heading_idx: i64
+    heading_level: i64
+    fence_char: u8
+    fence_len: u64
+    fence_open_end: u64
+    fence_close_start: i64
+}
+
+@derive(Copy)
+struct BlockState {
+    start: i64
+    end: u64
+    in_table: bool
+    heading_idx: i64
+    heading_level: i64
+    fence_char: u8
+    fence_len: u64
+    fence_open_end: u64
+    fence_close_start: i64
+    cur_fence_char: u8
+    cur_fence_len: u64
+}
+
+struct Blocks {
+    spans: Vec<Span>
+    headings: Vec<str>
+}
+
+fn find_byte_from(s: str, from: u64, needle: u8) -> i64 {
+    let i = from
+    let n = s.len()
+    while i < n {
+        if s.byte(i) == needle {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1i64
+}
+
+fn last_byte_at_or_before(s: str, needle: u8, at: u64) -> i64 {
+    let mut_i = at
+    loop {
+        if s.byte(mut_i) == needle {
+            return mut_i.to_i64()
+        }
+        if mut_i == 0 {
+            break
+        }
+        mut_i -= 1
+    }
+    -1i64
+}
+
+fn js_is_ws(c: u32) -> bool {
+    if c == 0x09u32 || c == 0x0Au32 || c == 0x0Bu32 || c == 0x0Cu32 || c == 0x0Du32 || c == 0x20u32 {
+        return true
+    }
+    if c == 0xA0u32 || c == 0x1680u32 || c == 0x2028u32 || c == 0x2029u32 || c == 0x202Fu32 || c == 0x205Fu32 || c == 0x3000u32 || c == 0xFEFFu32 {
+        return true
+    }
+    c >= 0x2000u32 && c <= 0x200Au32
+}
+
+fn js_trim_start_idx(s: str) -> u64 {
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        if !js_is_ws(d.c) {
+            break
+        }
+        i += d.len
+    }
+    i
+}
+
+fn js_trim_end_idx(s: str) -> u64 {
+    let end = s.len()
+    loop {
+        if end == 0 {
+            break
+        }
+        let mut_i = end - 1
+        while mut_i > 0 && (s.byte(mut_i) & 0xC0u8) == 0x80u8 {
+            mut_i -= 1
+        }
+        let d = std.text.decode_char(s, mut_i)
+        if !js_is_ws(d.c) {
+            break
+        }
+        end = mut_i
+    }
+    end
+}
+
+fn js_trim(s: str) -> str {
+    let a = js_trim_start_idx(s)
+    let b = js_trim_end_idx(s)
+    if b <= a {
+        return s[0..0]
+    }
+    s[a..b]
+}
+
+fn js_trim_start(s: str) -> str {
+    let a = js_trim_start_idx(s)
+    if a >= s.len() {
+        return s[0..0]
+    }
+    s[a..]
+}
+
+fn b_len(s: str) -> u64 {
+    s.len()
+}
+
+fn own_str(v: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(v.len())
+    out.push_str(v)
+    out.to_str() ?? ""
+}
+
+fn normalize_text(text: str) -> str {
+    let lf = std.text.replace(text, "\r\n", "\n")
+    if lf.len() >= 3 && lf.byte(0) == 0xEFu8 && lf.byte(1) == 0xBBu8 && lf.byte(2) == 0xBFu8 {
+        return lf[3..].clone()
+    }
+    lf
+}
+
+fn heading_of(line: str) -> Option<HeadInfo> {
+    let n = line.len()
+    let mut_i: u64 = 0
+    while mut_i < n && mut_i < 4 && line.byte(mut_i) == ' ' {
+        mut_i += 1
+    }
+    if mut_i > 3 {
+        return .None
+    }
+    let mut_level: u64 = 0
+    while mut_i + mut_level < n && line.byte(mut_i + mut_level) == '#' {
+        mut_level += 1
+    }
+    if mut_level < 1 || mut_level > 6 {
+        return .None
+    }
+    let after_idx = mut_i + mut_level
+    if after_idx < n {
+        let a = line.byte(after_idx)
+        if a != ' ' && a != '\t' {
+            return .None
+        }
+    }
+    let mut_text = js_trim(line[after_idx..])
+    let mut_k = mut_text.len()
+    while mut_k > 0 && mut_text.byte(mut_k - 1) == '#' {
+        mut_k -= 1
+    }
+    let final_text: str = if mut_k == 0 {
+        ""
+    } else if mut_k < mut_text.len() {
+        let prev = mut_text.byte(mut_k - 1)
+        if prev == ' ' || prev == '\t' {
+            js_trim(mut_text[0..mut_k])
+        } else {
+            mut_text
+        }
+    } else {
+        mut_text
+    }
+    .Some(HeadInfo { level: mut_level.to_i64(), text: own_str(final_text) })
+}
+
+fn fence_of(line: str) -> (u8, u64) {
+    let t = js_trim_start(line)
+    if !(t.starts_with("```") || t.starts_with("~~~")) {
+        return (0u8, 0u64)
+    }
+    let first = t.byte(0)
+    let n: u64 = 0
+    while n < t.len() && t.byte(n) == first {
+        n += 1
+    }
+    (first, n)
+}
+
+fn closes_fence(line: str, fence_char: u8, fence_len: u64) -> bool {
+    let t = js_trim(line)
+    if t.len() < fence_len {
+        return false
+    }
+    let i: u64 = 0
+    while i < t.len() {
+        if t.byte(i) != fence_char {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn block_add(mut st: BlockState, from: u64, to: u64, table: bool) {
+    if st.start < 0 {
+        st.start = from.to_i64()
+    }
+    st.end = to
+    st.in_table = table
+}
+
+fn block_close(mut out: Vec<Span>, mut st: BlockState) {
+    if st.start >= 0 {
+        out.push(Span {
+            start: st.start.to_u64(),
+            end: st.end,
+            heading_idx: st.heading_idx,
+            heading_level: st.heading_level,
+            fence_char: st.fence_char,
+            fence_len: st.fence_len,
+            fence_open_end: st.fence_open_end,
+            fence_close_start: st.fence_close_start,
+        })
+    }
+    st.start = -1i64
+    st.end = 0u64
+    st.heading_idx = -1i64
+    st.heading_level = 0i64
+    st.fence_char = 0u8
+    st.fence_len = 0u64
+    st.fence_open_end = 0u64
+    st.fence_close_start = -1i64
+}
+
+fn line_blocks(src: str, md: bool) -> Blocks {
+    let out: Vec<Span> = []
+    let headings: Vec<str> = []
+    let st = BlockState {
+        start: -1i64,
+        end: 0u64,
+        in_table: false,
+        heading_idx: -1i64,
+        heading_level: 0i64,
+        fence_char: 0u8,
+        fence_len: 0u64,
+        fence_open_end: 0u64,
+        fence_close_start: -1i64,
+        cur_fence_char: 0u8,
+        cur_fence_len: 0u64,
+    }
+    let n = src.len()
+    let mut_pos: u64 = 0
+    loop {
+        if mut_pos > n {
+            break
+        }
+        let nl = find_byte_from(src, mut_pos, '\n')
+        let eol = if nl < 0 { n } else { nl.to_u64() }
+        let line = src[mut_pos..eol]
+        if st.cur_fence_len > 0 {
+            block_add(mut st, mut_pos, eol, false)
+            if closes_fence(line, st.cur_fence_char, st.cur_fence_len) {
+                st.cur_fence_char = 0u8
+                st.cur_fence_len = 0u64
+                if md && st.fence_len > 0 {
+                    st.fence_close_start = mut_pos.to_i64()
+                    block_close(mut out, mut st)
+                }
+            }
+        } else if line.len() == 0 {
+            block_close(mut out, mut st)
+        } else {
+            let (opener_char, opener_len) = if md { fence_of(line) } else { (0u8, 0u64) }
+            let head: Option<HeadInfo> = if md && opener_len == 0 { heading_of(line) } else { .None }
+            let table = md && opener_len == 0 && head.is_none() && line.contains("|")
+            if md && st.start >= 0 && (table != st.in_table || opener_len > 0 || head.is_some()) {
+                block_close(mut out, mut st)
+            }
+            block_add(mut st, mut_pos, eol, table)
+            st.cur_fence_char = opener_char
+            st.cur_fence_len = opener_len
+            if opener_len > 0 {
+                st.fence_char = opener_char
+                st.fence_len = opener_len
+                st.fence_open_end = eol
+                st.fence_close_start = -1i64
+            }
+            if head is .Some(h) {
+                let hidx = headings.len().to_i64()
+                st.heading_idx = hidx
+                st.heading_level = h.level
+                headings.push(h.text.clone())
+                block_close(mut out, mut st)
+            }
+        }
+        mut_pos = eol + 1
+    }
+    block_close(mut out, mut st)
+    Blocks { spans: out, headings }
+}
+
+pub fn has_md_structure(text: str) -> bool {
+    let n = text.len()
+    let mut_pos: u64 = 0
+    loop {
+        if mut_pos > n {
+            break
+        }
+        let nl = find_byte_from(text, mut_pos, '\n')
+        let eol = if nl < 0 { n } else { nl.to_u64() }
+        let raw_line = text[mut_pos..eol]
+        let cr = find_byte_from(raw_line, 0u64, '\r')
+        let line: str = if cr >= 0 {
+            let ci = cr.to_u64()
+            if ci + 1 < raw_line.len() {
+                // JS replace removes the first CR only: join the two sides.
+                let out = std.bytes.Bytes.with_capacity(raw_line.len() - 1)
+                out.push_bytes(raw_line[0..ci])
+                out.push_bytes(raw_line[ci + 1..])
+                out.to_str() ?? ""
+            } else {
+                raw_line[0..ci].clone()
+            }
+        } else {
+            raw_line.clone()
+        }
+        let (fc, fl) = fence_of(line)
+        if fl > 0 || heading_of(line).is_some() {
+            return true
+        }
+        mut_pos = eol + 1
+    }
+    false
+}
+
+fn cut_point_end(src: str, start: u64, end: u64, cap: u64) -> u64 {
+    let i = start
+    let written: u64 = 0
+    while i < end {
+        let d = std.text.decode_char(src, i)
+        if written + d.len > cap {
+            break
+        }
+        written += d.len
+        i += d.len
+    }
+    i
+}
+
+fn emit_raw(mut out: Vec<RawChunk>, start: u64, end: u64) {
+    out.push(RawChunk { bytes: (end - start).to_i64(), start, end })
+}
+
+fn merge_blocks(src: str, blocks: Vec<Span>, join: bool, cap: u64, line_cut: bool) -> Vec<RawChunk> {
+    let out: Vec<RawChunk> = []
+    let cur_valid: bool = false
+    let cur_start: u64 = 0
+    let cur_end: u64 = 0
+    let cur_bytes: u64 = 0
+    let i: u64 = 0
+    while i < blocks.len() {
+        let b = blocks[i]
+        if cur_valid && !join {
+            emit_raw(mut out, cur_start, cur_end)
+            cur_valid = false
+        }
+        if cur_valid {
+            let add = b.end - cur_end
+            if cur_bytes + add <= cap {
+                cur_end = b.end
+                cur_bytes += add
+                i += 1
+                continue
+            }
+            emit_raw(mut out, cur_start, cur_end)
+            cur_valid = false
+        }
+        let mut_start = b.start
+        let mut_bytes = b.end - b.start
+        while mut_bytes > cap {
+            let cut_end = cut_point_end(src, mut_start, b.end, cap)
+            let cut_written = cut_end - mut_start
+            let nl: i64 = if line_cut {
+                if cut_end > 0 {
+                    last_byte_at_or_before(src, '\n', cut_end - 1)
+                } else {
+                    -1i64
+                }
+            } else {
+                -1i64
+            }
+            if nl >= 0 && nl.to_u64() > mut_start {
+                let nlu = nl.to_u64() + 1
+                let w = nlu - mut_start
+                emit_raw(mut out, mut_start, nlu)
+                mut_start = nlu
+                mut_bytes -= w
+                continue
+            }
+            if line_cut {
+                let eol = find_byte_from(src, mut_start, '\n')
+                let line_end: u64 = if eol < 0 || eol.to_u64() >= b.end {
+                    b.end
+                } else {
+                    eol.to_u64() + 1
+                }
+                let w = line_end - mut_start
+                if w <= MAX_CHUNK_BYTES.to_u64() {
+                    emit_raw(mut out, mut_start, line_end)
+                    mut_start = line_end
+                    mut_bytes -= w
+                    continue
+                }
+                let big_end = cut_point_end(src, mut_start, line_end, MAX_CHUNK_BYTES.to_u64())
+                let big_w = big_end - mut_start
+                emit_raw(mut out, mut_start, big_end)
+                mut_start = big_end
+                mut_bytes -= big_w
+                continue
+            }
+            emit_raw(mut out, mut_start, cut_end)
+            mut_start = cut_end
+            mut_bytes -= cut_written
+        }
+        if mut_start >= b.end {
+            i += 1
+            continue
+        }
+        cur_valid = true
+        cur_start = mut_start
+        cur_end = b.end
+        cur_bytes = mut_bytes
+        i += 1
+    }
+    if cur_valid {
+        emit_raw(mut out, cur_start, cur_end)
+    }
+    out
+}
+
+fn fence_str(c: u8, n: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        out.push_byte(c)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+fn fence_pieces(src: str, b: Span, cap: u64) -> Option<Vec<str>> {
+    let opener = src[b.start..b.fence_open_end]
+    let closer: str = if b.fence_close_start >= 0 {
+        own_str(src[b.fence_close_start.to_u64()..b.end])
+    } else {
+        fence_str(b.fence_char, b.fence_len)
+    }
+    let inner_end: u64 = if b.fence_close_start >= 0 {
+        let cs = b.fence_close_start.to_u64()
+        let min_end = b.fence_open_end + 1
+        if cs > 0 && cs - 1 > min_end { cs - 1 } else { min_end }
+    } else {
+        b.end
+    }
+    let inner_start: u64 = if b.fence_open_end + 1 < inner_end { b.fence_open_end + 1 } else { inner_end }
+    let inner = src[inner_start..inner_end]
+    let opener_bytes = b.fence_open_end - b.start
+    let closer_bytes = closer.len()
+    if cap < opener_bytes + closer_bytes + 2 {
+        return .None
+    }
+    let room = cap - opener_bytes - closer_bytes - 2
+    if room < 16 || inner.len() == 0 {
+        return .None
+    }
+    let blocks = line_blocks(inner, false)
+    let merged = merge_blocks(inner, blocks.spans, true, room, true)
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < merged.len() {
+        let c = merged[i]
+        let piece = "${opener}\n${inner[c.start..c.end]}\n${closer}"
+        out.push(piece)
+        i += 1
+    }
+    .Some(out)
+}
+
+fn push_chunk(mut out: Vec<IndexChunk>, text: str, bytes: i64, title: str) {
+    let ord = out.len().to_i64()
+    out.push(IndexChunk { ord, text: own_str(text), bytes, title: own_str(title) })
+}
+
+fn join_title(stack: Vec<Heading>) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < stack.len() {
+        if i > 0 {
+            out.push(" > ")
+        }
+        out.push(stack[i].text.clone())
+        i += 1
+    }
+    out
+}
+
+struct Heading {
+    level: i64
+    text: str
+}
+
+fn flush_run(src: str, mut run: Vec<Span>, cap: u64, line_cut: bool, title: str, mut out: Vec<IndexChunk>) {
+    if run.len() == 0 {
+        return
+    }
+    let merged = merge_blocks(src, run, true, cap, line_cut)
+    let i: u64 = 0
+    while i < merged.len() {
+        let c = merged[i]
+        push_chunk(mut out, src[c.start..c.end].clone(), c.bytes, title.clone())
+        i += 1
+    }
+    run.clear()
+}
+
+fn md_chunks(src: str, cap: u64, line_cut: bool) -> Vec<IndexChunk> {
+    let out: Vec<IndexChunk> = []
+    let stack: Vec<Heading> = []
+    let title: str = ""
+    let run: Vec<Span> = []
+    let blocks = line_blocks(src, true)
+    let bi: u64 = 0
+    while bi < blocks.spans.len() {
+        let b = blocks.spans[bi]
+        if b.heading_idx >= 0 {
+            flush_run(src, mut run, cap, line_cut, title.clone(), mut out)
+            loop {
+                if stack.len() == 0 {
+                    break
+                }
+                let top = stack[stack.len() - 1].level
+                if top >= b.heading_level {
+                    let _ = try { stack.pop()? } catch { std.NotFound { .. } => Heading { level: 0i64, text: "".clone() } }
+                } else {
+                    break
+                }
+            }
+            let htext = blocks.headings[b.heading_idx.to_u64()].clone()
+            stack.push(Heading { level: b.heading_level, text: htext })
+            let new_title = join_title(stack)
+            let _ = std.mem.replace(mut title, new_title)
+        }
+        if b.fence_len > 0 && (b.end - b.start) > cap {
+            match fence_pieces(src, b, cap) {
+                .Some(pieces) => {
+                    flush_run(src, mut run, cap, line_cut, title.clone(), mut out)
+                    let pi: u64 = 0
+                    while pi < pieces.len() {
+                        let p = pieces[pi].clone()
+                        push_chunk(mut out, p.clone(), p.len().to_i64(), title.clone())
+                        pi += 1
+                    }
+                    bi += 1
+                    continue
+                }
+                .None => {}
+            }
+        }
+        run.push(b)
+        bi += 1
+    }
+    flush_run(src, mut run, cap, line_cut, title.clone(), mut out)
+    out
+}
+
+pub fn chunk_text(text: str, kind: str, max_bytes: i64) -> Vec<IndexChunk> {
+    let src = normalize_text(text)
+    if src.len() == 0 {
+        return []
+    }
+    let mut_cap: i64 = if max_bytes < 4i64 { 4i64 } else if max_bytes > MAX_CHUNK_BYTES { MAX_CHUNK_BYTES } else { max_bytes }
+    let cap = mut_cap.to_u64()
+    let line_cut = cap < MAX_CHUNK_BYTES.to_u64()
+    if kind == "md" {
+        return md_chunks(src, cap, line_cut)
+    }
+    let blocks: Blocks = if kind == "html" {
+        html_blocks(src)
+    } else {
+        line_blocks(src, false)
+    }
+    let merged = merge_blocks(src, blocks.spans, kind != "text", cap, line_cut)
+    let out: Vec<IndexChunk> = []
+    let i: u64 = 0
+    while i < merged.len() {
+        let c = merged[i]
+        push_chunk(mut out, src[c.start..c.end].clone(), c.bytes, "".clone())
+        i += 1
+    }
+    out
+}
+
+// ---- HTML block split (step 2, kind "html") ----
+
+fn html_is_letter(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+fn html_is_name_char(c: u8) -> bool {
+    html_is_letter(c) || (c >= '0' && c <= '9') || c == '-' || c == ':'
+}
+
+fn html_is_space(c: u8) -> bool {
+    c == ' ' || c == '\n' || c == '\t' || c == 0x0Cu8 || c == '\r'
+}
+
+fn html_is_void(name: str) -> bool {
+    let names: [str; 14] = [
+        "area", "base", "br", "col", "embed", "hr", "img", "input",
+        "link", "meta", "param", "source", "track", "wbr",
+    ]
+    for n in names {
+        if n == name {
+            return true
+        }
+    }
+    false
+}
+
+fn html_is_raw(name: str) -> bool {
+    name == "script" || name == "style"
+}
+
+fn html_read_tag(src: str, i: u64) -> Option<(str, bool, bool, u64)> {
+    let n = src.len()
+    let mut_j = i + 1
+    if mut_j >= n {
+        return .None
+    }
+    let close = src.byte(mut_j) == '/'
+    if close {
+        mut_j += 1
+    }
+    if mut_j >= n || !html_is_letter(src.byte(mut_j)) {
+        return .None
+    }
+    let name_start = mut_j
+    while mut_j < n && html_is_name_char(src.byte(mut_j)) {
+        mut_j += 1
+    }
+    let raw_name = src[name_start..mut_j]
+    let name = std.text.lower(raw_name)
+    let mut_quote: u8 = 0u8
+    while mut_j < n {
+        let c = src.byte(mut_j)
+        if mut_quote != 0u8 {
+            if c == mut_quote {
+                mut_quote = 0u8
+            }
+        } else if c == '"' || c == '\'' {
+            mut_quote = c
+        } else if c == '>' {
+            break
+        }
+        mut_j += 1
+    }
+    if mut_j >= n {
+        return .None
+    }
+    let self_close = mut_j > i && src.byte(mut_j - 1) == '/'
+    .Some((name, close, self_close, mut_j + 1u64))
+}
+
+fn html_raw_end(src: str, from: u64, name: str) -> u64 {
+    let n = src.len()
+    let mut_k = find_byte_from(src, from, '<')
+    while mut_k >= 0 {
+        let k = mut_k.to_u64()
+        if k + 1 < n && src.byte(k + 1) == '/' {
+            let after = k + 2 + name.len()
+            if after <= n && src.is_char_boundary(after) && std.text.eq_ignore_ascii_case(src[k + 2..after], name) {
+                let boundary = after >= n || !html_is_name_char(src.byte(after))
+                if boundary {
+                    let gt = find_byte_from(src, after, '>')
+                    return if gt < 0 { n } else { gt.to_u64() + 1 }
+                }
+            }
+        }
+        mut_k = find_byte_from(src, k + 2, '<')
+    }
+    n
+}
+
+fn html_push_trimmed(mut out: Vec<Span>, src: str, start: u64, end: u64) {
+    let mut_s = start
+    let mut_e = end
+    while mut_s < mut_e && html_is_space(src.byte(mut_s)) {
+        mut_s += 1
+    }
+    while mut_e > mut_s && html_is_space(src.byte(mut_e - 1)) {
+        mut_e -= 1
+    }
+    if mut_s < mut_e {
+        out.push(Span {
+            start: mut_s,
+            end: mut_e,
+            heading_idx: -1i64,
+            heading_level: 0i64,
+            fence_char: 0u8,
+            fence_len: 0u64,
+            fence_open_end: 0u64,
+            fence_close_start: -1i64,
+        })
+    }
+}
+
+fn html_blocks(src: str) -> Blocks {
+    let out: Vec<Span> = []
+    let open: Map<str, i64> = Map.new<str, i64>()
+    let depth: i64 = 0
+    let block_start: u64 = 0
+    let n = src.len()
+    let mut_i: u64 = 0
+    while mut_i < n {
+        if src.byte(mut_i) != '<' {
+            mut_i += 1
+            continue
+        }
+        if mut_i + 3 < n && src.byte(mut_i + 1) == '!' && src.byte(mut_i + 2) == '-' && src.byte(mut_i + 3) == '-' {
+            // <!-- ... -->: skip the whole comment, like src.indexOf("-->", i + 4)
+            let mut_p = mut_i + 4
+            let mut_end: i64 = -1
+            while mut_p + 2 < n {
+                if src.byte(mut_p) == '-' && src.byte(mut_p + 1) == '-' && src.byte(mut_p + 2) == '>' {
+                    mut_end = (mut_p + 3).to_i64()
+                    break
+                }
+                mut_p += 1
+            }
+            if mut_end < 0 {
+                mut_i = n
+            } else {
+                mut_i = mut_end.to_u64()
+            }
+            continue
+        }
+        match html_read_tag(src, mut_i) {
+            .None => {
+                mut_i += 1
+                continue
+            }
+            .Some(tag) => {
+                let (name, close, self_close, end) = tag
+                mut_i = end
+                if close {
+                    let cur: i64 = match open.lookup(name) {
+                        .Some(v) => v,
+                        .None => 0i64,
+                    }
+                    if cur == 0 {
+                        continue
+                    }
+                    open.insert(name, cur - 1i64)
+                    depth -= 1i64
+                    if depth == 0 {
+                        html_push_trimmed(mut out, src, block_start, mut_i)
+                        block_start = mut_i
+                    }
+                    continue
+                }
+                if self_close || html_is_void(name) {
+                    continue
+                }
+                if html_is_raw(name) {
+                    mut_i = html_raw_end(src, mut_i, name)
+                    if depth == 0 {
+                        html_push_trimmed(mut out, src, block_start, mut_i)
+                        block_start = mut_i
+                    }
+                    continue
+                }
+                let cur: i64 = match open.lookup(name) {
+                    .Some(v) => v,
+                    .None => 0i64,
+                }
+                open.insert(name, cur + 1i64)
+                depth += 1i64
+            }
+        }
+    }
+    html_push_trimmed(mut out, src, block_start, n)
+    Blocks { spans: out, headings: [] }
+}

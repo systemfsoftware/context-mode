@@ -305,19 +305,9 @@ fn apply_migrations(db: u64, from_version: i64) -> Result<(), StoreError> needs 
     }
 }
 
-fn path_exists(path: str) -> bool needs { std.sys.Fs } {
-    let res: bool = try {
-        let _ = std.sys.Fs.lstat(path.clone())?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    res
-}
-
 fn ensure_dir(dir: str) -> Result<(), StoreError> needs { std.sys.Fs } {
     if dir == "" || dir == "/" || dir == "." { return .Ok(()) }
-    if path_exists(dir) { return .Ok(()) }
+    if pt_exists(dir) { return .Ok(()) }
     let parent: str = try { std.path.parent(dir.clone())? } catch {
         _ => return .Ok(()),
     }
@@ -357,11 +347,11 @@ fn publish_without_link(tmp: str, path: str) -> Result<(), StoreError> needs { s
     let claim = "${path}.publish"
     let started = std.time.wall_ns()
     loop {
-        if path_exists(path) { return .Ok(()) }
+        if pt_exists(path) { return .Ok(()) }
         let claim_res: Result<(), std.sys.IoError> = try { std.sys.Fs.create_dir(claim.clone())? }
         match claim_res {
             .Ok(_) => {
-                if !path_exists(path) {
+                if !pt_exists(path) {
                     let tmp_bytes = std.bytes.of_str(tmp)
                     let path_bytes = std.bytes.of_str(path)
                     let mv = Shim.rename(tmp_bytes.view_of(), path_bytes.view_of())
@@ -425,7 +415,7 @@ fn create_atomically(path: str) -> Result<(), StoreError> needs { Sqlite, std.sy
         remove_quiet(tmp)
         return .Ok(())
     }
-    if path_exists(path) {
+    if pt_exists(path) {
         remove_quiet(tmp)
         return .Ok(())
     }
@@ -453,10 +443,10 @@ pub fn open_store(path: str) -> Result<Shared<Mutex<u64>>, StoreError>
             .Err(e) => return .Err(e),
         }
     }
-    let main_exists = path_exists(path)
+    let main_exists = pt_exists(path)
     if !main_exists {
-        let wal_exists = path_exists("${path}-wal")
-        let shm_exists = path_exists("${path}-shm")
+        let wal_exists = pt_exists("${path}-wal")
+        let shm_exists = pt_exists("${path}-shm")
         if wal_exists || shm_exists {
             return .Err(StoreError { code: ERR_DB_GONE, message: "context.db is missing but its WAL/SHM sibling remains", found: 0i64 })
         }

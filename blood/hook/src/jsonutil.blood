@@ -13,29 +13,23 @@ pub fn quote_json(s: str) -> str {
 }
 
 pub fn raw_field(c: std.json.Cursor, key: str) -> Option<str> {
-    let res: Option<str> = try {
-        match c.get_field(key)? {
-            .None => .None,
-            .Some(v) => {
+    match pt_jc_field(c, key) {
+        .None => .None,
+        .Some(v) => {
+            let res: Option<str> = try {
                 let bytes = v.raw()?
-                let text = std.text.from_utf8_slice(bytes)?
-                .Some(text)
+                .Some(std.text.from_utf8_slice(bytes)?)
+            } catch {
+                std.json.Bad { .. } => .None,
+                std.Malformed { .. } => .None,
             }
+            res
         }
-    } catch {
-        std.json.Bad { .. } => .None,
-        std.Malformed { .. } => .None,
     }
-    res
 }
 
 pub fn str_field(c: std.json.Cursor, key: str) -> Option<str> {
-    let res: Option<str> = try {
-        c.opt_str(key)?
-    } catch {
-        std.json.Bad { .. } => .None,
-    }
-    res
+    pt_jc_str(c, key)
 }
 
 pub fn i64_field(c: std.json.Cursor, key: str) -> Option<i64> {
