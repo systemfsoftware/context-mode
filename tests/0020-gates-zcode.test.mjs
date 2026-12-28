@@ -177,7 +177,7 @@ createInterface({ input: process.stdin }).on("line", (l) => {
     assert.deepEqual(doc.hooks.events.SessionStart, [{ hooks: [{ type: "command", command: cmd, timeoutMs: row.hookTimeoutMs }] }]);
     assert.equal(doc.mcpServers, undefined, "no top-level mcpServers");
     assert.deepEqual(doc.mcp.servers["context-mode"], {
-      type: "stdio", command: NODE, args: [path.join(s.pkgDir, "server.mjs"), "--agent", "zcode"], enabled: true, timeoutMs: EXEC_TIMEOUT_MS,
+      type: "stdio", command: path.join(s.pkgDir, "hook"), args: ["server", "--agent", "zcode", "--node", NODE], enabled: true, timeoutMs: EXEC_TIMEOUT_MS,
     });
     assert.equal(doc.features.mcp, true);
     assert.equal(res.exitCode, 0, JSON.stringify(res.agents.map((a) => [a.id, a.status, a.reason])));
