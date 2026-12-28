@@ -803,9 +803,9 @@ fn idx_readable_from_result(c: std.json.Cursor) -> Option<IdxReadable> {
     idx_readable_from_cursor(c)
 }
 
-/// Run the short-lived TypeScript helper once. The JSON request goes through a temp file so
-/// large HTML inputs do not hit argv limits; the helper prints one JSON object and exits.
-fn idx_helper_call(node: str, request: str, tmp_dir: str, helper_pid: Shared<Mutex<u64>>) -> Option<str> needs { std.sys.Fs, std.sys.Process, ShimSafe } {
+/// Start the short-lived TypeScript helper, sending its request as the first stdin line.
+/// The parent keeps stdin open while the helper runs; closing it ends the helper even on SIGKILL.
+pub fn idx_helper_spawn(node: str, request: str) -> Option<std.sys.IoChild> needs { std.sys.Fs, std.sys.Process } {
     let helper = match binary_sibling("helper.mjs") {
         .Some(p) => p,
         .None => return .None,
@@ -813,16 +813,8 @@ fn idx_helper_call(node: str, request: str, tmp_dir: str, helper_pid: Shared<Mut
     if !pt_exists(helper.clone()) {
         return .None
     }
-    let tmp = "${tmp_dir}/context-mode-helper-${new_uuid()}.json"
-    let tb = std.bytes.of_str(request)
-    let wr: Result<(), std.sys.IoError> = try { std.sys.Fs.write(tmp.clone(), tb)? }
-    match wr {
-        .Ok(_) => {}
-        .Err(_) => return .None,
-    }
     let args = Vec.new<str>()
-    args.push(helper.clone())
-    args.push(tmp.clone())
+    args.push(helper)
     let cmd = std.sys.Command {
         program: node.clone(),
         args,
@@ -833,7 +825,7 @@ fn idx_helper_call(node: str, request: str, tmp_dir: str, helper_pid: Shared<Mut
         timeout_ns: 0,
     }
     let opts = std.sys.SpawnOptions {
-        stdin: .Null,
+        stdin: .Pipe,
         stdout: .Capture,
         stderr: .Inherit,
         own_group: false,
@@ -843,22 +835,26 @@ fn idx_helper_call(node: str, request: str, tmp_dir: str, helper_pid: Shared<Mut
     let spawned: Result<std.sys.IoChild, std.sys.IoError> = try { std.sys.spawn_io(cmd, opts)? }
     let child = match spawned {
         .Ok(c) => c,
+        .Err(_) => return .None,
+    }
+    let line = "${request}\n"
+    let bytes = std.bytes.of_str(line)
+    match (try { child.write_all(bytes.view_of())? }) {
+        .Ok(_) => .Some(child),
         .Err(_) => {
-            let tb0 = std.bytes.of_str(tmp)
-            let _ = ShimSafe.unlink(tb0.view_of())
-            return .None
+            child.abort()
+            .None
         },
     }
-    let pid = child.pid().to_u64()
-    helper_pid.with_mutex({ mut h =>
-        let _ = std.mem.replace(mut h, pid)
-    })
+}
+
+fn idx_helper_collect(move child: std.sys.IoChild) -> str needs { std.sys.Process } {
     let out = std.bytes.Bytes.new()
     let chunk = std.bytes.Bytes.with_capacity(65536)
-    let done = false
-    while !done {
+    let exited = false
+    while !exited {
         chunk.clear()
-        let n = match (try { child.read_stdout_within(mut chunk, 100_000_000u64)? }) {
+        let n = match (try { child.read_stdout_within(mut chunk, 50_000_000u64)? }) {
             .Ok(v) => v,
             .Err(_) => 0u64,
         }
@@ -868,22 +864,39 @@ fn idx_helper_call(node: str, request: str, tmp_dir: str, helper_pid: Shared<Mut
         }
         match (try { child.try_wait()? }) {
             .Ok(.Some(_)) => {
-                done = true
+                exited = true
             },
             _ => {}
         }
     }
-    helper_pid.with_mutex({ mut h =>
-        let _ = std.mem.replace(mut h, 0u64)
-    })
+    // Drain bytes that reached the pipe after the exit was observed.
+    loop {
+        chunk.clear()
+        let n = match (try { child.read_stdout_within(mut chunk, 1_000_000u64)? }) {
+            .Ok(v) => v,
+            .Err(_) => 0u64,
+        }
+        if n == 0u64 {
+            break
+        }
+        out.push_bytes(chunk.view_of()[0u64..n])
+    }
+    child.close_stdin()
     match (try { child.close()? }) {
         .Ok(_) => {}
         .Err(_) => {}
     }
-    let tb2 = std.bytes.of_str(tmp)
-    let _ = ShimSafe.unlink(tb2.view_of())
-    let stdout = out.to_str() ?? ""
-    if stdout == "" { .None } else { .Some(stdout) }
+    out.to_str() ?? ""
+}
+
+fn idx_helper_call(node: str, request: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    match idx_helper_spawn(node, request) {
+        .Some(child) => {
+            let stdout = idx_helper_collect(move child)
+            if stdout == "" { .None } else { .Some(stdout) }
+        },
+        .None => .None,
+    }
 }
 
 fn idx_meta_raw_of(params_raw: str) -> str {
@@ -903,9 +916,7 @@ pub fn idx_ctx_index_content(
     session_id: str,
     node: str,
     store: Shared<Mutex<u64>>,
-    mut store_paths: Vec<str>,
-    tmp_dir: str,
-    helper_pid: Shared<Mutex<u64>>
+    mut store_paths: Vec<str>
 ) -> IndexReply needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ShimSafe } {
     let args_raw = idx_parse_args(params_raw.clone())
     let ab = std.bytes.of_str(args_raw.clone())
@@ -937,7 +948,7 @@ pub fn idx_ctx_index_content(
         }
         let source_opt = pt_jc_str(ac, "source")
         let path_store_paths = idx_clone_strs(store_paths.clone())
-        let reply = idx_ctx_index_path(params_raw, agent.clone(), server_id.clone(), project_res.clone(), session_id.clone(), node, store, mut path_store_paths, path, source_opt, tmp_dir.clone(), helper_pid)
+        let reply = idx_ctx_index_path(params_raw, agent.clone(), server_id.clone(), project_res.clone(), session_id.clone(), node, store, mut path_store_paths, path, source_opt)
         if reply.is_error {
             return idx_journal_toolerr(reply, project_res.clone(), server_id.clone(), session_id.clone(), turn, call_id.clone(), store, idx_clone_strs(store_paths))
         }
@@ -948,7 +959,11 @@ pub fn idx_ctx_index_content(
             .Some(v) => v,
             .None => return idx_error_reply("ctx_index: Invalid input: expected string for url. Correct call: ctx_index({url:\"https://example.com\"})"),
         }
-        return idx_ctx_index_url(params_raw, agent, server_id, project_res, session_id, node, store, mut store_paths, url, tmp_dir, helper_pid)
+        let req = idx_fetch_request(url.clone())
+        return match idx_helper_call(node, req) {
+            .Some(helper_out) => idx_ctx_index_url_finish(params_raw, agent, server_id, project_res, session_id, url, helper_out, store, mut store_paths),
+            .None => idx_ctx_index_url_start_failed(params_raw, agent, server_id, project_res, session_id, store, mut store_paths),
+        }
     }
     let content = match pt_jc_str(ac, "content") {
         .Some(v) => v,
@@ -1009,30 +1024,63 @@ pub fn idx_ctx_index_content(
     IndexReply { text, is_error: false, sandbox_bytes, outside_root: false }
 }
 
-pub fn idx_ctx_index_url(
+pub fn idx_fetch_request(url: str) -> str {
+    "{\"op\":\"fetch\",\"url\":${quote_json(url)},\"timeoutMs\":600000}"
+}
+
+/// Some(url) only for a call that reaches the URL branch with valid arguments; None runs the
+/// normal content/path/error handling in idx_ctx_index_content.
+pub fn idx_ctx_index_url_request(params_raw: str) -> Option<str> {
+    let args_raw = idx_parse_args(params_raw)
+    let ab = std.bytes.of_str(args_raw)
+    let ac = std.json.Cursor.new(ab.view_of())
+    let issues = idx_validate_ctx_args(ac)
+    if issues.len() > 0u64 {
+        return .None
+    }
+    let has_path = pt_jc_has(ac, "path")
+    let has_content = pt_jc_has(ac, "content")
+    let has_url = pt_jc_has(ac, "url")
+    let mut_given: i64 = 0i64
+    if has_path { mut_given = mut_given + 1i64 }
+    if has_content { mut_given = mut_given + 1i64 }
+    if has_url { mut_given = mut_given + 1i64 }
+    if mut_given != 1i64 || !has_url {
+        return .None
+    }
+    pt_jc_str(ac, "url")
+}
+
+pub fn idx_ctx_index_url_start_failed(
     params_raw: str,
     agent: str,
     server_id: str,
     project_res: IdxProjectResult,
     session_id: str,
-    node: str,
     store: Shared<Mutex<u64>>,
-    mut store_paths: Vec<str>,
-    url: str,
-    tmp_dir: str,
-    helper_pid: Shared<Mutex<u64>>
+    mut store_paths: Vec<str>
 ) -> IndexReply needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ShimSafe } {
     let meta_raw = idx_meta_raw_of(params_raw.clone())
     let turn = meta_turn(meta_raw.clone())
     let call_id = meta_call_id(meta_raw.clone(), agent.clone())
-    let req = "{\"op\":\"fetch\",\"url\":${quote_json(url.clone())},\"timeoutMs\":600000}"
-    let helper_out = match idx_helper_call(node, req, tmp_dir, helper_pid) {
-        .Some(v) => v,
-        .None => {
-            let reply = idx_error_reply(idx_err_internal())
-            return idx_journal_toolerr(reply, project_res.clone(), server_id, session_id.clone(), turn, call_id.clone(), store, idx_clone_strs(store_paths))
-        },
-    }
+    let reply = idx_error_reply(idx_err_internal())
+    idx_journal_toolerr(reply, project_res, server_id, session_id, turn, call_id, store, store_paths)
+}
+
+pub fn idx_ctx_index_url_finish(
+    params_raw: str,
+    agent: str,
+    server_id: str,
+    project_res: IdxProjectResult,
+    session_id: str,
+    url: str,
+    helper_out: str,
+    store: Shared<Mutex<u64>>,
+    mut store_paths: Vec<str>
+) -> IndexReply needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ShimSafe } {
+    let meta_raw = idx_meta_raw_of(params_raw.clone())
+    let turn = meta_turn(meta_raw.clone())
+    let call_id = meta_call_id(meta_raw.clone(), agent.clone())
     let hb = std.bytes.of_str(helper_out.clone())
     let hc = std.json.Cursor.new(hb.view_of())
     let ok = match pt_jc_field(hc, "ok") {
@@ -1819,9 +1867,7 @@ pub fn idx_ctx_index_path(
     store: Shared<Mutex<u64>>,
     mut store_paths: Vec<str>,
     path_input: str,
-    source_opt: Option<str>,
-    tmp_dir: str,
-    helper_pid: Shared<Mutex<u64>>
+    source_opt: Option<str>
 ) -> IndexReply needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ShimSafe } {
     let meta_raw = idx_meta_raw_of(params_raw.clone())
     let turn = meta_turn(meta_raw.clone())
@@ -1882,7 +1928,7 @@ pub fn idx_ctx_index_path(
         }
         rb.push_str("]}")
         let req = rb.to_str() ?? ""
-        match idx_helper_call(node, req, tmp_dir, helper_pid) {
+        match idx_helper_call(node, req) {
             .Some(out) => {
                 let hb = std.bytes.of_str(out.clone())
                 let hc = std.json.Cursor.new(hb.view_of())

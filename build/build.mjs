@@ -72,8 +72,8 @@ const BUNDLES = Object.freeze([
 // Short-lived helper the native binary starts for URL fetches and HTML-to-readable text.
 const HELPER_BUNDLE = "helper.mjs";
 const HELPER_ENTRY = [
-  'import { runFetchHelperFile } from "./src/core/sandbox/fetch.ts";',
-  'await runFetchHelperFile(process.argv[2]);',
+  'import { runFetchHelperStdin } from "./src/core/sandbox/fetch.ts";',
+  "await runFetchHelperStdin();",
 ].join("\n");
 async function buildHelper(outDir, define) {
   try {

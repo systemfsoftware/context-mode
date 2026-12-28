@@ -329,9 +329,34 @@ export async function runFetchHelper(req: unknown, write: (value: unknown) => vo
   write({ ok: false, message: "helper: unknown op" });
 }
 
-export async function runFetchHelperFile(requestPath: string): Promise<void> {
-  const req = JSON.parse(readFileSync(requestPath, "utf8") || "{}") as unknown;
-  await runFetchHelper(req, (value) => { process.stdout.write(JSON.stringify(value)); });
+export async function runFetchHelperStdin(): Promise<void> {
+  await new Promise<void>((resolve) => {
+    let buf = "";
+    let started = false;
+    const done = (value: unknown): void => {
+      process.stdout.write(JSON.stringify(value), () => resolve());
+    };
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("end", () => process.exit(0));
+    process.stdin.on("close", () => process.exit(0));
+    process.stdin.on("data", (chunk: string) => {
+      if (started) return;
+      buf += chunk;
+      const nl = buf.indexOf("\n");
+      if (nl < 0) return;
+      started = true;
+      let req: unknown;
+      try {
+        req = JSON.parse(buf.slice(0, nl) || "{}");
+      } catch {
+        done({ ok: false, message: "Internal error. Fix: run ctx_doctor." });
+        return;
+      }
+      runFetchHelper(req, done).catch(() => done({ ok: false, message: "Internal error. Fix: run ctx_doctor." }));
+    });
+    process.stdin.resume();
+  });
+  process.exit(0);
 }
 
 export async function safeFetch(url: string, signal: AbortSignal): Promise<{ body: Buffer; contentType: string; finalUrl: string }> {
