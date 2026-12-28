@@ -145,6 +145,44 @@ test "json shape finds skewed values and applies the byte budget" {
     }
 }
 
+test "json extremes picks highest and lowest numeric row over twenty rows" {
+    provide { Sqlite } {
+        let jb = std.text.Builder.new()
+        jb.push_str("[")
+        let i: u64 = 0u64
+        while i < 20u64 {
+            if i > 0u64 { jb.push_str(",") }
+            let score: i64 = if i == 0u64 { 42i64 } else if i == 11u64 { -5i64 } else if i == 17u64 { 300i64 } else { i.to_i64() }
+            jb.push_str("{\"id\":${std.text.show(i)},\"score\":${std.text.show(score)},\"name\":\"row${std.text.show(i)}\"}")
+            i += 1u64
+        }
+        jb.push_str("]")
+        let doc = jb.finish()
+        let got = json_extremes(doc, "score")?
+        let .Some(sh) = got else { assert false; return }
+        assert sh.direct
+        assert sh.header == "20 objects {id,score,name}, extremes of score:"
+        assert sh.units.len() == 2u64
+        assert sh.units[0u64].pos == 17i64
+        assert sh.units[1u64].pos == 11i64
+        match sh.units[0u64].kind {
+            .JsonExtreme { row_index, key, .. } => {
+                assert row_index == 17i64
+                assert key == "score"
+            },
+            _ => assert false,
+        }
+        match sh.units[1u64].kind {
+            .JsonExtreme { row_index, key, .. } => {
+                assert row_index == 11i64
+                assert key == "score"
+            },
+            _ => assert false,
+        }
+        assert json_extremes(doc, "name")? is .None
+    }
+}
+
 test "line shape finds rare lines and rejects unstructured text" {
     provide { Sqlite } {
         let lb = std.text.Builder.new()

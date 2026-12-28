@@ -65,6 +65,137 @@ test "snippet byte budgets and empty and 5 MB lines" {
     assert cut.contains("alpha")
 }
 
+test "session and worktree scopes exclude the other session and worktree" {
+    provide { Sqlite, std.sys.Host, ShimSafe } {
+        let dir = std.r#test.TempDir.with_prefix("ctx-fts-scope")?.keep()
+        let dbp = std.path.join(dir, "store.db")
+        let store = open_store(dbp)?
+        let c1: Vec<StoreChunk> = [StoreChunk { ord: 0i64, body: "shared alpha one", title: "" }]
+        let c2: Vec<StoreChunk> = [StoreChunk { ord: 0i64, body: "shared alpha two", title: "" }]
+        let c3: Vec<StoreChunk> = [StoreChunk { ord: 0i64, body: "shared alpha three", title: "" }]
+        let c4: Vec<StoreChunk> = [StoreChunk { ord: 0i64, body: "shared alpha four", title: "" }]
+        let id_a = store_index_text(store, "sess/one", "/wt/a", "claude-code", "content", "same.ts", 1000i64, c1)?
+        let id_b = store_index_text(store, "sess/one", "/wt/b", "claude-code", "content", "same.ts", 2000i64, c2)?
+        let id_c = store_index_text(store, "sess/two", "/wt/a", "claude-code", "content", "same.ts", 3000i64, c3)?
+        let id_d = store_index_text(store, "sess/two", "/wt/b", "claude-code", "content", "same.ts", 4000i64, c4)?
+        let qs = fts_query(store, "shared", .Session, "/wt/a", "sess/one", 20, 0, .None, .None)?
+        assert qs.len() == 2u64
+        let i: u64 = 0u64
+        while i < qs.len() {
+            let sid = qs[i].source_id
+            assert sid == id_a || sid == id_b
+            i += 1u64
+        }
+        let qw = fts_query(store, "shared", .Worktree, "/wt/a", "sess/one", 20, 0, .None, .None)?
+        assert qw.len() == 2u64
+        i = 0u64
+        while i < qw.len() {
+            let sid = qw[i].source_id
+            assert sid == id_a || sid == id_c
+            i += 1u64
+        }
+        let qp = fts_query(store, "shared", .Project, "/wt/a", "sess/one", 20, 0, .None, .None)?
+        assert qp.len() == 4u64
+        let ls = fts_list_source(store, "same.ts", .Session, "/wt/a", "sess/one", 10, 0)?
+        assert ls.len() == 2u64
+        i = 0u64
+        while i < ls.len() {
+            let sid = ls[i].source_id
+            assert sid == id_a || sid == id_b
+            i += 1u64
+        }
+        let lw = fts_list_source(store, "same.ts", .Worktree, "/wt/a", "sess/one", 10, 0)?
+        assert lw.len() == 2u64
+        i = 0u64
+        while i < lw.len() {
+            let sid = lw[i].source_id
+            assert sid == id_a || sid == id_c
+            i += 1u64
+        }
+        let lp = fts_list_source(store, "same.ts", .Project, "/wt/a", "sess/one", 10, 0)?
+        assert lp.len() == 4u64
+        let no_mem: Vec<TimelineRow> = []
+        let ts = fts_query_timeline(store, .Session, "/wt/a", "sess/one", 10, .None, .None, no_mem.clone())?
+        assert ts.rows.len() == 2u64
+        i = 0u64
+        while i < ts.rows.len() {
+            let sid = ts.rows[i].source_id ?? -1i64
+            assert sid == id_a || sid == id_b
+            i += 1u64
+        }
+        let tw = fts_query_timeline(store, .Worktree, "/wt/a", "sess/one", 10, .None, .None, no_mem.clone())?
+        assert tw.rows.len() == 2u64
+        i = 0u64
+        while i < tw.rows.len() {
+            let sid = tw.rows[i].source_id ?? -1i64
+            assert sid == id_a || sid == id_c
+            i += 1u64
+        }
+        let tp = fts_query_timeline(store, .Project, "/wt/a", "sess/one", 10, .None, .None, no_mem)?
+        assert tp.rows.len() == 4u64
+        let _unused = id_d
+        close_store(store)
+    }
+}
+
+test "typo fallback corrects an unknown stem to the indexed vocabulary" {
+    provide { Sqlite, std.sys.Host, ShimSafe } {
+        let dir = std.r#test.TempDir.with_prefix("ctx-fts-typo")?.keep()
+        let dbp = std.path.join(dir, "store.db")
+        let store = open_store(dbp)?
+        let chunks: Vec<StoreChunk> = [StoreChunk { ord: 0i64, body: "alpha beta gamma", title: "" }]
+        let sid = store_index_text(store, "sess/one", "/wt/a", "claude-code", "content", "src/a.ts", 1000i64, chunks)?
+        let exact = fts_query(store, "alpha", .Project, "/wt/a", "sess/one", 20, 0, .None, .None)?
+        assert exact.len() == 1u64
+        let corrected = fts_query(store, "alhpa", .Project, "/wt/a", "sess/one", 20, 0, .None, .None)?
+        assert corrected.len() == 1u64
+        assert corrected[0u64].source_id == sid
+        let fixed = fr_typo_terms(store, ["alhpa".clone()])?
+        match fixed {
+            .Some(terms) => {
+                assert terms.len() == 1u64
+                assert terms[0u64] == "\"alpha\"*"
+            },
+            .None => assert false,
+        }
+        close_store(store)
+    }
+}
+
+test "pick source prefers a stored label that is another row's handle" {
+    provide { Sqlite, std.sys.Host, ShimSafe } {
+        let dir = std.r#test.TempDir.with_prefix("ctx-fts-pick")?.keep()
+        let dbp = std.path.join(dir, "store.db")
+        let store = open_store(dbp)?
+        let c1: Vec<StoreChunk> = [StoreChunk { ord: 0i64, body: "normal content", title: "" }]
+        let c2: Vec<StoreChunk> = [StoreChunk { ord: 0i64, body: "label content", title: "" }]
+        let first = store_index_text(store, "sess/one", "/wt/a", "claude-code", "content", "src/normal.ts", 1000i64, c1)?
+        let second = store_index_text(store, "sess/one", "/wt/a", "claude-code", "content", "s1", 2000i64, c2)?
+        assert source_handle(first) == "s1"
+        let w = PickScope { scope: .Project, session_id: "sess/one".clone(), worktree: "/wt/a".clone() }
+        let pick = pick_source(store, "s1", true, w)?
+        assert pick.label == "s1"
+        assert pick.id == .Some(second)
+        assert pick.via == .Label
+        match pick.other {
+            .Some(other) => {
+                assert other.id == first
+                assert other.label == "src/normal.ts"
+            },
+            .None => assert false,
+        }
+        let line = collision_line("s1", pick)
+        match line {
+            .Some(text) => {
+                assert text.contains("used the label s1 (s2)")
+                assert text.contains("handle s1 is src/normal.ts")
+            },
+            .None => assert false,
+        }
+        close_store(store)
+    }
+}
+
 @timeout(ms: 60000)
 test "fts query binds every input as a value and returns the same rows" {
     provide { Sqlite, std.sys.Host, ShimSafe } {

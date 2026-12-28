@@ -157,10 +157,6 @@ fn fr_ids_json(ids: Vec<i64>) -> str {
     b.finish()
 }
 
-fn fr_char_u32(c: u32) -> u32 {
-    c
-}
-
 fn fr_utf16_len(s: str) -> u64 {
     let n = s.len()
     let i: u64 = 0u64
@@ -184,7 +180,8 @@ fn fr_utf16_units(s: str) -> Vec<u32> {
             out.push(0xd800u32 + (v >> 10u32))
             out.push(0xdc00u32 + (v & 0x3ffu32))
         } else {
-            out.push(fr_char_u32(d.c))
+            let c: u32 = d.c
+            out.push(c)
         }
         i += d.len
     }
@@ -936,7 +933,7 @@ pub fn fts_query(
                     source_id: page_source[ri],
                     label: page_label[ri].clone(),
                     ord: page_ord[ri],
-                    snippet: fr_highlight(page_body[ri].clone(), q, FR_SNIPPET_MAX_BYTES),
+                    snippet: highlight(page_body[ri].clone(), q, FR_SNIPPET_MAX_BYTES),
                     score: page[hi].score,
                     full: page[hi].full == 1i64,
                 })
@@ -973,7 +970,7 @@ pub fn fts_list_source(
                 source_id: Sqlite.column_int64(stmt, 0i32),
                 label: fr_col_text(stmt, 1i32),
                 ord: Sqlite.column_int64(stmt, 2i32),
-                snippet: fr_highlight(fr_col_text(stmt, 3i32), "", FR_SNIPPET_MAX_BYTES),
+                snippet: highlight(fr_col_text(stmt, 3i32), "", FR_SNIPPET_MAX_BYTES),
                 score: Sqlite.column_int64(stmt, 4i32).to_f64(),
                 full: false,
             })
@@ -1770,7 +1767,7 @@ pub fn query_units(
         let ri: u64 = 0u64
         while ri < ranked_ids.len() {
             let id = ranked_ids[ri]
-            if fr_unit_in_span(id, los.clone(), his.clone()) {
+            if fr_unit_in_span(id, los, his) {
                 let hit_cache = read_cache.lookup(id)
                 let mut_have: bool = false
                 let mut_u: Option<UnitCandidate> = .None
@@ -1906,7 +1903,7 @@ fn fr_ident_parts(w: str) -> Vec<str> {
     let i: u64 = 0u64
     while i < n {
         let d = std.text.decode_char(w, i)
-        let c = d.c
+        let c: u32 = d.c
         if !fr_is_alnum(c) {
             if mut_cur >= 0i64 {
                 parts.push(w[mut_cur.to_u64()..i].clone())
@@ -1920,7 +1917,7 @@ fn fr_ident_parts(w: str) -> Vec<str> {
                 mut_cur = i.to_i64()
             }
         }
-        mut_prev = fr_char_u32(c)
+        mut_prev = c
         i += d.len
     }
     if mut_cur >= 0i64 {
@@ -2516,10 +2513,6 @@ pub fn highlight(row: str, terms: str, max_bytes: i64) -> str {
     }
     let chosen = if kept.len() > 0u64 { kept } else { words }
     build_snippet(row, snippet_terms(chosen), max_bytes, FR_SNIPPET_CODE_MAX_BYTES)
-}
-
-fn fr_highlight(row: str, terms: str, max_bytes: i64) -> str {
-    highlight(row, terms, max_bytes)
 }
 
 fn fr_byte_to_u16(s: str, target: u64) -> u64 {

@@ -103,32 +103,16 @@ fn sel_core(chunks: Vec<SelectChunk>, intent: str, budget: i64, label: Option<st
         order.push(oi)
         oi += 1u64
     }
-    // insertion sort; comparator: score[b] - score[a] || ord[b] - ord[a]
-    let mut_s: u64 = 1u64
-    while mut_s < order.len() {
-        let cur = order[mut_s]
-        let cur_ord = chunks[cur].ord
-        let cur_sc = scores[cur]
-        let mut_j = mut_s
-        while mut_j > 0u64 {
-            let prev = order[mut_j - 1u64]
-            let prev_ord = chunks[prev].ord
-            let prev_sc = scores[prev]
-            let goes_after = if cur_sc != prev_sc {
-                cur_sc > prev_sc
-            } else {
-                cur_ord > prev_ord
-            }
-            if goes_after {
-                order[mut_j] = prev
-                mut_j -= 1u64
-            } else {
-                break
-            }
+    // score descending, then ord descending; equal entries keep their input order
+    order.sort_by { (a: u64, b: u64) -> std.Ordering => {
+        if scores[a] != scores[b] {
+            return if scores[b] < scores[a] { .Less } else { .Greater }
         }
-        order[mut_j] = cur
-        mut_s += 1u64
-    }
+        if chunks[a].ord != chunks[b].ord {
+            return chunks[b].ord.cmp(chunks[a].ord)
+        }
+        a.cmp(b)
+    } }
     let picked: Vec<u64> = []
     let used: i64 = 0i64
     let skipped: bool = false
@@ -146,29 +130,24 @@ fn sel_core(chunks: Vec<SelectChunk>, intent: str, budget: i64, label: Option<st
         used += cost
         mut_ui += 1u64
     }
-    // reading order ascending by ord
-    let mut_r: u64 = 1u64
-    while mut_r < picked.len() {
-        let cur = picked[mut_r]
-        let cur_ord = chunks[cur].ord
-        let mut_j = mut_r
-        while mut_j > 0u64 {
-            let prev = picked[mut_j - 1u64]
-            if chunks[prev].ord > cur_ord {
-                picked[mut_j] = prev
-                mut_j -= 1u64
-            } else {
-                break
-            }
-        }
-        picked[mut_j] = cur
-        mut_r += 1u64
+    // reading order ascending by ord; equal entries keep the order they were picked
+    let reading_order: Vec<u64> = []
+    let ro: u64 = 0u64
+    while ro < picked.len() {
+        reading_order.push(ro)
+        ro += 1u64
     }
+    reading_order.sort_by { (a: u64, b: u64) -> std.Ordering => {
+        let oa = chunks[picked[a]].ord
+        let ob = chunks[picked[b]].ord
+        if oa != ob { return oa.cmp(ob) }
+        a.cmp(b)
+    } }
     let tb = std.text.Builder.new()
     let pi: u64 = 0u64
-    while pi < picked.len() {
+    while pi < reading_order.len() {
         if pi > 0u64 { tb.push_str(SEL_SEP) }
-        tb.push_str(chunks[picked[pi]].text.clone())
+        tb.push_str(chunks[picked[reading_order[pi]]].text.clone())
         pi += 1u64
     }
     let mline: Option<str> = if skipped { .Some(more_line(intent, label)) } else { .None }
@@ -586,23 +565,11 @@ pub fn fit_row(row: SelJson, skewed: Vec<str>, named: Vec<str>, budget: i64) -> 
     let ordv: Vec<u64> = []
     let oi: u64 = 0u64
     while oi < n { ordv.push(oi); oi += 1u64 }
-    let mut_s: u64 = 1u64
-    while mut_s < ordv.len() {
-        let cur = ordv[mut_s]
-        let cur_t = tiers[cur]
-        let mut_j = mut_s
-        while mut_j > 0u64 {
-            let prev = ordv[mut_j - 1u64]
-            if tiers[prev] > cur_t {
-                ordv[mut_j] = prev
-                mut_j -= 1u64
-            } else {
-                break
-            }
-        }
-        ordv[mut_j] = cur
-        mut_s += 1u64
-    }
+    // ascending tier; equal tiers keep the row's own field order
+    ordv.sort_by { (a: u64, b: u64) -> std.Ordering => {
+        if tiers[a] != tiers[b] { return tiers[a].cmp(tiers[b]) }
+        a.cmp(b)
+    } }
     let chosen: Vec<bool> = []
     let ci: u64 = 0u64
     while ci < n { chosen.push(false); ci += 1u64 }
@@ -697,33 +664,25 @@ fn RareCounts.add(mut c: RareCounts, value: str, row: i64) {
 fn sel_rare_of_skewed(n: i64, counts: RareCounts) -> Vec<i64> {
     let out: Vec<i64> = []
     if counts.entries.len() < 2u64 || counts.entries.len() > SEL_SHAPE_CATEGORICAL_MAX { return out }
+    let es_order: Vec<u64> = []
+    let eo: u64 = 0u64
+    while eo < counts.entries.len() {
+        es_order.push(eo)
+        eo += 1u64
+    }
+    // count descending; equal counts keep the first-seen entry order
+    es_order.sort_by { (a: u64, b: u64) -> std.Ordering => {
+        if counts.entries[a].count != counts.entries[b].count {
+            return counts.entries[b].count.cmp(counts.entries[a].count)
+        }
+        a.cmp(b)
+    } }
     let es: Vec<RareEntry> = []
     let copy_i: u64 = 0u64
-    while copy_i < counts.entries.len() {
-        let e = counts.entries[copy_i]
+    while copy_i < es_order.len() {
+        let e = counts.entries[es_order[copy_i]]
         es.push(RareEntry { value: e.value.clone(), count: e.count, rows: e.rows.slice(0u64, e.rows.len()) })
         copy_i += 1u64
-    }
-    // stable insertion sort by count descending
-    let mut_s: u64 = 1u64
-    while mut_s < es.len() {
-        let cur = es[mut_s].value.clone()
-        let cur_count = es[mut_s].count
-        let cur_rows = es[mut_s].rows.slice(0u64, es[mut_s].rows.len())
-        let mut_j = mut_s
-        while mut_j > 0u64 {
-            if es[mut_j - 1u64].count < cur_count {
-                let pv = es[mut_j - 1u64].value.clone()
-                let pc = es[mut_j - 1u64].count
-                let pr = es[mut_j - 1u64].rows.slice(0u64, es[mut_j - 1u64].rows.len())
-                es[mut_j] = RareEntry { value: pv, count: pc, rows: pr }
-                mut_j -= 1u64
-            } else {
-                break
-            }
-        }
-        es[mut_j] = RareEntry { value: cur, count: cur_count, rows: cur_rows }
-        mut_s += 1u64
     }
     if es.len() <= 3u64 {
         if (es[0u64].count.to_f64()) < SEL_SHAPE_DOMINANT * n.to_f64() { return out }
@@ -1189,32 +1148,16 @@ pub fn shape_digest(text: str, query: str, budget: i64) -> Result<Option<str>, S
         if scores[oi] > 0.0f64 { order.push(oi) }
         oi += 1u64
     }
-    // score desc, pos asc
-    let mut_s: u64 = 1u64
-    while mut_s < order.len() {
-        let cur = order[mut_s]
-        let cur_sc = scores[cur]
-        let cur_pos = sh.units[cur].pos
-        let mut_j = mut_s
-        while mut_j > 0u64 {
-            let prev = order[mut_j - 1u64]
-            let prev_sc = scores[prev]
-            let prev_pos = sh.units[prev].pos
-            let goes_after = if cur_sc != prev_sc {
-                cur_sc > prev_sc
-            } else {
-                cur_pos < prev_pos
-            }
-            if goes_after {
-                order[mut_j] = prev
-                mut_j -= 1u64
-            } else {
-                break
-            }
+    // score desc, pos asc; equal units keep their input order
+    order.sort_by { (a: u64, b: u64) -> std.Ordering => {
+        if scores[a] != scores[b] {
+            return if scores[b] < scores[a] { .Less } else { .Greater }
         }
-        order[mut_j] = cur
-        mut_s += 1u64
-    }
+        if sh.units[a].pos != sh.units[b].pos {
+            return sh.units[a].pos.cmp(sh.units[b].pos)
+        }
+        a.cmp(b)
+    } }
     let picked_pos: Vec<i64> = []
     let picked_text: Vec<str> = []
     let used: i64 = 0i64
@@ -1237,24 +1180,17 @@ pub fn shape_digest(text: str, query: str, budget: i64) -> Result<Option<str>, S
         oi2 += 1u64
     }
     if picked_pos.len() == 0u64 { return .Ok(.None) }
-    let mut_p: u64 = 1u64
-    while mut_p < picked_pos.len() {
-        let cur_p = picked_pos[mut_p]
-        let cur_t = picked_text[mut_p].clone()
-        let mut_j = mut_p
-        while mut_j > 0u64 {
-            if picked_pos[mut_j - 1u64] > cur_p {
-                picked_pos[mut_j] = picked_pos[mut_j - 1u64]
-                picked_text[mut_j] = picked_text[mut_j - 1u64].clone()
-                mut_j -= 1u64
-            } else {
-                break
-            }
-        }
-        picked_pos[mut_j] = cur_p
-        picked_text[mut_j] = cur_t
-        mut_p += 1u64
+    // reading order by pos ascending; equal positions keep the picked order
+    let picked_order: Vec<u64> = []
+    let po: u64 = 0u64
+    while po < picked_pos.len() {
+        picked_order.push(po)
+        po += 1u64
     }
+    picked_order.sort_by { (a: u64, b: u64) -> std.Ordering => {
+        if picked_pos[a] != picked_pos[b] { return picked_pos[a].cmp(picked_pos[b]) }
+        a.cmp(b)
+    } }
     let b = std.text.Builder.new()
     let with_header = used + SEL_SEP_BYTES + idx_utf8_len(sh.header.clone()) <= budget
     if with_header {
@@ -1263,7 +1199,7 @@ pub fn shape_digest(text: str, query: str, budget: i64) -> Result<Option<str>, S
     let pm: u64 = 0u64
     while pm < picked_text.len() {
         if with_header || pm > 0u64 { b.push_str(SEL_SEP) }
-        b.push_str(picked_text[pm].clone())
+        b.push_str(picked_text[picked_order[pm]].clone())
         pm += 1u64
     }
     .Ok(.Some(b.finish()))
