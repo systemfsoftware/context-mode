@@ -1,0 +1,208 @@
+namespace context_mode_hook
+
+fn sp_test_decode(agent: str, raw: str) -> Option<SpDecoded> {
+    let bytes = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    sp_decode(agent, c)
+}
+
+test "native session and prompt decode reads each host wire shape" {
+    let cc = match sp_test_decode("claude-code", "{\"hook_event_name\":\"SessionStart\",\"session_id\":\"s1\",\"cwd\":\"/w\",\"source\":\"compact\"}") {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    assert cc.is_prompt == false
+    assert cc.compact
+    assert cc.session_id == "s1"
+    assert cc.cwd == "/w"
+
+    let prompt = match sp_test_decode("codex", "{\"hook_event_name\":\"UserPromptSubmit\",\"session_id\":7,\"cwd\":\"/w\",\"prompt\":\"hello\"}") {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    assert prompt.is_prompt
+    assert prompt.session_id == "7"
+    assert prompt.prompt == .Some("hello".clone())
+
+    let gem = match sp_test_decode("gemini", "{\"hook_event_name\":\"BeforeAgent\",\"session_id\":\"g\",\"cwd\":\"/w\",\"prompt\":\"go\"}") {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    assert gem.is_prompt
+
+    let vs = match sp_test_decode("vscode", "{\"sessionId\":\"v\",\"cwd\":\"/w\",\"source\":\"new\"}") {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    assert !vs.is_prompt
+    assert vs.session_id == "v"
+
+    let ki = match sp_test_decode("kiro", "{\"hook_event_name\":\"PromptSubmit\",\"session_id\":\"k\",\"cwd\":\"/w\"}") {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    assert ki.is_prompt
+    assert ki.prompt_env
+
+    let pi = match sp_test_decode("pi", "{\"type\":\"session_compact\",\"sessionId\":\"p\",\"cwd\":\"/w\",\"turn\":3}") {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    assert !pi.is_prompt
+    assert pi.compact
+    assert pi.turn == 3.0
+
+    let oc = match sp_test_decode("opencode", "{\"type\":\"prompt\",\"sessionID\":\"o\",\"directory\":\"/w\",\"message\":\"hi\"}") {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    assert oc.is_prompt
+    assert oc.session_id == "o"
+    assert oc.cwd == "/w"
+    assert oc.prompt == .Some("hi".clone())
+
+    assert sp_test_decode("claude-code", "not json") is .None
+    assert sp_test_decode("claude-code", "{\"hook_event_name\":\"BeforeAgent\"}") is .None
+}
+
+test "native session and prompt encoders wrap each host envelope" {
+    let text = "a \"quoted\" line\nnext"
+    let cc = sp_encode("claude-code", false, .Some(text.clone()))
+    assert cc.exit_code == 0u8
+    assert cc.stdout == "{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":\"a \\\"quoted\\\" line\\nnext\"}}"
+    let cc_prompt = sp_encode("codex", true, .Some("x".clone()))
+    assert cc_prompt.stdout == "{\"hookSpecificOutput\":{\"hookEventName\":\"UserPromptSubmit\",\"additionalContext\":\"x\"}}"
+    let gem = sp_encode("gemini", true, .Some("x".clone()))
+    assert gem.stdout == "{\"hookSpecificOutput\":{\"additionalContext\":\"x\"}}"
+    let cop = sp_encode("copilot-cli", false, .Some("x".clone()))
+    assert cop.stdout == "{\"additionalContext\":\"x\"}"
+    let kiro = sp_encode("kiro", true, .Some(text.clone()))
+    assert kiro.stdout == text
+    assert sp_encode("pi", true, .Some("x".clone())).stdout == ""
+    assert sp_encode("pi", false, .Some(text.clone())).stdout == text
+    assert sp_encode("omp", true, .Some("x".clone())).stdout == ""
+    assert sp_encode("omp", false, .Some(text.clone())).stdout == text
+    assert sp_encode("opencode", true, .Some("x".clone())).stdout == ""
+    assert sp_encode("opencode", false, .Some(text.clone())).stdout == text
+    assert sp_encode("claude-code", true, .None).stdout == ""
+}
+
+test "native session and prompt capabilities match the adapter table" {
+    assert sp_has_recall("claude-code")
+    assert sp_has_recall("kiro")
+    assert !sp_has_recall("pi")
+    assert !sp_has_recall("omp")
+    assert !sp_has_recall("opencode")
+    assert sp_compact_delivery("claude-code") == "sessionstart"
+    assert sp_compact_delivery("gemini") == "pending-flag"
+    assert sp_compact_delivery("opencode") == "opencode-cache"
+    assert sp_compact_delivery("pi") == "pi-flag"
+    assert !sp_has_session_start("gemini")
+    assert sp_has_session_start("claude-code")
+}
+
+test "native option echo trims and folds labels and keeps the offering seq" {
+    let hit = match sp_option_echo("  ship IT \n", ["Wait".clone(), "Ship it".clone()], 12.0) {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    assert hit.key == "option"
+    assert hit.body == "A: Ship it\nref: #12"
+    assert sp_option_echo("Ship", ["Ship it".clone()], 1.0) is .None
+    assert sp_option_echo("   ", ["Ship it".clone()], 1.0) is .None
+    let uni = match sp_option_echo("ÉTÉ", ["été".clone()], 4.0) {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    assert uni.body == "A: été\nref: #4"
+}
+
+test "native pending options and compact boundaries reject bad shapes" {
+    let opts = match sp_read_options("{\"seq\":3,\"labels\":[\"A\",5,\"B\"]}") {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    assert opts.seq == 3.0
+    assert opts.labels.len() == 2u64
+    assert opts.labels[0u64] == "A"
+    assert opts.labels[1u64] == "B"
+    assert sp_read_options("{\"labels\":[\"A\"]}") is .None
+    assert sp_read_options("{\"seq\":1,\"labels\":\"A\"}") is .None
+    assert sp_read_options("{\"seq\":1,\"labels\":[\"A\"]} x") is .None
+
+    let (gs, gsrc) = sp_compact_boundary("{\"seq\":5,\"source\":7}")
+    assert gs == 5i64
+    assert gsrc == 7i64
+    let (bs, bsrc) = sp_compact_boundary("1")
+    assert bs == 9007199254740991i64
+    assert bsrc == 9007199254740991i64
+    let (fs, fsrc) = sp_compact_boundary("{\"seq\":1.9,\"source\":\"x\"}")
+    assert fs == 1i64
+    assert fsrc == 9007199254740991i64
+}
+
+test "native hint marker fires once per session and writes the old meta key" {
+    provide { Sqlite, std.sys.Host, ShimSafe } {
+        let dir = std.r#test.TempDir.with_prefix("ctx-sp-hint-")?
+        defer dir.close_quiet()
+        let dbp = std.path.join(dir.path().clone(), "store.db")
+        let store = open_store(dbp)?
+        assert hook_should_hint(store, "s1", "resume-hint")?
+        assert !hook_should_hint(store, "s1", "resume-hint")?
+        assert !hook_should_hint(store, "", "resume-hint")?
+        let val = store_meta_get(store, "hint:s1:resume-hint")?
+        assert val == .Some("1".clone())
+        close_store(store)
+    }
+}
+
+test "native seen spool files use the shared format and drain once" {
+    provide { Sqlite, std.sys.Host, ShimSafe } {
+        let dir = std.r#test.TempDir.with_prefix("ctx-sp-seen-")?
+        defer dir.close_quiet()
+        let config_dir = dir.path().clone()
+        let project_dir = std.path.join(std.path.join(config_dir.clone(), "projects"), "aaaaaaaaaaaaaaaa")
+        std.sys.Fs.make_dir_all(project_dir.clone())?
+        let rec = HookStoreRef {
+            config_dir: config_dir.clone(),
+            project_key: "aaaaaaaaaaaaaaaa".clone(),
+            project_dir: project_dir.clone(),
+            db_path: std.path.join(project_dir.clone(), "context.db"),
+            worktree: "/w".clone(),
+        }
+        let db = open_store(rec.db_path.clone())?
+        store_meta_set(db, "recall_seen:s1", "[1,2]")?
+        let op = SpoolOp.Seen {
+            key: "recall_seen:s1".clone(),
+            add: [SpoolSeenVal.Num { v: 2.0 }, SpoolSeenVal.Num { v: 3.0 }],
+        }
+        hook_spool_write(rec.clone(), op, 1u64)?
+        let pending = std.path.join(project_dir.clone(), "pending")
+        let listed = std.sys.Fs.list(pending.clone())?
+        assert listed.len() == 1u64
+        assert listed[0u64].name.ends_with(".seen.json")
+        let vals = hook_read_seen(rec.clone(), db, "recall_seen:s1")?
+        assert vals.nums.len() == 3u64
+        assert vals.nums[0u64] == 2.0
+        assert vals.nums[1u64] == 3.0
+        assert vals.nums[2u64] == 1.0
+        let busy = hook_drain(rec.clone(), db)
+        assert !busy
+        let after = store_meta_get(db, "recall_seen:s1")?
+        assert after == .Some("[1,2,3]".clone())
+        close_store(db)
+    }
+}
+
+test "native meta take deletes inside its transaction and returns the old value once" {
+    provide { Sqlite, std.sys.Host, ShimSafe } {
+        let dir = std.r#test.TempDir.with_prefix("ctx-sp-take-")?
+        defer dir.close_quiet()
+        let dbp = std.path.join(dir.path().clone(), "store.db")
+        let store = open_store(dbp)?
+        store_meta_set(store, "pending_compact:s1", "1")?
+        assert store_meta_take(store, "pending_compact:s1")? == .Some("1".clone())
+        assert store_meta_take(store, "pending_compact:s1")? == .None
+        close_store(store)
+    }
+}

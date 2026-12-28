@@ -793,7 +793,7 @@ pub fn sp_command_answer(agent: str, ev: HookEvent) -> Answer needs { std.sys.En
         return sp_fault_answer(agent, log_root, "decode".clone(), "Error".clone(), "injected fault at decode".clone(), "hooks: decode failed: injected fault at decode".clone())
     }
     if fault_env == "project" {
-        return sp_fault_answer(agent, log_root, "project".clone(), "Error".clone(), "injected fault at project".clone(), "hooks: project failed: injected fault at project".clone())
+        return sp_fault_answer(agent, log_root, "project".clone(), "Error".clone(), "injected fault at project".clone(), "hooks: no project: ERROR injected fault at project".clone())
     }
     let claude_dir = std.sys.Env.var("CLAUDE_PROJECT_DIR".clone())
     let project = match sp_resolve_project_fault(agent.clone(), ev.session_id.clone(), ev.cwd.clone(), claude_dir, log_root.clone()) {

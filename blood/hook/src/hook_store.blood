@@ -233,9 +233,9 @@ fn hook_shim_error(rc: i32, op: str, path1: str, path2: Option<str>) -> HookStor
     HookStoreError { label: label.clone(), message: "${label}: ${detail}, ${op} ${where_text}", busy: false }
 }
 
-pub fn hook_config_dir() -> Result<str, HookStoreError> needs { std.sys.Env, std.sys.Fs } {
-    let raw = match env_nonempty(DATA_DIR_ENV) {
-        .Some(v) => pt_path_resolve("", v),
+fn hook_config_raw() -> Result<str, HookStoreError> needs { std.sys.Env, std.sys.Fs } {
+    match env_nonempty(DATA_DIR_ENV) {
+        .Some(v) => .Ok(pt_path_resolve("", v)),
         .None => {
             let home = match env_nonempty("HOME") {
                 .Some(v) => v,
@@ -249,12 +249,16 @@ pub fn hook_config_dir() -> Result<str, HookStoreError> needs { std.sys.Env, std
                 },
             }
             if std.path.is_abs(home.clone()) {
-                std.path.join(home, ".context-mode")
+                .Ok(std.path.join(home, ".context-mode"))
             } else {
-                std.path.join(pt_cwd(), std.path.join(home, ".context-mode"))
+                .Ok(std.path.join(pt_cwd(), std.path.join(home, ".context-mode")))
             }
         },
     }
+}
+
+pub fn hook_config_dir() -> Result<str, HookStoreError> needs { std.sys.Env, std.sys.Fs } {
+    let raw = hook_config_raw()?
     let made: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(raw.clone())? }
     match made {
         .Ok(_) => {}
@@ -263,6 +267,17 @@ pub fn hook_config_dir() -> Result<str, HookStoreError> needs { std.sys.Env, std
     match pt_real_existing(raw.clone()) {
         .Some(r) => .Ok(r),
         .None => .Ok(raw),
+    }
+}
+
+pub fn hook_config_dir_existing() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let raw = match hook_config_raw() {
+        .Ok(r) => r,
+        .Err(_) => return .None,
+    }
+    match pt_real_existing(raw.clone()) {
+        .Some(r) => .Some(r),
+        .None => .Some(raw),
     }
 }
 
@@ -1043,6 +1058,41 @@ fn hs_seen_push(mut out: HookSeenVals, add: Vec<SpoolSeenVal>) {
     }
 }
 
+fn hs_seen_has(out: HookSeenVals, v: SpoolSeenVal) -> bool {
+    match v {
+        .Num { v: n } => {
+            let i: u64 = 0u64
+            while i < out.nums.len() {
+                if out.nums[i] == n { return true }
+                i = i + 1u64
+            }
+            false
+        },
+        .Str { v: s } => {
+            let i: u64 = 0u64
+            while i < out.strs.len() {
+                if out.strs[i] == s { return true }
+                i = i + 1u64
+            }
+            false
+        },
+    }
+}
+
+fn hs_seen_push_unique(mut out: HookSeenVals, add: Vec<SpoolSeenVal>) {
+    let i: u64 = 0u64
+    while i < add.len() {
+        let v = add[i].clone()
+        if !hs_seen_has(out.clone(), v.clone()) {
+            match v {
+                .Num { v: n } => out.nums.push(n),
+                .Str { v: s } => out.strs.push(s.clone()),
+            }
+        }
+        i = i + 1u64
+    }
+}
+
 pub fn hook_read_seen(rec: HookStoreRef, db: u64, key: str) -> Result<HookSeenVals, HookStoreError> needs { std.sys.Fs, Sqlite } {
     let out = HookSeenVals { nums: [], strs: [] }
     let dir = std.path.join(rec.project_dir.clone(), SPOOL_DIR_NAME)
@@ -1091,7 +1141,7 @@ pub fn hook_read_seen(rec: HookStoreRef, db: u64, key: str) -> Result<HookSeenVa
         .Ok(v) => v,
         .Err(e) => return .Err(hook_store_error(e)),
     }
-    hs_seen_push(mut out, hs_parse_seen_list(meta))
+    hs_seen_push_unique(mut out, hs_parse_seen_list(meta))
     .Ok(out)
 }
 
@@ -1706,7 +1756,7 @@ fn hook_store_job_answer(agent: str, config_dir: str, ev: HookEvent, mut stores:
             return sp_fault_answer(agent, config_dir, "decode".clone(), "Error".clone(), "injected fault at decode".clone(), "hooks: decode failed: injected fault at decode".clone())
         }
         if mut_fault == "project" {
-            return sp_fault_answer(agent, config_dir, "project".clone(), "Error".clone(), "injected fault at project".clone(), "hooks: project failed: injected fault at project".clone())
+            return sp_fault_answer(agent, config_dir, "project".clone(), "Error".clone(), "injected fault at project".clone(), "hooks: no project: ERROR injected fault at project".clone())
         }
     }
     let project = match hook_resolve_project_env(agent.clone(), ev.session_id.clone(), ev.cwd.clone(), mut_claude) {

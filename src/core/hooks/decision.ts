@@ -2,9 +2,8 @@
 // Pure rules for the `decision` journal row: no DB, no I/O, no regex, no word list. The caller
 // (dispatch.ts) appends the row and indexes its body under DECISION_SOURCE.
 //   Rule 1: PostToolUse of AskUserQuestion with a JSON tool_response.answers -> "Q: <question> → A: <label>".
-//   Rule 2: the user's prompt, trimmed and case-folded, equals one option label -> "A: <label>\nref: #<seq>".
 // Anything else gives no row (fail-safe): a missed tag costs nothing, a wrong tag caused #856.
-import { DECISION_ANSWERS_KEY, DECISION_LABEL_JOIN, DECISION_OPTION_KEY } from "../contracts/constants.ts";
+import { DECISION_ANSWERS_KEY, DECISION_LABEL_JOIN } from "../contracts/constants.ts";
 
 export interface DecisionPart {
   key: string;  // journal key: the question text (rule 1) or DECISION_OPTION_KEY (rule 2)
@@ -88,15 +87,3 @@ export function listOptionLabels(text: string): string[] {
   return text.split("\n").map(lineLabel).filter((l) => l !== "");
 }
 
-function fold(s: string): string {
-  return s.trim().toLowerCase();
-}
-
-/** Rule 2. `refSeq` is the journal seq of the turn that offered the options. Plain string compare. */
-export function optionEchoDecision(prompt: string, labels: readonly string[], refSeq: number): DecisionPart | null {
-  const p = fold(prompt);
-  if (p === "") return null;
-  const label = labels.find((l) => fold(l) === p);
-  if (label === undefined) return null;
-  return { key: DECISION_OPTION_KEY, body: "A: " + label + "\nref: #" + refSeq };
-}
