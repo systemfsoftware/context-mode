@@ -387,9 +387,8 @@ async function main(outDir, sha, version) {
   mkdirSync(outDir, { recursive: true });
   // D-M5-arch-5: the one define; a dev/test build sets none, so BUNDLE_SHA stays undefined.
   const define = sha === undefined ? {} : { [BUNDLE_SHA_DEFINE]: JSON.stringify(sha) };
-  // D-M5-P2-5: a full build deletes only the _generated.ts it wrote; one that --generated-only
-  // wrote before it (gate v2-unit, parallel test files) stays.
-  const keep = existsSync(GENERATED);
+  // D-M5-P2-5: _generated.ts stays after a full build (git-ignored, not shipped in outDir), so the
+  // unit tests resolve src/prompt/_generated.ts without a second --generated-only command.
   const keepBlood = existsSync(PROMPT_GEN);
   try {
     await writeGeneratedPrompt();
@@ -412,7 +411,6 @@ async function main(outDir, sha, version) {
     writeHashes(outDir); // §2.2 step 8: last, so SHA256SUMS covers the full tree
     assertOutTree(outDir); // read-only check of the finished tree (ADR-0019 D1)
   } finally {
-    if (!keep) rmSync(GENERATED, { force: true });
     if (!keepBlood) rmSync(PROMPT_GEN, { force: true });
   }
 }
