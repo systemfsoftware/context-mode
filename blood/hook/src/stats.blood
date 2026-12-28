@@ -1148,63 +1148,35 @@ fn st_read_facts(store: u64, session_id: str, agent: str) -> Result<STFacts, Sto
     if tfrc != 0i32 { return .Err(sqlite_error(store, tfrc)) }
 
     let kinds: Map<str, STKindCounts> = Map.new()
-    let kinds_sql = "SELECT kind, COALESCE(SUM(session_id = ?1), 0) AS s, COUNT(*) AS p FROM events WHERE kind <> 'cost' AND (tool IS NULL OR tool <> 'ctx_stats') GROUP BY kind"
-    let kstmt = db_prepare(store, kinds_sql)?
-    match bind_text_checked(store, kstmt, 1i32, session_id.clone()) {
+    let summary_sql = "SELECT COUNT(DISTINCT CASE WHEN ${ST_CALLS} THEN session_id END) AS sessions, COUNT(DISTINCT CASE WHEN ${ST_CALLS} THEN agent END) AS agents, COUNT(DISTINCT CASE WHEN ${ST_CALLS} THEN created_at / ${STATS_PER_DAY} END) AS days, COALESCE(MAX(CASE WHEN ${ST_CALLS} THEN created_at END), 0) AS last, COALESCE(SUM(CASE WHEN ${ST_CALLS} AND ${ST_HOST} AND returned_bytes < sandbox_bytes THEN 1 ELSE 0 END), 0) AS replaced, COALESCE(MAX(CASE WHEN session_id = ?1 AND kind <> 'cost' THEN created_at END), 0) AS max_span, COALESCE(MIN(CASE WHEN session_id = ?1 AND kind <> 'cost' THEN created_at END), 0) AS min_span, COALESCE(SUM(CASE WHEN kind = 'index' AND (tool IS NULL OR tool <> 'ctx_stats') AND session_id = ?1 THEN 1 ELSE 0 END), 0) AS ks0, COALESCE(SUM(CASE WHEN kind = 'index' AND (tool IS NULL OR tool <> 'ctx_stats') THEN 1 ELSE 0 END), 0) AS kp0, COALESCE(SUM(CASE WHEN kind = 'edit' AND (tool IS NULL OR tool <> 'ctx_stats') AND session_id = ?1 THEN 1 ELSE 0 END), 0) AS ks1, COALESCE(SUM(CASE WHEN kind = 'edit' AND (tool IS NULL OR tool <> 'ctx_stats') THEN 1 ELSE 0 END), 0) AS kp1, COALESCE(SUM(CASE WHEN kind = 'toolerr' AND (tool IS NULL OR tool <> 'ctx_stats') AND session_id = ?1 THEN 1 ELSE 0 END), 0) AS ks2, COALESCE(SUM(CASE WHEN kind = 'toolerr' AND (tool IS NULL OR tool <> 'ctx_stats') THEN 1 ELSE 0 END), 0) AS kp2, COALESCE(SUM(CASE WHEN kind = 'decision' AND (tool IS NULL OR tool <> 'ctx_stats') AND session_id = ?1 THEN 1 ELSE 0 END), 0) AS ks3, COALESCE(SUM(CASE WHEN kind = 'decision' AND (tool IS NULL OR tool <> 'ctx_stats') THEN 1 ELSE 0 END), 0) AS kp3, COALESCE(SUM(CASE WHEN kind = 'cmd' AND (tool IS NULL OR tool <> 'ctx_stats') AND session_id = ?1 THEN 1 ELSE 0 END), 0) AS ks4, COALESCE(SUM(CASE WHEN kind = 'cmd' AND (tool IS NULL OR tool <> 'ctx_stats') THEN 1 ELSE 0 END), 0) AS kp4, COALESCE(SUM(CASE WHEN kind = 'prompt' AND (tool IS NULL OR tool <> 'ctx_stats') AND session_id = ?1 THEN 1 ELSE 0 END), 0) AS ks5, COALESCE(SUM(CASE WHEN kind = 'prompt' AND (tool IS NULL OR tool <> 'ctx_stats') THEN 1 ELSE 0 END), 0) AS kp5 FROM events"
+    let smstmt = db_prepare(store, summary_sql)?
+    match bind_text_checked(store, smstmt, 1i32, session_id.clone()) {
         .Ok(_) => {}
         .Err(e) => {
-            stmt_finalize(kstmt)
+            stmt_finalize(smstmt)
             return .Err(e)
         }
     }
-    loop {
-        let rc = Sqlite.step(kstmt)
-        if rc == SQLITE_ROW {
-            let kind = st_col_text(kstmt, 0i32)
-            kinds.insert(kind, STKindCounts { session: st_col_f64(kstmt, 1i32), project: st_col_f64(kstmt, 2i32) })
-        } else if rc == SQLITE_DONE {
-            break
-        } else {
-            let err = sqlite_error(store, rc)
-            stmt_finalize(kstmt)
-            return .Err(err)
-        }
-    }
-    let kfrc = Sqlite.finalize(kstmt)
-    if kfrc != 0i32 { return .Err(sqlite_error(store, kfrc)) }
-
-    let meta_sql = "SELECT COUNT(DISTINCT session_id) AS sessions, COUNT(DISTINCT agent) AS agents, COUNT(DISTINCT created_at / ${STATS_PER_DAY}) AS days FROM events WHERE ${ST_CALLS}"
-    let mstmt = db_prepare(store, meta_sql)?
-    let mrc = Sqlite.step(mstmt)
-    if mrc != SQLITE_ROW {
-        let err = sqlite_error(store, mrc)
-        stmt_finalize(mstmt)
+    let smrc = Sqlite.step(smstmt)
+    if smrc != SQLITE_ROW {
+        let err = sqlite_error(store, smrc)
+        stmt_finalize(smstmt)
         return .Err(err)
     }
-    let sessions = st_col_f64(mstmt, 0i32)
-    let agents = st_col_f64(mstmt, 1i32)
-    let days = st_col_f64(mstmt, 2i32)
-    let mfrc = Sqlite.finalize(mstmt)
-    if mfrc != 0i32 { return .Err(sqlite_error(store, mfrc)) }
-
-    let span_sql = "SELECT COALESCE(MAX(created_at) - MIN(created_at), 0) AS span FROM events WHERE session_id = ?1 AND kind <> 'cost'"
-    let sstmt = db_prepare(store, span_sql)?
-    match bind_text_checked(store, sstmt, 1i32, session_id.clone()) {
-        .Ok(_) => {}
-        .Err(e) => {
-            stmt_finalize(sstmt)
-            return .Err(e)
-        }
-    }
-    let src_rc = Sqlite.step(sstmt)
-    if src_rc != SQLITE_ROW {
-        let err = sqlite_error(store, src_rc)
-        stmt_finalize(sstmt)
-        return .Err(err)
-    }
-    let span = st_col_f64(sstmt, 0i32)
-    let sfrc = Sqlite.finalize(sstmt)
-    if sfrc != 0i32 { return .Err(sqlite_error(store, sfrc)) }
+    let sessions = st_col_f64(smstmt, 0i32)
+    let agents = st_col_f64(smstmt, 1i32)
+    let days = st_col_f64(smstmt, 2i32)
+    let events_last = st_col_f64(smstmt, 3i32)
+    let replaced = st_col_f64(smstmt, 4i32)
+    let span = st_col_f64(smstmt, 5i32) - st_col_f64(smstmt, 6i32)
+    kinds.insert("index".clone(), STKindCounts { session: st_col_f64(smstmt, 7i32), project: st_col_f64(smstmt, 8i32) })
+    kinds.insert("edit".clone(), STKindCounts { session: st_col_f64(smstmt, 9i32), project: st_col_f64(smstmt, 10i32) })
+    kinds.insert("toolerr".clone(), STKindCounts { session: st_col_f64(smstmt, 11i32), project: st_col_f64(smstmt, 12i32) })
+    kinds.insert("decision".clone(), STKindCounts { session: st_col_f64(smstmt, 13i32), project: st_col_f64(smstmt, 14i32) })
+    kinds.insert("cmd".clone(), STKindCounts { session: st_col_f64(smstmt, 15i32), project: st_col_f64(smstmt, 16i32) })
+    kinds.insert("prompt".clone(), STKindCounts { session: st_col_f64(smstmt, 17i32), project: st_col_f64(smstmt, 18i32) })
+    let smfrc = Sqlite.finalize(smstmt)
+    if smfrc != 0i32 { return .Err(sqlite_error(store, smfrc)) }
 
     let sources_sql = "SELECT COUNT(*) AS n, COALESCE(SUM(chunk_count), 0) AS chunks, COALESCE(SUM(bytes_total), 0) AS bytes FROM sources"
     let sostmt = db_prepare(store, sources_sql)?
@@ -1245,17 +1217,6 @@ fn st_read_facts(store: u64, session_id: str, agent: str) -> Result<STFacts, Sto
     let rfrc2 = Sqlite.finalize(rst)
     if rfrc2 != 0i32 { return .Err(sqlite_error(store, rfrc2)) }
 
-    let last_sql = "SELECT COALESCE(MAX(created_at), 0) AS last FROM events WHERE ${ST_CALLS}"
-    let lst = db_prepare(store, last_sql)?
-    let lrc = Sqlite.step(lst)
-    if lrc != SQLITE_ROW {
-        let err = sqlite_error(store, lrc)
-        stmt_finalize(lst)
-        return .Err(err)
-    }
-    let events_last = st_col_f64(lst, 0i32)
-    let lfrc = Sqlite.finalize(lst)
-    if lfrc != 0i32 { return .Err(sqlite_error(store, lfrc)) }
     let last_ms = if events_last > runs_last { events_last } else { runs_last }
 
     let page_sql = "PRAGMA page_count"
@@ -1302,17 +1263,6 @@ fn st_read_facts(store: u64, session_id: str, agent: str) -> Result<STFacts, Sto
     let topfrc = Sqlite.finalize(topst)
     if topfrc != 0i32 { return .Err(sqlite_error(store, topfrc)) }
 
-    let rep_sql = "SELECT COUNT(*) AS n FROM events WHERE ${ST_CALLS} AND ${ST_HOST} AND returned_bytes < sandbox_bytes"
-    let repst = db_prepare(store, rep_sql)?
-    let reprc = Sqlite.step(repst)
-    if reprc != SQLITE_ROW {
-        let err = sqlite_error(store, reprc)
-        stmt_finalize(repst)
-        return .Err(err)
-    }
-    let replaced = st_col_f64(repst, 0i32)
-    let repfrc = Sqlite.finalize(repst)
-    if repfrc != 0i32 { return .Err(sqlite_error(store, repfrc)) }
 
     let week = st_read_week(store, last_ms)?
 
