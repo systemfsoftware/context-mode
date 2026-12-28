@@ -944,11 +944,201 @@ fn db_exec_int(db: u64, sql: str, value: i64) -> Result<i64, StoreError> needs {
     .Ok(changes)
 }
 
+fn db_exec_int_int(db: u64, sql: str, first: i64, second: i64) -> Result<i64, StoreError> needs { Sqlite } {
+    let stmt = db_prepare(db, sql)?
+    let b1 = Sqlite.bind_int64(stmt, 1i32, first)
+    if b1 != 0i32 {
+        let err = sqlite_error(db, b1)
+        stmt_finalize(stmt)
+        return .Err(err)
+    }
+    let b2 = Sqlite.bind_int64(stmt, 2i32, second)
+    if b2 != 0i32 {
+        let err = sqlite_error(db, b2)
+        stmt_finalize(stmt)
+        return .Err(err)
+    }
+    let rc = Sqlite.step(stmt)
+    if rc != SQLITE_DONE && rc != SQLITE_ROW {
+        let err = sqlite_error(db, rc)
+        stmt_finalize(stmt)
+        return .Err(err)
+    }
+    let changes = Sqlite.changes(db)
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(db, frc)) }
+    .Ok(changes)
+}
+
+fn db_exec_text_int(db: u64, sql: str, text: str, second: i64) -> Result<i64, StoreError> needs { Sqlite } {
+    let stmt = db_prepare(db, sql)?
+    match bind_text_checked(db, stmt, 1i32, text) {
+        .Ok(_) => {}
+        .Err(e) => {
+            stmt_finalize(stmt)
+            return .Err(e)
+        }
+    }
+    let b2 = Sqlite.bind_int64(stmt, 2i32, second)
+    if b2 != 0i32 {
+        let err = sqlite_error(db, b2)
+        stmt_finalize(stmt)
+        return .Err(err)
+    }
+    let rc = Sqlite.step(stmt)
+    if rc != SQLITE_DONE && rc != SQLITE_ROW {
+        let err = sqlite_error(db, rc)
+        stmt_finalize(stmt)
+        return .Err(err)
+    }
+    let changes = Sqlite.changes(db)
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(db, frc)) }
+    .Ok(changes)
+}
+
+/// The chunks a delete reaches: one source by id, every source with one label, or all of them.
+pub enum StoreChunkScope {
+    All,
+    SourceId { id: i64 },
+    Label { label: str },
+}
+
+fn db_exec_changes(db: u64, sql: str) -> Result<i64, StoreError> needs { Sqlite } {
+    match db_exec(db, sql) {
+        .Ok(_) => .Ok(Sqlite.changes(db)),
+        .Err(e) => .Err(e),
+    }
+}
+
+fn db_exec_text_changes(db: u64, sql: str, text: str) -> Result<i64, StoreError> needs { Sqlite } {
+    let stmt = db_prepare(db, sql)?
+    match bind_text_checked(db, stmt, 1i32, text) {
+        .Ok(_) => {}
+        .Err(e) => {
+            stmt_finalize(stmt)
+            return .Err(e)
+        }
+    }
+    let rc = Sqlite.step(stmt)
+    if rc != SQLITE_DONE {
+        let err = sqlite_error(db, rc)
+        stmt_finalize(stmt)
+        return .Err(err)
+    }
+    let changes = Sqlite.changes(db)
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(db, frc)) }
+    .Ok(changes)
+}
+
+/// The one place chunk text leaves the store: porter rows, trigram rows and line units go together
+/// (D-SEARCH-4). Source rows stay with the caller. Returns the chunk rows deleted.
+pub fn store_delete_chunk_rows(store: u64, scope: StoreChunkScope) -> Result<i64, StoreError> needs { Sqlite } {
+    match scope {
+        .All => {
+            let _ = db_exec(store, "INSERT INTO chunks_tri(chunks_tri) VALUES ('delete-all')")?
+            let _ = db_exec(store, "DELETE FROM line_units")?
+            let _ = db_exec(store, "UPDATE sources SET unit_lo = NULL, unit_hi = NULL WHERE unit_lo IS NOT NULL")?
+            db_exec_changes(store, "DELETE FROM chunks")
+        },
+        .SourceId { id } => {
+            let _ = db_exec_int(store, "INSERT INTO chunks_tri(chunks_tri, rowid, body, title) SELECT 'delete', rowid, body, title FROM chunks WHERE source_id = ?1", id)?
+            let _ = db_exec_int(store, "DELETE FROM line_units WHERE source_id = ?1", id)?
+            let _ = db_exec_int(store, "UPDATE sources SET unit_lo = NULL, unit_hi = NULL WHERE id = ?1", id)?
+            db_exec_int(store, "DELETE FROM chunks WHERE source_id = ?1", id)
+        },
+        .Label { label } => {
+            let _ = db_exec_text_changes(store, "INSERT INTO chunks_tri(chunks_tri, rowid, body, title) SELECT 'delete', rowid, body, title FROM chunks WHERE source_id IN (SELECT id FROM sources WHERE label = ?1)", label.clone())?
+            let _ = db_exec_text_changes(store, "DELETE FROM line_units WHERE source_id IN (SELECT id FROM sources WHERE label = ?1)", label.clone())?
+            let _ = db_exec_text_changes(store, "UPDATE sources SET unit_lo = NULL, unit_hi = NULL WHERE label = ?1", label.clone())?
+            db_exec_text_changes(store, "DELETE FROM chunks WHERE source_id IN (SELECT id FROM sources WHERE label = ?1)", label)
+        },
+    }
+}
+
+/// One source's chunks leave both tables (porter and trigram). Returns the chunk rows deleted.
+pub fn store_delete_source_chunks(store: u64, source_id: i64) -> Result<i64, StoreError> needs { Sqlite } {
+    store_delete_chunk_rows(store, StoreChunkScope.SourceId { id: source_id })
+}
+
+pub fn store_delete_events_session(store: u64, session_id: str) -> Result<i64, StoreError> needs { Sqlite } {
+    db_exec_text_changes(store, "DELETE FROM events WHERE session_id = ?1", session_id)
+}
+
+pub fn store_delete_all_events(store: u64) -> Result<i64, StoreError> needs { Sqlite } {
+    db_exec_changes(store, "DELETE FROM events")
+}
+
+pub fn store_delete_all_sources(store: u64) -> Result<i64, StoreError> needs { Sqlite } {
+    db_exec_changes(store, "DELETE FROM sources")
+}
+
+pub fn store_delete_sources_label(store: u64, label: str) -> Result<i64, StoreError> needs { Sqlite } {
+    db_exec_text_changes(store, "DELETE FROM sources WHERE label = ?1", label)
+}
+
+/// One bounded delete step over chunk rows of a scope, removing their chunks_tri rows first.
+/// Returns the number of chunk rows deleted (0 means the scope has no chunks left).
+pub fn store_delete_chunks_batch(store: u64, scope: StoreChunkScope, limit: i64) -> Result<i64, StoreError> needs { Sqlite } {
+    if limit <= 0i64 { return .Ok(0i64) }
+    match scope {
+        .All => {
+            let _ = db_exec_int(store, "INSERT INTO chunks_tri(chunks_tri, rowid, body, title) SELECT 'delete', rowid, body, title FROM chunks ORDER BY rowid LIMIT ?1", limit)?
+            db_exec_int(store, "DELETE FROM chunks WHERE rowid IN (SELECT rowid FROM chunks ORDER BY rowid LIMIT ?1)", limit)
+        },
+        .SourceId { id } => {
+            let _ = db_exec_int_int(store, "INSERT INTO chunks_tri(chunks_tri, rowid, body, title) SELECT 'delete', rowid, body, title FROM chunks WHERE source_id = ?1 ORDER BY rowid LIMIT ?2", id, limit)?
+            db_exec_int_int(store, "DELETE FROM chunks WHERE rowid IN (SELECT rowid FROM chunks WHERE source_id = ?1 ORDER BY rowid LIMIT ?2)", id, limit)
+        },
+        .Label { label } => {
+            let _ = db_exec_text_int(store, "INSERT INTO chunks_tri(chunks_tri, rowid, body, title) SELECT 'delete', rowid, body, title FROM chunks WHERE source_id IN (SELECT id FROM sources WHERE label = ?1) ORDER BY rowid LIMIT ?2", label.clone(), limit)?
+            db_exec_text_int(store, "DELETE FROM chunks WHERE rowid IN (SELECT rowid FROM chunks WHERE source_id IN (SELECT id FROM sources WHERE label = ?1) ORDER BY rowid LIMIT ?2)", label, limit)
+        },
+    }
+}
+
+/// One bounded delete step over line_units rows of a scope.
+pub fn store_delete_line_units_batch(store: u64, scope: StoreChunkScope, limit: i64) -> Result<i64, StoreError> needs { Sqlite } {
+    if limit <= 0i64 { return .Ok(0i64) }
+    match scope {
+        .All => db_exec_int(store, "DELETE FROM line_units WHERE rowid IN (SELECT rowid FROM line_units ORDER BY rowid LIMIT ?1)", limit),
+        .SourceId { id } => db_exec_int_int(store, "DELETE FROM line_units WHERE rowid IN (SELECT rowid FROM line_units WHERE source_id = ?1 ORDER BY rowid LIMIT ?2)", id, limit),
+        .Label { label } => db_exec_text_int(store, "DELETE FROM line_units WHERE rowid IN (SELECT rowid FROM line_units WHERE source_id IN (SELECT id FROM sources WHERE label = ?1) ORDER BY rowid LIMIT ?2)", label, limit),
+    }
+}
+
+/// One bounded step clearing the unit span columns of sources in a scope.
+pub fn store_clear_unit_spans_batch(store: u64, scope: StoreChunkScope, limit: i64) -> Result<i64, StoreError> needs { Sqlite } {
+    if limit <= 0i64 { return .Ok(0i64) }
+    match scope {
+        .All => db_exec_int(store, "UPDATE sources SET unit_lo = NULL, unit_hi = NULL WHERE rowid IN (SELECT rowid FROM sources WHERE unit_lo IS NOT NULL OR unit_hi IS NOT NULL ORDER BY rowid LIMIT ?1)", limit),
+        .SourceId { id } => db_exec_int_int(store, "UPDATE sources SET unit_lo = NULL, unit_hi = NULL WHERE rowid IN (SELECT rowid FROM sources WHERE (unit_lo IS NOT NULL OR unit_hi IS NOT NULL) AND id = ?1 ORDER BY rowid LIMIT ?2)", id, limit),
+        .Label { label } => db_exec_text_int(store, "UPDATE sources SET unit_lo = NULL, unit_hi = NULL WHERE rowid IN (SELECT rowid FROM sources WHERE (unit_lo IS NOT NULL OR unit_hi IS NOT NULL) AND label = ?1 ORDER BY rowid LIMIT ?2)", label, limit),
+    }
+}
+
+pub fn store_delete_events_session_batch(store: u64, session_id: str, limit: i64) -> Result<i64, StoreError> needs { Sqlite } {
+    if limit <= 0i64 { return .Ok(0i64) }
+    db_exec_text_int(store, "DELETE FROM events WHERE seq IN (SELECT seq FROM events WHERE session_id = ?1 ORDER BY seq LIMIT ?2)", session_id, limit)
+}
+
+pub fn store_delete_all_events_batch(store: u64, limit: i64) -> Result<i64, StoreError> needs { Sqlite } {
+    if limit <= 0i64 { return .Ok(0i64) }
+    db_exec_int(store, "DELETE FROM events WHERE seq IN (SELECT seq FROM events ORDER BY seq LIMIT ?1)", limit)
+}
+
+pub fn store_delete_sources_batch(store: u64, scope: StoreChunkScope, limit: i64) -> Result<i64, StoreError> needs { Sqlite } {
+    if limit <= 0i64 { return .Ok(0i64) }
+    match scope {
+        .All => db_exec_int(store, "DELETE FROM sources WHERE id IN (SELECT id FROM sources ORDER BY id LIMIT ?1)", limit),
+        .SourceId { id } => db_exec_int_int(store, "DELETE FROM sources WHERE id IN (SELECT id FROM sources WHERE id = ?1 ORDER BY id LIMIT ?2)", id, limit),
+        .Label { label } => db_exec_text_int(store, "DELETE FROM sources WHERE id IN (SELECT id FROM sources WHERE label = ?1 ORDER BY id LIMIT ?2)", label, limit),
+    }
+}
+
 fn cleanup_delete_source(db: u64, id: i64) -> Result<(), StoreError> needs { Sqlite } {
-    let _ = db_exec_int(db, "INSERT INTO chunks_tri(chunks_tri, rowid, body, title) SELECT 'delete', rowid, body, title FROM chunks WHERE source_id = ?1", id)?
-    let _ = db_exec_int(db, "DELETE FROM line_units WHERE source_id = ?1", id)?
-    let _ = db_exec_int(db, "UPDATE sources SET unit_lo = NULL, unit_hi = NULL WHERE id = ?1", id)?
-    let _ = db_exec_int(db, "DELETE FROM chunks WHERE source_id = ?1", id)?
+    let _ = store_delete_chunk_rows(db, StoreChunkScope.SourceId { id })?;
     let _ = db_exec_int(db, "DELETE FROM sources WHERE id = ?1", id)?
     .Ok(())
 }
@@ -1255,16 +1445,45 @@ pub fn store_busy_timeout(store: u64, ms: i32) -> Result<(), StoreError> needs {
     if rc == 0i32 { .Ok(()) } else { .Err(sqlite_error(store, rc)) }
 }
 
+const STORE_NESTED_SAVEPOINT: str = "ctx_nested_tx"
+
 pub fn store_tx_begin(store: u64) -> Result<(), StoreError> needs { Sqlite } {
-    db_exec(store, "BEGIN IMMEDIATE")
+    match db_exec(store, "BEGIN IMMEDIATE") {
+        .Ok(_) => .Ok(()),
+        .Err(e) => {
+            if e.kind is .Sqlite && e.code == 1i64 && e.message.contains("within a transaction") {
+                db_exec(store, "SAVEPOINT ${STORE_NESTED_SAVEPOINT}")
+            } else {
+                .Err(e)
+            }
+        },
+    }
 }
 
 pub fn store_tx_commit(store: u64) -> Result<(), StoreError> needs { Sqlite } {
-    db_exec(store, "COMMIT")
+    match db_exec(store, "RELEASE ${STORE_NESTED_SAVEPOINT}") {
+        .Ok(_) => .Ok(()),
+        .Err(e) => {
+            if e.kind is .Sqlite && e.message.contains("no such savepoint") {
+                db_exec(store, "COMMIT")
+            } else {
+                .Err(e)
+            }
+        },
+    }
 }
 
 pub fn store_tx_rollback(store: u64) -> Result<(), StoreError> needs { Sqlite } {
-    db_exec(store, "ROLLBACK")
+    match db_exec(store, "ROLLBACK TO ${STORE_NESTED_SAVEPOINT}") {
+        .Ok(_) => db_exec(store, "RELEASE ${STORE_NESTED_SAVEPOINT}"),
+        .Err(e) => {
+            if e.kind is .Sqlite && e.message.contains("no such savepoint") {
+                db_exec(store, "ROLLBACK")
+            } else {
+                .Err(e)
+            }
+        },
+    }
 }
 
 pub fn store_meta_get(store: u64, key: str) -> Result<Option<str>, StoreError> needs { Sqlite } {
@@ -1851,10 +2070,7 @@ fn hook_source_exists(db: u64, id: i64) -> Result<bool, StoreError> needs { Sqli
 }
 
 fn hook_delete_chunks_tx(db: u64, id: i64) -> Result<(), StoreError> needs { Sqlite } {
-    let _ = db_exec_int(db, "INSERT INTO chunks_tri(chunks_tri, rowid, body, title) SELECT 'delete', rowid, body, title FROM chunks WHERE source_id = ?1", id)?
-    let _ = db_exec_int(db, "DELETE FROM line_units WHERE source_id = ?1", id)?
-    let _ = db_exec_int(db, "UPDATE sources SET unit_lo = NULL, unit_hi = NULL WHERE id = ?1", id)?
-    let _ = db_exec_int(db, "DELETE FROM chunks WHERE source_id = ?1", id)?
+    let _ = store_delete_chunk_rows(db, StoreChunkScope.SourceId { id })?;
     .Ok(())
 }
 

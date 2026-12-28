@@ -529,14 +529,6 @@ export const STATS_INDEX_TOOLS: readonly string[] = Object.freeze(["ctx_index", 
 // D-STATS-FIX-1 (11): the funnel link carries UTM; the repo line reads ISSUE_REPO_SLUG (one place for the org move).
 export const STATS_FOOTER_URL = "https://contextmode.ai/?utm_source=ctx_stats&utm_medium=stats&utm_content=footer";
 
-// ctx_purge (impl/06 §6)
-export const PURGE_SCOPES = Object.freeze(["session", "source", "project"] as const);
-export const PURGE_NO_SCOPE_LINE = "ctx_purge: pick one scope — session, source, or project.";
-export const PURGE_MANY_SCOPES_LINE = "ctx_purge: pick only one scope — session, source, or project.";
-export const PURGE_BUSY_LINE = "ctx_purge: database busy — try again."; // no retry loop on top of DB_TIMEOUT_MS
-export function PURGE_SUMMARY(rows: number, scope: (typeof PURGE_SCOPES)[number]): string {
-  return `ctx_purge: deleted ${rows} rows (scope: ${scope}). This cannot be undone.`;
-}
 
 // decision rows and the reserved search label (ADR-0009 §8.2, DECISIONS-r6 D3, DEVIATIONS D-M4-arch-5)
 export const DECISION_SOURCE = "decision"; // reserved ctx_search source label and its chunk source label

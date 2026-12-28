@@ -606,6 +606,13 @@ fn handle_tools_call(
         .None => "".clone(),
     }
     if tool_dispatch_owns(name.clone()) {
+        match tool_dispatch_params_error(name.clone(), params_raw.clone()) {
+            .Some(msg) => {
+                emit_error(lock, id_raw, -32602i64, msg)
+                return
+            },
+            .None => {}
+        }
         if legacy_vscode_needs_roots_ask(agent.clone(), forward.clone(), state.clone()) {
             let ask_id = host_next_id(mut next_host_id)
             write_json_line(lock, "{\"jsonrpc\":\"2.0\",\"id\":$ask_id,\"method\":\"roots/list\"}")
@@ -1489,6 +1496,13 @@ struct FetchSlot {
     child: std.sys.IoChild
 }
 
+struct ToolSlot {
+    host_id: str
+    params: str
+    cancelled: bool
+    job: ToolJob
+}
+
 struct StoreEntry {
     path: str
     handle: u64
@@ -1564,9 +1578,19 @@ fn abort_all_slots(move slots: Vec<FetchSlot>) -> () needs { std.sys.Process } {
     slots.drain_with({ move slot => abort_fetch_slot(slot) })
 }
 
+fn abort_tool_slot(move slot: ToolSlot) -> () needs { Sqlite } {
+    let ToolSlot { job, .. } = slot
+    tool_dispatch_abort_job(move job)
+}
+
+fn abort_all_tool_slots(move slots: Vec<ToolSlot>) -> () needs { Sqlite } {
+    slots.drain_with({ move slot => abort_tool_slot(slot) })
+}
+
 priv fn idx_worker_handle_msg(
     msg: str,
     mut slots: Vec<FetchSlot>,
+    mut jobs: Vec<ToolSlot>,
     mut stores: Vec<StoreEntry>,
     ctl: std.sync.Sink<str>,
     lock: Shared<Mutex<u64>>,
@@ -1609,6 +1633,18 @@ priv fn idx_worker_handle_msg(
                 i = i + 1u64
             }
             if !found {
+                let j: u64 = 0u64
+                while j < jobs.len() {
+                    if jobs[j].host_id == req_id {
+                        let _ = std.mem.replace(mut jobs[j].cancelled, true)
+                        tool_dispatch_cancel_job(mut jobs[j].job)
+                        found = true
+                        break
+                    }
+                    j = j + 1u64
+                }
+            }
+            if !found {
                 let cs = ctl.share()
                 let line = "{\"kind\":\"cancel\",\"hostIdRaw\":$req_id}"
                 let _ = cs.send(line)
@@ -1631,6 +1667,24 @@ priv fn idx_worker_handle_msg(
     let session_id = match str_field(c, "sessionId") { .Some(v) => v, .None => "".clone() }
     let project_raw = match raw_field(c, "project") { .Some(v) => v, .None => "{}".clone() }
     let tool_name = match str_field(c, "tool") { .Some(v) => v, .None => "ctx_index".clone() }
+    if tool_dispatch_async(tool_name.clone()) {
+        let granted_roots = match raw_field(c, "hostRoots") {
+            .Some(v) => parse_str_array(v),
+            .None => Vec.new<str>(),
+        }
+        let project_res = idx_parse_project_result_with_roots(project_raw, granted_roots)
+        let db = match worker_store_handle(mut stores, project_res.clone(), config_dir.clone(), server_id.clone()) {
+            .Ok(v) => v,
+            .Err(e) => {
+                let reply = idx_error_reply(idx_store_error_line(e))
+                write_tool_reply(lock, host_id, params, reply)
+                return true
+            },
+        }
+        let job = tool_dispatch_start_job(tool_name.clone(), params.clone(), agent.clone(), server_id.clone(), project_res, session_id, db)
+        jobs.push_linear(ToolSlot { host_id: host_id.clone(), params: params.clone(), cancelled: false, job })
+        return true
+    }
     match tool_dispatch_url_request(tool_name.clone(), params.clone()) {
         .Some(url) => {
             let req = idx_fetch_request(url.clone())
@@ -1695,6 +1749,7 @@ priv fn idx_worker_run(rx: std.sync.Receiver<str>, lock: Shared<Mutex<u64>>, ctl
     let config_dir = match str_field(cc, "configDir") { .Some(v) => v, .None => "".clone() }
     let stores: Vec<StoreEntry> = []
     let slots: Vec<FetchSlot> = Vec.new_linear<FetchSlot>()
+    let jobs: Vec<ToolSlot> = Vec.new_linear<ToolSlot>()
     let chunk = std.bytes.Bytes.with_capacity(65536)
     let running = true
     while running {
@@ -1704,10 +1759,11 @@ priv fn idx_worker_run(rx: std.sync.Receiver<str>, lock: Shared<Mutex<u64>>, ctl
                 .Ok(msg) => {
                     processed = true
                     let hs = ctl.share()
-                    let cont = idx_worker_handle_msg(msg, mut slots, mut stores, hs, lock, agent.clone(), server_id.clone(), node.clone(), config_dir.clone())
+                    let cont = idx_worker_handle_msg(msg, mut slots, mut jobs, mut stores, hs, lock, agent.clone(), server_id.clone(), node.clone(), config_dir.clone())
                     hs.release()
                     if !cont {
                         abort_all_slots(move slots)
+                        abort_all_tool_slots(move jobs)
                         close_all_stores(stores)
                         return
                     }
@@ -1715,6 +1771,7 @@ priv fn idx_worker_run(rx: std.sync.Receiver<str>, lock: Shared<Mutex<u64>>, ctl
                 .Err(.Empty) => break,
                 .Err(.Closed) => {
                     abort_all_slots(move slots)
+                    abort_all_tool_slots(move jobs)
                     close_all_stores(stores)
                     let cs = ctl.share()
                     let _ = cs.send("{\"kind\":\"shutdown\"}".clone())
@@ -1723,7 +1780,7 @@ priv fn idx_worker_run(rx: std.sync.Receiver<str>, lock: Shared<Mutex<u64>>, ctl
                 },
             }
         }
-        if slots.len() == 0u64 && !processed {
+        if slots.len() == 0u64 && jobs.len() == 0u64 && !processed {
             let msg = match (try { rx.recv()? }) {
                 .Ok(m) => m,
                 .Err(_) => {
@@ -1736,10 +1793,11 @@ priv fn idx_worker_run(rx: std.sync.Receiver<str>, lock: Shared<Mutex<u64>>, ctl
                 },
             }
             let hs = ctl.share()
-            let cont = idx_worker_handle_msg(msg, mut slots, mut stores, hs, lock, agent.clone(), server_id.clone(), node.clone(), config_dir.clone())
+            let cont = idx_worker_handle_msg(msg, mut slots, mut jobs, mut stores, hs, lock, agent.clone(), server_id.clone(), node.clone(), config_dir.clone())
             hs.release()
             if !cont {
                 abort_all_slots(move slots)
+                abort_all_tool_slots(move jobs)
                 close_all_stores(stores)
                 return
             }
@@ -1819,8 +1877,58 @@ priv fn idx_worker_run(rx: std.sync.Receiver<str>, lock: Shared<Mutex<u64>>, ctl
                 i = i + 1u64
             }
         }
+        if jobs.len() > 0u64 {
+            let remaining = jobs.len()
+            while remaining > 0u64 {
+                let slot = match (try { jobs.swap_remove(0u64)? }) {
+                    .Ok(s) => s,
+                    .Err(_) => break,
+                }
+                let ToolSlot { host_id, params, cancelled, job } = slot
+                let host_id = host_id.clone()
+                let params = params.clone()
+                match tool_dispatch_poll_job(move job) {
+                    .Running(next) => {
+                        jobs.push_linear(ToolSlot { host_id, params, cancelled, job: next })
+                    },
+                    .Done(reply) => {
+                        if !cancelled {
+                            write_tool_reply(lock, host_id, params, reply)
+                            maybe_stop_for_marker(server_id.clone(), config_dir.clone())
+                        }
+                    },
+                }
+                remaining = remaining - 1u64
+            }
+            if !processed {
+                match rx.recv_timeout(2_000_000u64) {
+                    .Ok(msg) => {
+                        let hs = ctl.share()
+                        let cont = idx_worker_handle_msg(msg, mut slots, mut jobs, mut stores, hs, lock, agent.clone(), server_id.clone(), node.clone(), config_dir.clone())
+                        hs.release()
+                        if !cont {
+                            abort_all_slots(move slots)
+                            abort_all_tool_slots(move jobs)
+                            close_all_stores(stores)
+                            return
+                        }
+                    },
+                    .Err(.Timeout) => {}
+                    .Err(.Closed) => {
+                        abort_all_slots(move slots)
+                        abort_all_tool_slots(move jobs)
+                        close_all_stores(stores)
+                        let cs = ctl.share()
+                        let _ = cs.send("{\"kind\":\"shutdown\"}".clone())
+                        cs.release()
+                        return
+                    },
+                }
+            }
+        }
     }
     abort_all_slots(move slots)
+    abort_all_tool_slots(move jobs)
     close_all_stores(stores)
 }
 

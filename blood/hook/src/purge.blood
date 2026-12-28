@@ -1,0 +1,657 @@
+namespace context_mode_hook
+
+// ctx_purge in the native binary (port of src/core/tools/purge.ts).
+// A call deletes one scope (session, source or project) in one store transaction and writes its
+// journal row. The job waits for a held write lock without blocking the server loop.
+
+const PURGE_DB_BUSY_TIMEOUT: i32 = 5000i32
+const PURGE_WAIT_NS: u64 = 5_000_000_000u64
+const PURGE_BUSY_POLL_MS: i64 = 5i64
+const PURGE_SQLITE_BUSY: i64 = 5i64
+const PURGE_NO_SCOPE_LINE: str = "ctx_purge: pick one scope — session, source, or project."
+const PURGE_MANY_SCOPES_LINE: str = "ctx_purge: pick only one scope — session, source, or project."
+const PURGE_BUSY_LINE: str = "ctx_purge: database busy — try again."
+const PURGE_DB_GONE_LINE: str = "context.db is gone and its WAL file is still in place. Fix: run ctx_doctor once; it keeps the WAL file in a dated folder and starts a new index."
+const PURGE_INTERNAL_LINE: str = "Internal error. Fix: run ctx_doctor."
+const PURGE_CALL_EXAMPLE: str = "ctx_purge({source:\"old-docs\"})"
+
+@derive(Copy, Eq)
+pub enum PurgeScope {
+    Session,
+    Source,
+    Project,
+}
+
+fn purge_scope_name(scope: PurgeScope) -> str {
+    match scope {
+        .Session => "session",
+        .Source => "source",
+        .Project => "project",
+    }
+}
+
+fn purge_summary(rows: i64, scope: PurgeScope) -> str {
+    "ctx_purge: deleted ${rows} rows (scope: ${purge_scope_name(scope)}). This cannot be undone."
+}
+
+fn purge_reply(text: str, is_error: bool) -> IndexReply {
+    IndexReply { text: text.clone(), is_error, sandbox_bytes: 0i64, outside_root: false }
+}
+
+fn purge_copy_reply(r: IndexReply) -> IndexReply {
+    IndexReply { text: r.text.clone(), is_error: r.is_error, sandbox_bytes: r.sandbox_bytes, outside_root: r.outside_root }
+}
+
+fn purge_error_reply(text: str) -> IndexReply {
+    purge_reply(text, true)
+}
+
+// ---------- request parsing and zod-compatible argument checks ----------
+
+fn purge_args_raw(params_raw: str) -> str {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    match raw_field(pc, "arguments") {
+        .Some(v) => if v == "null" { "{}".clone() } else { v },
+        .None => "{}".clone(),
+    }
+}
+
+fn purge_meta_raw(params_raw: str) -> str {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    match raw_field(pc, "_meta") {
+        .Some(v) => if v == "null" { "{}".clone() } else { v },
+        .None => "{}".clone(),
+    }
+}
+
+fn purge_type_word(c: std.json.Cursor) -> str {
+    match pt_jc_kind(c) {
+        .Some(k) => match k {
+            .Null => "null".clone(),
+            .Bool => "boolean".clone(),
+            .Number => "number".clone(),
+            .Str => "string".clone(),
+            .Array => "array".clone(),
+            .Object => "object".clone(),
+        },
+        .None => "undefined".clone(),
+    }
+}
+
+struct PurgeIssue {
+    field: Option<str>
+    message: str
+}
+
+fn purge_strip_periods(s: str) -> str {
+    let mut_s = s.clone()
+    while mut_s.len() > 0u64 && mut_s.byte(mut_s.len() - 1u64) == '.' {
+        mut_s = mut_s[0u64..mut_s.len() - 1u64].clone()
+    }
+    mut_s
+}
+
+fn purge_invalid_line(issues: Vec<PurgeIssue>) -> str {
+    let b = std.bytes.Bytes.new()
+    let count = if issues.len() < 3u64 { issues.len() } else { 3u64 }
+    let i: u64 = 0u64
+    while i < count {
+        if i > 0u64 { b.push_str("; ") }
+        let where_text = match issues[i].field.clone() {
+            .Some(f) => "${f}: ",
+            .None => "",
+        }
+        let joined = "${where_text}${issues[i].message}"
+        let flat = std.text.replace(joined, "\n", " ")
+        let one = purge_strip_periods(flat.trim())
+        b.push_str(one)
+        i = i + 1u64
+    }
+    let detail = if count == 0u64 { "Invalid arguments".clone() } else { b.to_str() ?? "Invalid arguments" }
+    "ctx_purge: ${detail}. Correct call: ${PURGE_CALL_EXAMPLE}"
+}
+
+enum PurgeParsed {
+    Error { line: str },
+    Scope { scope: PurgeScope, value: str },
+}
+
+fn purge_validate(ac: std.json.Cursor) -> PurgeParsed {
+    if !pt_jc_is_obj(ac) {
+        let text = "ctx_purge: Invalid input: expected object, received ${purge_type_word(ac)}. Correct call: ${PURGE_CALL_EXAMPLE}"
+        return .Error { line: text }
+    }
+    let issues: Vec<PurgeIssue> = []
+    let has_session = false
+    let has_source = false
+    let project_true = false
+    let mut_session = ""
+    let mut_source = ""
+    match pt_jc_field(ac, "session") {
+        .None => {}
+        .Some(v) => match pt_jc_as_str(v) {
+            .Some(s) => {
+                has_session = true
+                mut_session = s
+            },
+            .None => issues.push(PurgeIssue {
+                field: .Some("session".clone()),
+                message: "Invalid input: expected string, received ${purge_type_word(v)}".clone(),
+            }),
+        },
+    }
+    match pt_jc_field(ac, "source") {
+        .None => {}
+        .Some(v) => match pt_jc_as_str(v) {
+            .Some(s) => {
+                has_source = true
+                mut_source = s
+            },
+            .None => issues.push(PurgeIssue {
+                field: .Some("source".clone()),
+                message: "Invalid input: expected string, received ${purge_type_word(v)}".clone(),
+            }),
+        },
+    }
+    match pt_jc_field(ac, "project") {
+        .None => {}
+        .Some(v) => match pt_jc_as_bool(v) {
+            .Some(b) => {
+                if b { project_true = true }
+            },
+            .None => issues.push(PurgeIssue {
+                field: .Some("project".clone()),
+                message: "Invalid input: expected boolean, received ${purge_type_word(v)}".clone(),
+            }),
+        },
+    }
+    let keys = pt_jc_keys(ac)
+    let mut_unknown = ""
+    let found_unknown = false
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let k = keys[ki].clone()
+        if !found_unknown && k != "session" && k != "source" && k != "project" {
+            mut_unknown = k
+            found_unknown = true
+        }
+        ki = ki + 1u64
+    }
+    if found_unknown {
+        issues.push(PurgeIssue {
+            field: .None,
+            message: "Unknown field \"${mut_unknown}\". Fix: use \"queries\".".clone(),
+        })
+    }
+    if issues.len() > 0u64 {
+        return .Error { line: purge_invalid_line(issues) }
+    }
+    let mut_count: i64 = 0i64
+    let mut_scope: PurgeScope = .Session
+    let mut_value = ""
+    if has_session {
+        mut_count = mut_count + 1i64
+        mut_scope = .Session
+        mut_value = mut_session
+    }
+    if has_source {
+        mut_count = mut_count + 1i64
+        mut_scope = .Source
+        mut_value = mut_source
+    }
+    if project_true {
+        mut_count = mut_count + 1i64
+        mut_scope = .Project
+        mut_value = ""
+    }
+    if mut_count == 0i64 {
+        return .Error { line: PURGE_NO_SCOPE_LINE.clone() }
+    }
+    if mut_count > 1i64 {
+        return .Error { line: PURGE_MANY_SCOPES_LINE.clone() }
+    }
+    .Scope { scope: mut_scope, value: mut_value }
+}
+
+/// The protocol-level check the MCP SDK does before a handler runs: a non-object `arguments`
+/// value is rejected with -32602; a missing one runs with {}.
+pub fn purge_params_error(params_raw: str) -> Option<str> {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    match raw_field(pc, "arguments") {
+        .None => .None,
+        .Some(v) => {
+            let vb = std.bytes.of_str(v)
+            let vc = std.json.Cursor.new(vb.view_of())
+            if pt_jc_is_obj(vc) {
+                return .None
+            }
+            let word = purge_type_word(vc)
+            .Some("Invalid tools/call request: [\n  {\n    \"expected\": \"record\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"params\",\n      \"arguments\"\n    ],\n    \"message\": \"Invalid input: expected record, received ${word}\"\n  }\n]")
+        },
+    }
+}
+
+// ---------- job ----------
+
+const PURGE_BATCH_ROWS: i64 = 4096i64
+
+fn purge_is_busy(e: StoreError) -> bool {
+    e.kind is .Sqlite && e.code == PURGE_SQLITE_BUSY
+}
+
+@derive(Copy, Eq)
+enum PurgePhase {
+    Ready,
+    HandlerWait,
+    Delete,
+    JournalWait,
+}
+
+@derive(Copy, Eq)
+enum PurgeStage {
+    Chunks,
+    LineUnits,
+    ClearUnits,
+    Events,
+    Sources,
+    Commit,
+}
+
+pub struct PurgeJob {
+    project_ok: bool
+    worktree: str
+    agent: str
+    db_path: str
+    session_id: str
+    turn: i64
+    call_id: Option<str>
+    scope: PurgeScope
+    value: str
+    phase: PurgePhase
+    pending: IndexReply
+    deadline_ns: Option<u64>
+    store: u64
+    stage: PurgeStage
+    source_label: str
+    deleted_chunks: i64
+    deleted_events: i64
+    deleted_sources: i64
+}
+
+pub enum PurgePoll {
+    Running(PurgeJob),
+    Done(IndexReply),
+}
+
+fn purge_base_job(
+    store: u64,
+    project_ok: bool,
+    worktree: str,
+    agent: str,
+    db_path: str,
+    session_id: str,
+    turn: i64,
+    call_id: Option<str>,
+    scope: PurgeScope,
+    value: str,
+    pending: IndexReply
+) -> PurgeJob {
+    PurgeJob {
+        project_ok
+        worktree: worktree.clone()
+        agent: agent.clone()
+        db_path: db_path.clone()
+        session_id: session_id.clone()
+        turn
+        call_id: call_id.clone()
+        scope
+        value: value.clone()
+        phase: .JournalWait
+        pending: purge_copy_reply(pending)
+        deadline_ns: .None
+        store
+        stage: .Chunks
+        source_label: "".clone()
+        deleted_chunks: 0i64
+        deleted_events: 0i64
+        deleted_sources: 0i64
+    }
+}
+
+/// One non-blocking attempt to write the journal row. Sets the job to Ready with the reply it
+/// must deliver, or keeps JournalWait with a 5 s deadline.
+fn purge_journal_attempt(move job: PurgeJob) -> PurgeJob needs { Sqlite, std.sys.Fs, std.sys.Clock } {
+    if !job.project_ok {
+        job.phase = .Ready
+        return job
+    }
+    if !pt_exists(job.db_path.clone()) {
+        job.pending = purge_error_reply(PURGE_DB_GONE_LINE.clone())
+        job.phase = .Ready
+        return job
+    }
+    let now = std.perf.now_ns()
+    match job.deadline_ns {
+        .Some(d) => if now >= d {
+            job.pending = purge_error_reply(PURGE_INTERNAL_LINE.clone())
+            job.phase = .Ready
+            return job
+        },
+        .None => {}
+    }
+    let reply = purge_copy_reply(job.pending)
+    let row = JournalRow {
+        session_id: job.session_id.clone(),
+        worktree: job.worktree.clone(),
+        agent: job.agent.clone(),
+        kind: if reply.is_error { "toolerr".clone() } else { "cmd".clone() },
+        tool: "ctx_purge".clone(),
+        key: .None,
+        path: .None,
+        ok: if reply.is_error { 0i64 } else { 1i64 },
+        bytes: reply.sandbox_bytes,
+        body: reply.text.clone(),
+        turn: job.turn,
+        sandbox_bytes: reply.sandbox_bytes,
+        returned_bytes: idx_utf8_len(reply.text.clone()),
+        created_ms: idx_now_ms(),
+        call_id: job.call_id.clone(),
+    }
+    let store = job.store
+    let _ = Sqlite.busy_timeout(store, 0i32)
+    let appended = store_append_call(store, row)
+    let _ = Sqlite.busy_timeout(store, PURGE_DB_BUSY_TIMEOUT)
+    match appended {
+        .Ok(_) => {
+            job.phase = .Ready
+            job
+        },
+        .Err(e) => if purge_is_busy(e) {
+            let now2 = std.perf.now_ns()
+            let deadline = match job.deadline_ns {
+                .Some(d) => d,
+                .None => now2 + PURGE_WAIT_NS,
+            }
+            if now2 >= deadline {
+                job.pending = purge_error_reply(PURGE_INTERNAL_LINE.clone())
+                job.phase = .Ready
+                return job
+            }
+            job.deadline_ns = .Some(deadline)
+            job.phase = .JournalWait
+            job
+        } else {
+            job.pending = purge_error_reply(idx_store_error_line(e))
+            job.phase = .Ready
+            job
+        },
+    }
+}
+
+fn purge_after_reply(move job: PurgeJob) -> PurgeJob needs { Sqlite, std.sys.Fs, std.sys.Clock } {
+    job.phase = .JournalWait
+    job.deadline_ns = .None
+    purge_journal_attempt(move job)
+}
+
+fn purge_chunk_scope(scope: PurgeScope, label: str) -> StoreChunkScope {
+    match scope {
+        .Project => StoreChunkScope.All,
+        .Source => StoreChunkScope.Label { label: label.clone() },
+        .Session => StoreChunkScope.All,
+    }
+}
+
+fn purge_tx_failed(move job: PurgeJob, error: StoreError) -> PurgeJob needs { Sqlite, std.sys.Fs, std.sys.Clock } {
+    let _ = store_tx_rollback(job.store)
+    let _ = Sqlite.busy_timeout(job.store, PURGE_DB_BUSY_TIMEOUT)
+    if purge_is_busy(error) {
+        job.pending = purge_error_reply(PURGE_BUSY_LINE.clone())
+    } else {
+        job.pending = purge_error_reply(idx_store_error_line(error))
+    }
+    job.phase = .JournalWait
+    job.deadline_ns = .None
+    purge_journal_attempt(move job)
+}
+
+fn purge_summary_rows(job: PurgeJob) -> i64 {
+    match job.scope {
+        .Session => job.deleted_events,
+        .Source => job.deleted_chunks + job.deleted_sources,
+        .Project => job.deleted_chunks + job.deleted_events + job.deleted_sources,
+    }
+}
+
+/// Advance one job by at most PURGE_BATCH_ROWS deleted rows. All deletion stages of a call run
+/// inside one transaction on the shared handle; the transaction stays open between polls.
+fn purge_step(move job: PurgeJob) -> PurgeJob needs { Sqlite, std.sys.Fs, std.sys.Clock } {
+    if job.phase is .HandlerWait {
+        if !pt_exists(job.db_path.clone()) {
+            job.pending = purge_error_reply(PURGE_DB_GONE_LINE.clone())
+            job.phase = .JournalWait
+            job.deadline_ns = .None
+            return purge_journal_attempt(move job)
+        }
+        let now = std.perf.now_ns()
+        let expired = match job.deadline_ns {
+            .Some(d) => now >= d,
+            .None => false,
+        }
+        if expired {
+            job.pending = purge_error_reply(PURGE_BUSY_LINE.clone())
+            job.phase = .JournalWait
+            job.deadline_ns = .None
+            return purge_journal_attempt(move job)
+        }
+        let _ = Sqlite.busy_timeout(job.store, 0i32)
+        match store_tx_begin(job.store) {
+            .Ok(_) => {}
+            .Err(e) => {
+                let _ = Sqlite.busy_timeout(job.store, PURGE_DB_BUSY_TIMEOUT)
+                if purge_is_busy(e) {
+                    return job
+                }
+                job.pending = purge_error_reply(idx_store_error_line(e))
+                job.phase = .JournalWait
+                job.deadline_ns = .None
+                return purge_journal_attempt(move job)
+            },
+        }
+        if job.scope is .Source {
+            let every = PickScope { scope: .Project, session_id: "".clone(), worktree: "".clone() }
+            match pick_source(job.store, job.value.clone(), false, every) {
+                .Ok(pick) => {
+                    job.source_label = pick.label
+                },
+                .Err(e) => return purge_tx_failed(move job, e),
+            }
+        }
+        job.phase = .Delete
+        job.deadline_ns = .None
+        job.deleted_chunks = 0i64
+        job.deleted_events = 0i64
+        job.deleted_sources = 0i64
+        job.stage = if job.scope is .Session { .Events } else { .Chunks }
+    }
+    let mut_budget = PURGE_BATCH_ROWS
+    while mut_budget > 0i64 {
+        let want = mut_budget
+        match job.stage {
+            .Chunks => {
+                let scope = purge_chunk_scope(job.scope, job.source_label.clone())
+                match store_delete_chunks_batch(job.store, scope, want) {
+                    .Ok(rows) => {
+                        job.deleted_chunks = job.deleted_chunks + rows
+                        mut_budget = mut_budget - rows
+                        if rows < want { job.stage = .LineUnits }
+                    },
+                    .Err(e) => return purge_tx_failed(move job, e),
+                }
+            },
+            .LineUnits => {
+                let scope = purge_chunk_scope(job.scope, job.source_label.clone())
+                match store_delete_line_units_batch(job.store, scope, want) {
+                    .Ok(rows) => {
+                        mut_budget = mut_budget - rows
+                        if rows < want { job.stage = .ClearUnits }
+                    },
+                    .Err(e) => return purge_tx_failed(move job, e),
+                }
+            },
+            .ClearUnits => {
+                let scope = purge_chunk_scope(job.scope, job.source_label.clone())
+                match store_clear_unit_spans_batch(job.store, scope, want) {
+                    .Ok(rows) => {
+                        mut_budget = mut_budget - rows
+                        if rows < want {
+                            job.stage = if job.scope is .Source { .Sources } else { .Events }
+                        }
+                    },
+                    .Err(e) => return purge_tx_failed(move job, e),
+                }
+            },
+            .Events => {
+                let deleted = if job.scope is .Session {
+                    store_delete_events_session_batch(job.store, job.value.clone(), want)
+                } else {
+                    store_delete_all_events_batch(job.store, want)
+                }
+                match deleted {
+                    .Ok(rows) => {
+                        job.deleted_events = job.deleted_events + rows
+                        mut_budget = mut_budget - rows
+                        if rows < want {
+                            job.stage = if job.scope is .Project { .Sources } else { .Commit }
+                        }
+                    },
+                    .Err(e) => return purge_tx_failed(move job, e),
+                }
+            },
+            .Sources => {
+                let scope = purge_chunk_scope(job.scope, job.source_label.clone())
+                match store_delete_sources_batch(job.store, scope, want) {
+                    .Ok(rows) => {
+                        job.deleted_sources = job.deleted_sources + rows
+                        mut_budget = mut_budget - rows
+                        if rows < want { job.stage = .Commit }
+                    },
+                    .Err(e) => return purge_tx_failed(move job, e),
+                }
+            },
+            .Commit => {
+                let _ = Sqlite.busy_timeout(job.store, 0i32)
+                match store_tx_commit(job.store) {
+                    .Ok(_) => {
+                        let _ = Sqlite.busy_timeout(job.store, PURGE_DB_BUSY_TIMEOUT)
+                        job.pending = purge_reply(purge_summary(purge_summary_rows(job), job.scope), false)
+                        job.phase = .JournalWait
+                        job.deadline_ns = .None
+                        return purge_journal_attempt(move job)
+                    },
+                    .Err(e) => return purge_tx_failed(move job, e),
+                }
+            },
+        }
+    }
+    job
+}
+
+pub fn purge_job_start(
+    params_raw: str,
+    agent: str,
+    server_id: str,
+    project_res: IdxProjectResult,
+    session_id: str,
+    store: u64
+) -> PurgeJob needs { Sqlite, std.sys.Fs, std.sys.Clock } {
+    let args_raw = purge_args_raw(params_raw.clone())
+    let ab = std.bytes.of_str(args_raw.clone())
+    let ac = std.json.Cursor.new(ab.view_of())
+    let meta_raw = purge_meta_raw(params_raw.clone())
+    let turn = meta_turn(meta_raw.clone())
+    let call_id = meta_call_id(meta_raw, agent.clone())
+    let project_ok = project_res.ok
+    let worktree = if project_ok { project_res.project.worktree.clone() } else { "".clone() }
+    let proj_agent = if project_ok { project_res.project.agent.clone() } else { "".clone() }
+    let db_path = if project_ok { project_res.project.db_path.clone() } else { "".clone() }
+    match purge_validate(ac) {
+        .Error { line } => {
+            let job = purge_base_job(store, project_ok, worktree, proj_agent, db_path, session_id, turn, call_id, .Session, "".clone(), purge_error_reply(line))
+            purge_after_reply(move job)
+        },
+        .Scope { scope, value } => {
+            if !project_ok {
+                let job = purge_base_job(store, false, worktree, proj_agent, db_path, session_id, turn, call_id, scope, value, purge_error_reply(project_res.error_line.clone()))
+                job.phase = .Ready
+                return job
+            }
+            if !pt_exists(db_path.clone()) {
+                let job = purge_base_job(store, true, worktree, proj_agent, db_path, session_id, turn, call_id, scope, value, purge_error_reply(PURGE_DB_GONE_LINE.clone()))
+                job.phase = .Ready
+                return job
+            }
+            let job = purge_base_job(store, true, worktree, proj_agent, db_path, session_id, turn, call_id, scope, value, purge_error_reply(PURGE_INTERNAL_LINE.clone()))
+            job.phase = .HandlerWait
+            job.deadline_ns = .Some(std.perf.now_ns() + PURGE_WAIT_NS)
+            purge_step(move job)
+        },
+    }
+}
+
+fn purge_finish_poll(move job: PurgeJob) -> PurgePoll {
+    if job.phase is .Ready {
+        PurgePoll.Done(purge_copy_reply(job.pending))
+    } else {
+        PurgePoll.Running(job)
+    }
+}
+
+pub fn purge_job_poll(move job: PurgeJob) -> PurgePoll needs { Sqlite, std.sys.Fs, std.sys.Clock } {
+    if job.phase is .Ready {
+        return PurgePoll.Done(purge_copy_reply(job.pending))
+    }
+    if job.phase is .JournalWait {
+        return purge_finish_poll(purge_journal_attempt(move job))
+    }
+    let next = purge_step(move job)
+    if next.store != 0u64 {
+        let _ = Sqlite.busy_timeout(next.store, PURGE_DB_BUSY_TIMEOUT)
+    }
+    purge_finish_poll(next)
+}
+
+pub fn purge_job_cancel(mut job: PurgeJob) -> () {
+    let _ = job
+}
+
+pub fn purge_job_abort(move job: PurgeJob) -> () needs { Sqlite } {
+    if job.phase is .Delete {
+        let _ = store_tx_rollback(job.store)
+        let _ = Sqlite.busy_timeout(job.store, PURGE_DB_BUSY_TIMEOUT)
+    }
+}
+
+/// Blocking convenience path used by tool_dispatch_run when the worker loop drives one call.
+pub fn purge_run_to_reply(
+    params_raw: str,
+    agent: str,
+    server_id: str,
+    project_res: IdxProjectResult,
+    session_id: str,
+    store: u64
+) -> IndexReply needs { Sqlite, std.sys.Fs, std.sys.Clock } {
+    let job = purge_job_start(params_raw, agent, server_id, project_res, session_id, store)
+    loop (current: PurgeJob = move job) {
+        match purge_job_poll(move current) {
+            .Done(r) => break purge_copy_reply(r),
+            .Running(next) => {
+                std.time.sleep(std.time.millis(PURGE_BUSY_POLL_MS))
+                continue(next)
+            },
+        }
+    }
+}

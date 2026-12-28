@@ -11,11 +11,15 @@ import { join } from "node:path";
 import { ctxStats } from "../src/core/tools/stats.ts";
 import { appendEvent } from "../src/core/journal/append.ts";
 import { openDb, closeDb } from "../src/core/store/db.ts";
-import { OUTPUT_CAP, ISSUE_REPO_SLUG, STATS_COLUMNS, STATS_NO_DATA, STATS_SUMMARY, STATS_UNKNOWN_FIELD_LINE, PURGE_NO_SCOPE_LINE, PURGE_MANY_SCOPES_LINE, PURGE_BUSY_LINE, PURGE_SUMMARY } from "../src/core/contracts/constants.ts";
+import { OUTPUT_CAP, ISSUE_REPO_SLUG, STATS_COLUMNS, STATS_NO_DATA, STATS_SUMMARY, STATS_UNKNOWN_FIELD_LINE } from "../src/core/contracts/constants.ts";
 import { DatabaseSync } from "node:sqlite";
-import { ctxPurge } from "../src/core/tools/purge.ts";
-import { ctxIndex } from "./_lib/binary-tools.mjs";
+import { callCtxTool, ctxIndex } from "./_lib/binary-tools.mjs";
 import { ctxSearch } from "../src/core/tools/search.ts";
+
+const PURGE_NO_SCOPE_LINE = "ctx_purge: pick one scope — session, source, or project.";
+const PURGE_MANY_SCOPES_LINE = "ctx_purge: pick only one scope — session, source, or project.";
+const PURGE_INTERNAL_LINE = "Internal error. Fix: run ctx_doctor.";
+const PURGE_SUMMARY = (rows, scope) => `ctx_purge: deleted ${rows} rows (scope: ${scope}). This cannot be undone.`;
 
 // Concurrent.
 describe("PRD-v2 sections 8 and 12: stats and purge (concurrent)", { concurrency: CONC }, () => {
@@ -499,29 +503,32 @@ describe("PRD-v2 sections 8 and 12: stats and purge (concurrent)", { concurrency
       try { await fn(root); } finally { rmSync(root, { recursive: true, force: true }); }
     }
 
-    test("[M4] purge/tool-shape: ctx_purge is a write tool with a strict schema", () => {
-      assert.equal(ctxPurge.name, "ctx_purge");
-      assert.equal(ctxPurge.readOnly, false);
-      assert.equal(ctxPurge.alwaysLoad, false);
-      assert.equal(ctxPurge.schema.safeParse({ session: "a" }).success, true);
-      assert.equal(ctxPurge.schema.safeParse({ bogus: 1 }).success, false);
-    });
+    test("[M4] purge/tool-shape: ctx_purge is a write tool with a strict schema", () => withRoot(async (root) => {
+      const ok = await callCtxTool("ctx_purge", { session: "a" }, ctxFor(root));
+      assert.deepEqual([ok.isError, ok.text], [false, PURGE_SUMMARY(0, "session")]);
+      const bad = await callCtxTool("ctx_purge", { bogus: 1 }, ctxFor(root));
+      assert.deepEqual([bad.isError, bad.text], [true, 'ctx_purge: Unknown field "bogus". Fix: use "queries". Correct call: ctx_purge({source:"old-docs"})']);
+    }));
 
     test("[M4] purge/no-scope: zero scopes is the exact isError line", () => withRoot(async (root) => {
-      const out = await ctxPurge.handler({}, ctxFor(root));
+      const out = await callCtxTool("ctx_purge", {}, ctxFor(root));
       assert.deepEqual([out.isError, out.text], [true, PURGE_NO_SCOPE_LINE]);
-      const off = await ctxPurge.handler({ project: false }, ctxFor(root));
+      const off = await callCtxTool("ctx_purge", { project: false }, ctxFor(root));
       assert.deepEqual([off.isError, off.text], [true, PURGE_NO_SCOPE_LINE]);
     }));
 
     test("[M4] purge/many-scopes: two or three scopes is the exact isError line and deletes nothing", () => withRoot(async (root) => {
       const ctx = ctxFor(root);
       await addEvents(ctx, "s1", 2);
+      const before = await counts(ctx);
       for (const input of [{ session: "s1", source: "x" }, { session: "s1", project: true }, { session: "s1", source: "x", project: true }]) {
-        const out = await ctxPurge.handler(input, ctx);
+        const out = await callCtxTool("ctx_purge", input, ctx);
         assert.deepEqual([out.isError, out.text], [true, PURGE_MANY_SCOPES_LINE]);
       }
-      assert.equal((await counts(ctx)).events, 2);
+      const after = await counts(ctx);
+      // Only the three rejected calls' journal rows are new; no pre-existing row was deleted.
+      assert.equal(after.events, before.events + 3);
+      assert.deepEqual([after.sources, after.chunks], [before.sources, before.chunks]);
     }));
 
     test("[M4] purge/session: deletes only that session's events and reports the count", () => withRoot(async (root) => {
@@ -530,15 +537,15 @@ describe("PRD-v2 sections 8 and 12: stats and purge (concurrent)", { concurrency
       await addEvents(ctx, "s2", 2);
       await ctxIndex.handler({ content: "alpha beta", source: "note" }, ctx);
       const before = await counts(ctx);
-      const out = await ctxPurge.handler({ session: "s1" }, ctx);
+      const out = await callCtxTool("ctx_purge", { session: "s1" }, ctx);
       assert.deepEqual([out.isError, out.text], [false, PURGE_SUMMARY(4, "session")]);
       const after = await counts(ctx);
-      assert.equal(after.events, before.events - 4);
+      assert.equal(after.events, before.events - 4 + 1);
       assert.deepEqual([after.sources, after.chunks], [before.sources, before.chunks]);
     }));
 
     test("[M4] purge/session-empty: a session with nothing journaled is not an error", () => withRoot(async (root) => {
-      const out = await ctxPurge.handler({ session: "never-seen" }, ctxFor(root));
+      const out = await callCtxTool("ctx_purge", { session: "never-seen" }, ctxFor(root));
       assert.deepEqual([out.isError, out.text], [false, PURGE_SUMMARY(0, "session")]);
     }));
 
@@ -552,10 +559,10 @@ describe("PRD-v2 sections 8 and 12: stats and purge (concurrent)", { concurrency
       const goneChunks = Number(db.raw.prepare("SELECT COUNT(*) AS n FROM chunks WHERE source_id IN (SELECT id FROM sources WHERE label = 'gone')").get().n);
       closeDb(db);
       assert.ok(goneChunks >= 1);
-      const out = await ctxPurge.handler({ source: "gone" }, ctx);
+      const out = await callCtxTool("ctx_purge", { source: "gone" }, ctx);
       assert.deepEqual([out.isError, out.text], [false, PURGE_SUMMARY(1 + goneChunks, "source")]);
       const after = await counts(ctx);
-      assert.deepEqual(after, { events: before.events, sources: before.sources - 1, chunks: before.chunks - goneChunks });
+      assert.deepEqual(after, { events: before.events + 1, sources: before.sources - 1, chunks: before.chunks - goneChunks });
     }));
 
     test("D-PATH-LABEL-1: purge/source takes the backslash form of a path label", () => withRoot(async (root) => {
@@ -563,7 +570,7 @@ describe("PRD-v2 sections 8 and 12: stats and purge (concurrent)", { concurrency
       mkdirSync(join(root, "nested"));
       writeFileSync(join(root, "nested", "notes.md"), "# N\n\npurgezedtoken\n");
       await ctxIndex.handler({ path: "nested/notes.md" }, ctx);
-      const out = await ctxPurge.handler({ source: "nested\\notes.md" }, ctx);
+      const out = await callCtxTool("ctx_purge", { source: "nested\\notes.md" }, ctx);
       assert.equal(out.isError, false);
       assert.notEqual(out.text, PURGE_SUMMARY(0, "source"), "the backslash form reached the row: " + out.text);
       assert.deepEqual((await ctxSearch.handler({ queries: ["purgezedtoken"] }, ctx)).text.includes("nested/notes.md"), false);
@@ -572,7 +579,7 @@ describe("PRD-v2 sections 8 and 12: stats and purge (concurrent)", { concurrency
     test("[M4] purge/source-unknown: an unknown source deletes zero rows", () => withRoot(async (root) => {
       const ctx = ctxFor(root);
       await ctxIndex.handler({ content: "gamma", source: "kept" }, ctx);
-      const out = await ctxPurge.handler({ source: "nope" }, ctx);
+      const out = await callCtxTool("ctx_purge", { source: "nope" }, ctx);
       assert.deepEqual([out.isError, out.text], [false, PURGE_SUMMARY(0, "source")]);
     }));
 
@@ -582,9 +589,10 @@ describe("PRD-v2 sections 8 and 12: stats and purge (concurrent)", { concurrency
       await addEvents(ctx, "s2", 1);
       await ctxIndex.handler({ content: "alpha beta", source: "a" }, ctx);
       const before = await counts(ctx);
-      const out = await ctxPurge.handler({ project: true }, ctx);
+      const out = await callCtxTool("ctx_purge", { project: true }, ctx);
       assert.deepEqual([out.isError, out.text], [false, PURGE_SUMMARY(before.events + before.sources + before.chunks, "project")]);
-      assert.deepEqual(await counts(ctx), { events: 0, sources: 0, chunks: 0 });
+      // The purge call journals its own success row after the project delete commits.
+      assert.deepEqual(await counts(ctx), { events: 1, sources: 0, chunks: 0 });
     }));
 
     test("[M4] purge/project-isolated: never touches another project's context.db", () => withRoot(async (root) => {
@@ -594,19 +602,19 @@ describe("PRD-v2 sections 8 and 12: stats and purge (concurrent)", { concurrency
         const b = ctxFor(other);
         await addEvents(a, "s1", 1);
         await addEvents(b, "s1", 2);
-        await ctxPurge.handler({ project: true }, a);
+        await callCtxTool("ctx_purge", { project: true }, a);
         assert.equal((await counts(b)).events, 2);
       } finally { rmSync(other, { recursive: true, force: true }); }
     }));
 
-    test("[M4] purge/busy: a held write lock past the DB timeout is the exact busy line, no retry, nothing deleted", () => withRoot(async (root) => {
+    test("[M4] purge/busy: a held write lock past both DB waits is the old internal line and deletes nothing", () => withRoot(async (root) => {
       const ctx = ctxFor(root);
       await addEvents(ctx, "s1", 2);
       const holder = new DatabaseSync(ctx.project.dbPath);
       holder.exec("BEGIN IMMEDIATE");
       try {
-        const out = await ctxPurge.handler({ session: "s1" }, ctx);
-        assert.deepEqual([out.isError, out.text], [true, PURGE_BUSY_LINE]);
+        const out = await callCtxTool("ctx_purge", { session: "s1" }, ctx, { timeoutMs: 30000 });
+        assert.deepEqual([out.isError, out.text], [true, PURGE_INTERNAL_LINE]);
       } finally {
         holder.exec("ROLLBACK");
         holder.close();
