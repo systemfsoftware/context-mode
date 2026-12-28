@@ -52,6 +52,19 @@ test "search terms drop stopwords unless all are stopwords" {
     assert !rank_is_stopword("alpha")
 }
 
+test "non ascii search terms are quoted as utf8" {
+    let terms = rank_search_terms("東京 alpha")
+    assert terms.len() == 2u64
+    assert terms[0u64] == "\"東京\"*"
+    assert terms[1u64] == "\"alpha\"*"
+    provide { Sqlite } {
+        let texts: Vec<str> = ["東京タワー", "大阪"]
+        let scores = rank_texts(texts, "東京", RankMode.Any)?
+        assert scores[0u64] > 0.0
+        assert scores[1u64] == 0.0
+    }
+}
+
 test "rank texts all and any modes" {
     provide { Sqlite } {
     let texts: Vec<str> = ["alpha beta", "alpha only", "beta gamma", "delta"]

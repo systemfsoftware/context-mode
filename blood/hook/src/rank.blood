@@ -221,7 +221,7 @@ const RANK_QUERY: str = "SELECT rowid AS id, bm25(r) AS bm FROM r WHERE r MATCH 
 const RANK_SQLITE_ROW: i32 = 100i32
 const RANK_SQLITE_DONE: i32 = 101i32
 
-@derive(Eq)
+@derive(Copy, Eq)
 pub enum RankMode {
     All,
     Any,
@@ -338,20 +338,24 @@ pub fn rank_is_stopword(word: str) -> bool {
     false
 }
 
+fn rank_push_quoted_body(mut b: std.text.Builder, s: str) {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if d.c == '"' {
+            b.push_str("\"\"")
+        } else {
+            b.push_str(s[i..i + d.len].clone())
+        }
+        i += d.len
+    }
+}
+
 /// One FTS5 quoted prefix term for a raw word (" doubled inside the quotes).
 fn rank_quoted_prefix(word: str) -> str {
     let b = std.text.Builder.with_capacity(word.len() + 4u64)
     b.push_str("\"")
-    let i: u64 = 0u64
-    while i < word.len() {
-        let c = word.byte(i)
-        if c == '"' {
-            b.push_str("\"\"")
-        } else {
-            b.push_byte(c)
-        }
-        i += 1u64
-    }
+    rank_push_quoted_body(mut b, word)
     b.push_str("\"*")
     b.finish()
 }
