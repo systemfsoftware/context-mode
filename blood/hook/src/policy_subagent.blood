@@ -369,7 +369,8 @@ fn psa_builtin(agent: str, type: str) -> Option<PAgentDef> {
     .None
 }
 
-fn psa_native_shell(agent: str) -> Vec<str> {
+/// Native shell tool names for an agent; the single table shared by subagent planning and PreToolUse.
+pub fn psa_native_shell(agent: str) -> Vec<str> {
     if agent == "claude-code" {
         return ["Bash", "PowerShell"]
     } else if agent == "codex" {
@@ -386,6 +387,10 @@ fn psa_native_shell(agent: str) -> Vec<str> {
         return ["execute_bash", "execute_pwsh", "shell"]
     } else if agent == "zcode" {
         return ["Bash"]
+    } else if agent == "opencode" {
+        return ["bash"]
+    } else if agent == "pi" || agent == "omp" {
+        return ["bash", "powershell"]
     }
     []
 }

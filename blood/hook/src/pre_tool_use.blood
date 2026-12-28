@@ -877,35 +877,13 @@ fn ptu_decode(agent: str, root: std.json.Cursor) -> PDecoded needs { std.sys.Env
 }
 
 fn ptu_native_shell_has(agent: str, name: str) -> bool {
-    if agent == "claude-code" {
-        return name == "Bash" || name == "PowerShell"
-    }
-    if agent == "codex" {
-        return name == "Bash"
-    }
-    if agent == "gemini" {
-        return name == "run_shell_command"
-    }
-    if agent == "qwen" {
-        return name == "run_shell_command" || name == "Shell"
-    }
-    if agent == "copilot-cli" {
-        return name == "bash" || name == "powershell"
-    }
-    if agent == "vscode" {
-        return name == "run_in_terminal" || name == "runTerminalCommand" || name == "bash" || name == "powershell"
-    }
-    if agent == "kiro" {
-        return name == "execute_bash" || name == "execute_pwsh" || name == "shell"
-    }
-    if agent == "zcode" {
-        return name == "Bash"
-    }
-    if agent == "opencode" {
-        return name == "bash"
-    }
-    if agent == "pi" || agent == "omp" {
-        return name == "bash" || name == "powershell"
+    let shells = psa_native_shell(agent)
+    let i: u64 = 0
+    while i < shells.len() {
+        if shells[i] == name {
+            return true
+        }
+        i = i + 1u64
     }
     false
 }
