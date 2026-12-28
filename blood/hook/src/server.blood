@@ -1879,6 +1879,7 @@ priv fn idx_worker_run(rx: std.sync.Receiver<str>, lock: Shared<Mutex<u64>>, ctl
             }
         }
         if jobs.len() > 0u64 {
+            let moved = false
             let remaining = jobs.len()
             while remaining > 0u64 {
                 let slot = match (try { jobs.swap_remove(0u64)? }) {
@@ -1890,6 +1891,9 @@ priv fn idx_worker_run(rx: std.sync.Receiver<str>, lock: Shared<Mutex<u64>>, ctl
                 let params = params.clone()
                 match tool_dispatch_poll_job(move job) {
                     .Running(next) => {
+                        if next.poll_moved() {
+                            moved = true
+                        }
                         jobs.push_linear(ToolSlot { host_id, params, cancelled, job: next })
                     },
                     .Done(reply) => {
@@ -1901,7 +1905,7 @@ priv fn idx_worker_run(rx: std.sync.Receiver<str>, lock: Shared<Mutex<u64>>, ctl
                 }
                 remaining = remaining - 1u64
             }
-            if !processed {
+            if !processed && !moved && jobs.len() > 0u64 {
                 match rx.recv_timeout(2_000_000u64) {
                     .Ok(msg) => {
                         let hs = ctl.share()

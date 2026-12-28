@@ -768,6 +768,7 @@ pub struct ExecuteJob {
     can_journal: bool
     pending: Option<ExecPending>
     journal_deadline_ns: Option<u64>
+    poll_moved: bool
 }
 
 struct ExecPending {
@@ -804,6 +805,7 @@ pub fn execute_placeholder_job() -> ExecuteJob {
         can_journal: false
         pending: .None
         journal_deadline_ns: .None
+        poll_moved: false
     }
 }
 
@@ -868,6 +870,7 @@ fn exe_pending_error_job_full(
         can_journal
         pending: .Some(exe_pending(reply, key, path, .None))
         journal_deadline_ns: .None
+        poll_moved: false
     }
 }
 
@@ -1070,7 +1073,12 @@ pub fn execute_start(
         can_journal: true
         pending: .None
         journal_deadline_ns: .None
+        poll_moved: false
     }
+}
+
+pub fn execute_poll_moved(job: ExecuteJob) -> bool {
+    job.poll_moved
 }
 
 pub fn execute_cancel(mut job: ExecuteJob) -> () {
@@ -1100,37 +1108,31 @@ fn exe_finish_foreground(job: ExecuteJob, move res: ProcResult, exit_code: i64) 
         combined_b.push_str("\n${EXE_HOLD_NOTE}\n")
     }
     let combined = combined_b.into_str_lossy()
-    let full_bytes = idx_utf8_len(combined.clone())
+    let full_bytes = idx_utf8_len(combined)
     let language = job.input.language.clone()
     let code = job.input.code.clone()
     let is_error = exit_code != 0i64 && !(language == "shell" && exit_code == 1i64 && stderr_empty)
     let head = exe_summary_line(exit_code, full_bytes)
     let echo = if job.input.summary { exe_echo_block(language.clone(), code.clone()) } else { "".clone() }
     let bare = exit_code == 0i64 && !job.input.summary && combined != ""
-    let direct_b = std.bytes.Bytes.new()
-    if !bare {
-        direct_b.push_str(head.clone())
-        direct_b.push_str("\n")
-    }
-    if job.input.summary {
-        direct_b.push_str(echo.clone())
-        direct_b.push_str("\n")
-    }
-    direct_b.push_str(combined.clone())
-    let direct = direct_b.into_str_lossy()
-    let fits_b = std.bytes.Bytes.new()
-    fits_b.push_str(head.clone())
-    fits_b.push_str("\n")
-    if job.input.summary {
-        fits_b.push_str(echo.clone())
-        fits_b.push_str("\n")
-    }
-    fits_b.push_str(combined.clone())
-    let fits_len = idx_utf8_len(fits_b.into_str_lossy())
+    let fits_len = idx_utf8_len(head) + 1i64
+        + (if job.input.summary { idx_utf8_len(echo) + 1i64 } else { 0i64 })
+        + full_bytes
     let intent = job.input.intent.clone()
     let key_opt: Option<str> = .Some(execute_canonical_key(code.clone()))
     let path_opt: Option<str> = job.input.file.clone()
     if intent == "" && fits_len <= EXE_OUTPUT_CAP {
+        let direct_b = std.bytes.Bytes.new()
+        if !bare {
+            direct_b.push_str(head)
+            direct_b.push_str("\n")
+        }
+        if job.input.summary {
+            direct_b.push_str(echo)
+            direct_b.push_str("\n")
+        }
+        direct_b.push_str(combined)
+        let direct = direct_b.into_str_lossy()
         let reply = exe_reply(direct, is_error, full_bytes)
         return exe_pending(reply, key_opt, path_opt, .Some(exit_code))
     }
@@ -1141,7 +1143,7 @@ fn exe_finish_foreground(job: ExecuteJob, move res: ProcResult, exit_code: i64) 
     }
     let label = exe_source_label(code.clone())
     let budget = (if fits_len <= EXE_OUTPUT_CAP { EXE_OUTPUT_CAP } else { EXE_PREVIEW_BYTES })
-        - idx_utf8_len(head.clone())
+        - idx_utf8_len(head)
         - 2i64
         - exe_more_reserve(intent.clone(), label.clone())
     let created_ms = idx_now_ms()
@@ -1153,7 +1155,7 @@ fn exe_finish_foreground(job: ExecuteJob, move res: ProcResult, exit_code: i64) 
         "content".clone(),
         label.clone(),
         created_ms,
-        combined.clone(),
+        combined,
         "text".clone()
     )
     let stored_ok = match stored {
@@ -1288,6 +1290,7 @@ fn exe_try_journal(move job: ExecuteJob) -> ExecutePoll needs { Sqlite, std.sys.
 }
 
 pub fn execute_poll(move job: ExecuteJob) -> ExecutePoll needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, ProcHost } {
+    job.poll_moved = false
     if job.pending is .Some(_) {
         return exe_try_journal(move job)
     }
@@ -1305,6 +1308,7 @@ pub fn execute_poll(move job: ExecuteJob) -> ExecutePoll needs { Sqlite, std.sys
     }
     match run.poll() {
         .Running(rr) => {
+            job.poll_moved = rr.moved
             let old: Option<Run> = std.mem.replace(mut job.run, .Some(rr))
             match old {
                 .Some(oldr) => drop_run(move oldr),

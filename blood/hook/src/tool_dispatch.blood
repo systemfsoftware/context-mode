@@ -50,6 +50,12 @@ pub enum ToolJobPoll {
     Done(IndexReply),
 }
 
+pub fn ToolJob.poll_moved(job: ToolJob) -> bool {
+    match job {
+        ToolJob.Execute(j) => execute_poll_moved(j),
+    }
+}
+
 pub fn tool_dispatch_start_job(
     tool_name: str,
     params_raw: str,
@@ -59,8 +65,8 @@ pub fn tool_dispatch_start_job(
     session_id: str,
     store: u64
 ) -> ToolJob needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, ShimSafe } {
-    if tool_name == "ctx_execute" {
-        return ToolJob.Execute(execute_start(params_raw, agent, server_id, project_res, session_id, store))
+    if tool_name != "ctx_execute" {
+        assert false
     }
     ToolJob.Execute(execute_start(params_raw, agent, server_id, project_res, session_id, store))
 }

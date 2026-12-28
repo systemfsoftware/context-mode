@@ -308,6 +308,7 @@ pub struct Run {
     group_term_sent: bool
     group_gone: bool
     failed_start: bool
+    moved: bool
 }
 
 fn send_group_signal(mut r: Run, sig: i32) needs { ProcHost } {
@@ -364,6 +365,7 @@ fn failed_run(timeout_ns: u64, now: u64) -> Run {
         group_term_sent: false
         group_gone: false
         failed_start: true
+        moved: false
     }
 }
 
@@ -449,6 +451,7 @@ pub fn start(argv: Vec<str>, move opts: RunOptions) -> Run needs { std.sys.Proce
         group_term_sent: false
         group_gone: false
         failed_start: false
+        moved: false
     }
 }
 
@@ -597,6 +600,7 @@ fn bump_grace(mut r: Run, now: u64) {
 
 pub fn Run.poll(move run: Run) -> PollOutcome needs { std.sys.Process, ProcHost } {
     let r: Run = move run
+    r.moved = false
     if r.failed_start {
         r.final_exit_code = .None
         r.final_held = false
@@ -636,6 +640,7 @@ pub fn Run.poll(move run: Run) -> PollOutcome needs { std.sys.Process, ProcHost 
 
     // Feed stdin without blocking; a broken pipe is ignored, as before. At most 64 KiB per
     // poll so one large write cannot hold the loop.
+    let moved = false
     if !r.stdin_closed {
         let fed = 0u64
         while fed < 65536u64 {
@@ -663,6 +668,7 @@ pub fn Run.poll(move run: Run) -> PollOutcome needs { std.sys.Process, ProcHost 
                     }
                     r.stdin_off += n
                     fed += n
+                    moved = true
                 }
                 .Err(kind) => {
                     if kind is .WouldBlock { break }
@@ -674,9 +680,9 @@ pub fn Run.poll(move run: Run) -> PollOutcome needs { std.sys.Process, ProcHost 
         }
     }
 
-    // Bounded drains: at most 64 KiB per stream per poll, each buffer growing in place.
+    // Bounded drains: at most 256 KiB per stream per poll, each buffer growing in place.
     let out_read = 0u64
-    while !r.stdout_eof && out_read < 65536u64 {
+    while !r.stdout_eof && out_read < 262144u64 {
         match read_stdout_once(mut c, mut r.stdout) {
             .Eof => { r.stdout_eof = true }
             .Data { n } => {
@@ -687,7 +693,7 @@ pub fn Run.poll(move run: Run) -> PollOutcome needs { std.sys.Process, ProcHost 
         }
     }
     let err_read = 0u64
-    while !r.stderr_eof && err_read < 65536u64 {
+    while !r.stderr_eof && err_read < 262144u64 {
         match read_stderr_once(mut c, mut r.stderr) {
             .Eof => { r.stderr_eof = true }
             .Data { n } => {
@@ -696,6 +702,9 @@ pub fn Run.poll(move run: Run) -> PollOutcome needs { std.sys.Process, ProcHost 
             }
             .Idle => { break }
         }
+    }
+    if out_read > 0u64 || err_read > 0u64 {
+        moved = true
     }
 
     // Non-blocking child status; the first exit observation starts the grace and drain clocks.
@@ -759,5 +768,6 @@ pub fn Run.poll(move run: Run) -> PollOutcome needs { std.sys.Process, ProcHost 
     }
 
     stow_child(mut r, move c)
+    r.moved = moved
     PollOutcome.Running(r)
 }
