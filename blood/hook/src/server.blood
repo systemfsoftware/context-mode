@@ -1051,89 +1051,10 @@ priv fn idx_worker_handle_msg(
     let c = std.json.Cursor.new(bytes.view_of())
     let kind = match str_field(c, "kind") { .Some(v) => v, .None => "".clone() }
     if kind == "hook_store" {
-        let host_id = match raw_field(c, "hostIdRaw") { .Some(v) => v, .None => return true }
-        let params = match raw_field(c, "params") { .Some(v) => v, .None => "{}".clone() }
-        let pb = std.bytes.of_str(params.clone())
-        let root_opt = valid_json_root(pb.view_of())
-        let mut_ans = allow_answer()
-        let ev_opt: Option<HookEvent> = match root_opt {
-            .Some(r) => hook_decode_event(agent.clone(), r),
-            .None => .None,
-        }
-        match ev_opt {
-            .Some(ev) => {
-                let project_res = hook_resolve_project(agent.clone(), ev.session_id.clone(), ev.cwd.clone())
-                let project_opt: Option<HookProject> = match project_res {
-                    .Ok(p) => .Some(p),
-                    .NoProject { kind: pk } => {
-                        let message = "Project source ${pk} is missing. Fix: run ctx_doctor."
-                        mut_ans = hook_project_fault_at(agent.clone(), config_dir.clone(), "NO_PROJECT".clone(), message)
-                        .None
-                    },
-                    .NoGitDir { path: gp } => {
-                        let message = "No git repository at ${gp}. Fix: run context-mode inside a git repository."
-                        mut_ans = hook_project_fault_at(agent.clone(), config_dir.clone(), "NO_GIT_DIR".clone(), message)
-                        .None
-                    },
-                    .Error { label: el, message: em } => {
-                        mut_ans = hook_project_fault_at(agent.clone(), config_dir.clone(), el, em)
-                        .None
-                    },
-                }
-                match project_opt {
-                    .Some(project) => {
-                        if config_dir == "" {
-                            let he = HookStoreError { label: "NO_HOME".clone(), message: "Env var HOME is not set. Fix: set HOME to your home directory.".clone(), busy: false }
-                            mut_ans = hook_store_error_answer_at(agent.clone(), config_dir.clone(), ev.is_usage, he)
-                        } else {
-                            let rec = hook_store_ref_at(config_dir.clone(), project)
-                            let mut_db: Option<u64> = .None
-                            let si = 0u64
-                            while si < stores.len() {
-                                if stores[si].path == rec.db_path {
-                                    mut_db = .Some(stores[si].handle)
-                                    break
-                                }
-                                si = si + 1u64
-                            }
-                            let db_opt: Option<u64> = match mut_db {
-                                .Some(h) => .Some(h),
-                                .None => match open_store(rec.db_path.clone()) {
-                                    .Ok(h) => {
-                                        stores.push(StoreEntry { path: rec.db_path.clone(), handle: h })
-                                        .Some(h)
-                                    },
-                                    .Err(e) => {
-                                        mut_ans = hook_store_error_answer_at(agent.clone(), config_dir.clone(), ev.is_usage, hook_store_error(e))
-                                        .None
-                                    },
-                                },
-                            }
-                            match db_opt {
-                                .Some(db) => {
-                                    let _ = store_busy_timeout(db, HOOK_BUSY_MS)
-                                    if ev.is_usage {
-                                        mut_ans = hook_usage_with_store(agent.clone(), rec.clone(), db, ev.session_id.clone(), ev.turn)
-                                    } else {
-                                        mut_ans = hook_precompact_with_store_at(config_dir.clone(), agent.clone(), db, ev.session_id.clone())
-                                    }
-                                    let _ = store_busy_timeout(db, 5000i32)
-                                },
-                                .None => {},
-                            }
-                        }
-                    },
-                    .None => {},
-                }
-            },
+        match hook_store_job(msg.clone(), agent.clone(), config_dir.clone(), mut stores) {
+            .Some(line) => write_json_line(lock, line),
             .None => {},
         }
-        if mut_ans.stderr.len > 0 {
-            std.sys.Stdio.eprintln(mut_ans.stderr.clone())
-        }
-        let code: i64 = mut_ans.exit_code.to_i64()
-        let result = "{\"stdout\":${quote_json(mut_ans.stdout)},\"exitCode\":$code}"
-        write_json_line(lock, "{\"jsonrpc\":\"2.0\",\"id\":$host_id,\"result\":$result}")
         return true
     }
     if kind == "ctl" {

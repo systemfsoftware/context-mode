@@ -345,15 +345,15 @@ pub fn hook_store_error(e: StoreError) -> HookStoreError {
 }
 
 /// Open a project store for one hook process, with the hook's short lock wait.
-pub fn hook_open_store(project: HookProject) -> Result<u64, HookStoreError> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite } {
-    let rec = hook_store_ref(project)?
+pub fn hook_open_ref_store(rec: HookStoreRef) -> Result<u64, HookStoreError> needs { std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite } {
     let db = match open_store(rec.db_path.clone()) {
         .Ok(v) => v,
         .Err(e) => return .Err(hook_store_error(e)),
     }
-    let _ = Sqlite.busy_timeout(db, HOOK_BUSY_MS)
+    let _ = store_busy_timeout(db, HOOK_BUSY_MS)
     .Ok(db)
 }
+
 
 // ---------- event decode (PreCompact and Usage) ----------
 
@@ -636,28 +636,34 @@ pub fn hook_precompact_write(db: u64, agent: str, session_id: str) -> Result<(),
     .Ok(())
 }
 
-pub fn hook_precompact_with_store(agent: str, db: u64, session_id: str) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, Sqlite } {
-    match hook_precompact_write(db, agent.clone(), session_id) {
-        .Ok(_) => allow_answer(),
-        .Err(e) => hook_store_fault(agent, hook_store_error(e)),
+pub fn hook_event_with_store(agent: str, config_dir: str, rec: HookStoreRef, db: u64, ev: HookEvent) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite } {
+    if ev.is_usage {
+        return hook_usage_with_store(agent, rec, db, ev.session_id, ev.turn)
     }
+    hook_precompact_with_store_at(config_dir, agent, db, ev.session_id)
 }
 
 pub fn hook_precompact_answer(agent: str, session_id: str, cwd: str) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, ShimSafe, Sqlite } {
-    let project = match hook_project_of(agent.clone(), session_id.clone(), cwd) {
+    let project = match hook_project_of(agent.clone(), session_id.clone(), cwd.clone()) {
         .Ok(p) => p,
         .Err(ans) => return ans,
     }
-    let db = match hook_open_store(project) {
+    let rec = match hook_store_ref(project) {
+        .Ok(r) => r,
+        .Err(e) => return hook_store_fault(agent, e),
+    }
+    let db = match hook_open_ref_store(rec.clone()) {
         .Ok(v) => v,
         .Err(e) => return hook_store_fault(agent, e),
     }
-    let result = hook_precompact_write(db, agent.clone(), session_id)
-    close_store(db)
-    match result {
-        .Ok(_) => allow_answer(),
-        .Err(e) => hook_store_fault(agent, hook_store_error(e)),
+    let log_root = match data_root() {
+        .Some(r) => r,
+        .None => rec.config_dir.clone(),
     }
+    let ev = HookEvent { is_usage: false, agent: agent.clone(), session_id: session_id.clone(), cwd: cwd.clone(), turn: 0.0 }
+    let ans = hook_event_with_store(agent, log_root, rec, db, ev)
+    close_store(db)
+    ans
 }
 
 // ---------- Usage ----------
@@ -688,12 +694,6 @@ pub fn hook_journal_fault(message: str) -> Answer needs { std.sys.Stdio } {
     allow_answer()
 }
 
-pub fn hook_store_error_answer(agent: str, is_usage: bool, e: HookStoreError) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    if is_usage {
-        return hook_journal_fault(e.message)
-    }
-    hook_store_fault(agent, e)
-}
 
 pub fn hook_store_error_answer_at(agent: str, config_dir: str, is_usage: bool, e: HookStoreError) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     if is_usage {
@@ -1386,7 +1386,7 @@ pub fn hook_usage_with_store(agent: str, rec: HookStoreRef, db: u64, session_id:
 }
 
 pub fn hook_usage_answer(agent: str, session_id: str, cwd: str, turn: f64) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, ShimSafe, Sqlite } {
-    let project = match hook_project_of(agent.clone(), session_id.clone(), cwd) {
+    let project = match hook_project_of(agent.clone(), session_id.clone(), cwd.clone()) {
         .Ok(p) => p,
         .Err(ans) => return ans,
     }
@@ -1394,14 +1394,12 @@ pub fn hook_usage_answer(agent: str, session_id: str, cwd: str, turn: f64) -> An
         .Ok(r) => r,
         .Err(e) => return hook_journal_fault(e.message),
     }
-    let opened = open_store(rec.db_path.clone())
-    let db = match opened {
+    let db = match hook_open_ref_store(rec.clone()) {
         .Ok(v) => v,
-        .Err(e) => {
-            let he = hook_store_error(e)
+        .Err(he) => {
             if he.busy {
                 let at = std.time.wall_ns() / 1_000_000i64
-                let row = hook_usage_row(agent.clone(), rec.worktree.clone(), session_id, turn)
+                let row = hook_usage_row(agent.clone(), rec.worktree.clone(), session_id.clone(), turn)
                 let sp = hook_spool_row(rec, row, at)
                 return match sp {
                     .Ok(_) => allow_answer(),
@@ -1411,8 +1409,76 @@ pub fn hook_usage_answer(agent: str, session_id: str, cwd: str, turn: f64) -> An
             return hook_journal_fault(he.message)
         },
     }
-    let _ = store_busy_timeout(db, HOOK_BUSY_MS)
-    let ans = hook_usage_with_store(agent, rec, db, session_id, turn)
+    let ev = HookEvent { is_usage: true, agent: agent.clone(), session_id: session_id.clone(), cwd: cwd.clone(), turn: turn }
+    let ans = hook_event_with_store(agent, rec.config_dir.clone(), rec, db, ev)
     close_store(db)
     ans
+}
+
+fn hook_store_job_answer(agent: str, config_dir: str, ev: HookEvent, mut stores: Vec<StoreEntry>) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite } {
+    let project = match hook_resolve_project(agent.clone(), ev.session_id.clone(), ev.cwd.clone()) {
+        .Ok(p) => p,
+        .NoProject { kind: pk } => {
+            let message = "Project source ${pk} is missing. Fix: run ctx_doctor."
+            return hook_project_fault_at(agent.clone(), config_dir, "NO_PROJECT".clone(), message)
+        },
+        .NoGitDir { path: gp } => {
+            let message = "No git repository at ${gp}. Fix: run context-mode inside a git repository."
+            return hook_project_fault_at(agent.clone(), config_dir, "NO_GIT_DIR".clone(), message)
+        },
+        .Error { label: el, message: em } => {
+            return hook_project_fault_at(agent.clone(), config_dir, el, em)
+        },
+    }
+    if config_dir == "" {
+        let he = HookStoreError { label: "NO_HOME".clone(), message: "Env var HOME is not set. Fix: set HOME to your home directory.".clone(), busy: false }
+        return hook_store_error_answer_at(agent, config_dir, ev.is_usage, he)
+    }
+    let rec = hook_store_ref_at(config_dir.clone(), project)
+    let mut_db: Option<u64> = .None
+    let si = 0u64
+    while si < stores.len() {
+        if stores[si].path == rec.db_path {
+            mut_db = .Some(stores[si].handle)
+            break
+        }
+        si = si + 1u64
+    }
+    let db = match mut_db {
+        .Some(h) => h,
+        .None => match hook_open_ref_store(rec.clone()) {
+            .Ok(h) => {
+                stores.push(StoreEntry { path: rec.db_path.clone(), handle: h })
+                h
+            },
+            .Err(e) => return hook_store_error_answer_at(agent, config_dir, ev.is_usage, e),
+        },
+    }
+    let _ = store_busy_timeout(db, HOOK_BUSY_MS)
+    let ans = hook_event_with_store(agent, config_dir, rec, db, ev)
+    let _ = store_busy_timeout(db, 5000i32)
+    ans
+}
+
+pub fn hook_store_job(msg: str, agent: str, config_dir: str, mut stores: Vec<StoreEntry>) -> Option<str> needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite } {
+    let bytes = std.bytes.of_str(msg.clone())
+    let c = std.json.Cursor.new(bytes.view_of())
+    let host_id = match raw_field(c, "hostIdRaw") { .Some(v) => v, .None => return .None }
+    let params = match raw_field(c, "params") { .Some(v) => v, .None => "{}".clone() }
+    let pb = std.bytes.of_str(params)
+    let root_opt = valid_json_root(pb.view_of())
+    let ev_opt: Option<HookEvent> = match root_opt {
+        .Some(r) => hook_decode_event(agent.clone(), r),
+        .None => .None,
+    }
+    let ans = match ev_opt {
+        .Some(ev) => hook_store_job_answer(agent.clone(), config_dir, ev, mut stores),
+        .None => allow_answer(),
+    }
+    if ans.stderr.len > 0 {
+        std.sys.Stdio.eprintln(ans.stderr.clone())
+    }
+    let code: i64 = ans.exit_code.to_i64()
+    let result = "{\"stdout\":${quote_json(ans.stdout)},\"exitCode\":$code}"
+    .Some("{\"jsonrpc\":\"2.0\",\"id\":$host_id,\"result\":$result}")
 }
