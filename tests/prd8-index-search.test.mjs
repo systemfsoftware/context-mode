@@ -1973,6 +1973,7 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
       test("ctxSearch with a source stored only in another worktree names the scope that holds it (#1390)", async () => {
         const root = mkdtempSync(join(tmpdir(), "cm-se-1390b-"));
         try {
+          mkdirSync(join(root, "other-wt"));
           const ctx = ctxFor(root);
           const elsewhere = { ...ctx, project: { ...ctx.project, worktree: join(root, "other-wt") } };
           assert.equal((await ctxIndex.handler({ content: "alpha-token lives there", source: "notes-other" }, elsewhere)).isError, false);
@@ -3409,9 +3410,8 @@ describe("PRD-v2 section 8 / ctx_index", () => {
         ctxIndex.handler({ url: "http://docs.parity.test/page" }, ctxFor(root)));
       assert.equal(out.isError, false, out.text);
       assert.equal(p.seen[0]?.url, "http://docs.parity.test/page", "the proxy got the absolute URL");
-      const tls = await withDns({ "gateway.docker.internal": "127.0.0.1" }, () =>
-        withProxyEnv({ https_proxy: `http://gateway.docker.internal:${p.port}` }, () =>
-          ctxIndex.handler({ url: "https://docs.parity.test/page" }, ctxFor(root))));
+      const tls = await withProxyEnv({ https_proxy: `http://127.0.0.1:${p.port}` }, () =>
+        ctxIndex.handler({ url: "https://docs.parity.test/page" }, ctxFor(root)));
       assert.equal(tls.text, "Fetch failed: 403. Fix: check the URL or proxy.", "the CONNECT reached the proxy");
       assert.ok(p.seen.some((x) => x.method === "CONNECT" && x.url === "docs.parity.test:443"), JSON.stringify(p.seen));
     } finally {
