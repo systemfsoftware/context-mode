@@ -331,23 +331,23 @@ fn ensure_dir(dir: str) -> Result<(), StoreError> needs { std.sys.Fs } {
     }
 }
 
-fn remove_quiet(path: str) needs { Shim } {
+fn remove_quiet(path: str) needs { ShimSafe } {
     let bytes = std.bytes.of_str(path)
-    let _ = Shim.unlink(bytes.view_of())
+    let _ = ShimSafe.unlink(bytes.view_of())
 }
 
-fn remove_dir_quiet(path: str) needs { Shim } {
+fn remove_dir_quiet(path: str) needs { ShimSafe } {
     let bytes = std.bytes.of_str(path)
-    let _ = Shim.rmdir(bytes.view_of())
+    let _ = ShimSafe.rmdir(bytes.view_of())
 }
 
-fn cleanup_temp(tmp: str) needs { Shim } {
+fn cleanup_temp(tmp: str) needs { ShimSafe } {
     remove_quiet(tmp.clone())
     remove_quiet("${tmp}-wal")
     remove_quiet("${tmp}-shm")
 }
 
-fn publish_without_link(tmp: str, path: str) -> Result<(), StoreError> needs { std.sys.Fs, std.sys.Clock, Shim } {
+fn publish_without_link(tmp: str, path: str) -> Result<(), StoreError> needs { std.sys.Fs, std.sys.Clock, ShimSafe } {
     let claim = "${path}.publish"
     let started = std.time.wall_ns()
     loop {
@@ -358,7 +358,7 @@ fn publish_without_link(tmp: str, path: str) -> Result<(), StoreError> needs { s
                 if !pt_exists(path) {
                     let tmp_bytes = std.bytes.of_str(tmp)
                     let path_bytes = std.bytes.of_str(path)
-                    let mv = Shim.rename(tmp_bytes.view_of(), path_bytes.view_of())
+                    let mv = ShimSafe.rename(tmp_bytes.view_of(), path_bytes.view_of())
                     if mv != 0i32 {
                         remove_dir_quiet(claim)
                         return .Err(StoreError { code: ERR_IO, message: "publish context.db: rename failed", found: 0i64 })
@@ -389,7 +389,7 @@ fn publish_without_link(tmp: str, path: str) -> Result<(), StoreError> needs { s
     }
 }
 
-fn create_atomically(path: str) -> Result<(), StoreError> needs { Sqlite, std.sys.Fs, std.sys.Clock, Shim } {
+fn create_atomically(path: str) -> Result<(), StoreError> needs { Sqlite, std.sys.Fs, std.sys.Clock, ShimSafe } {
     let tmp = "${path}.tmp-${new_uuid()}"
     let tmp_bytes = std.bytes.of_str(tmp)
     let ebuf: Vec<u8> = Vec.filled<u8>(512u64, 0u8)
@@ -414,7 +414,7 @@ fn create_atomically(path: str) -> Result<(), StoreError> needs { Sqlite, std.sy
     }
     let tmp_bytes2 = std.bytes.of_str(tmp)
     let path_bytes = std.bytes.of_str(path)
-    let linked = Shim.link(tmp_bytes2.view_of(), path_bytes.view_of())
+    let linked = ShimSafe.link(tmp_bytes2.view_of(), path_bytes.view_of())
     if linked == 0i32 {
         remove_quiet(tmp)
         return .Ok(())
@@ -437,7 +437,7 @@ fn map_open_error(err: StoreError) -> StoreError {
 }
 
 pub fn open_store(path: str) -> Result<Shared<Mutex<u64>>, StoreError>
-    needs { Sqlite, std.sys.Fs, std.sys.Clock, Shim } {
+    needs { Sqlite, std.sys.Fs, std.sys.Clock, ShimSafe } {
     let parent: str = try { std.path.parent(path.clone())? } catch {
         _ => "",
     }
@@ -758,12 +758,12 @@ fn owner_parse_pid(s: str) -> i64 {
     if mut_v > 0i64 { mut_v } else { -1i64 }
 }
 
-fn owner_unlink(path: str) needs { Shim } {
+fn owner_unlink(path: str) needs { ShimSafe } {
     let b = std.bytes.of_str(path)
-    let _ = Shim.unlink(b.view_of())
+    let _ = ShimSafe.unlink(b.view_of())
 }
 
-fn store_list_live_owners(config_dir: str, project_key: str) -> Vec<str> needs { std.sys.Fs, Shim } {
+fn store_list_live_owners(config_dir: str, project_key: str) -> Vec<str> needs { std.sys.Fs, ShimSafe } {
     let out: Vec<str> = []
     let dir = std.path.join(std.path.join(std.path.join(config_dir.clone(), "projects"), project_key.clone()), "owners")
     let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { std.sys.Fs.list(dir.clone())? }
@@ -779,7 +779,7 @@ fn store_list_live_owners(config_dir: str, project_key: str) -> Vec<str> needs {
             match pt_read_text_lossy(file.clone()) {
                 .Some(text) => {
                     let pid = owner_parse_pid(text)
-                    if pid > 0i64 && Shim.pid_alive(pid) != 0i32 {
+                    if pid > 0i64 && ShimSafe.pid_alive(pid) != 0i32 {
                         out.push(name[0u64..name.len() - 4u64].clone())
                     } else {
                         owner_unlink(file)
@@ -813,7 +813,7 @@ pub fn store_stop_marker_exists(config_dir: str, server_id: str) -> bool needs {
     false
 }
 
-pub fn store_cleanup_server_owners(config_dir: str, server_id: str) needs { std.sys.Fs, Shim } {
+pub fn store_cleanup_server_owners(config_dir: str, server_id: str) needs { std.sys.Fs, ShimSafe } {
     let projects = std.path.join(config_dir.clone(), "projects")
     let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { std.sys.Fs.list(projects.clone())? }
     let entries = match listed {
@@ -833,7 +833,7 @@ pub fn store_cleanup_server_owners(config_dir: str, server_id: str) needs { std.
     }
 }
 
-fn store_rmtree(path: str) needs { std.sys.Fs, Shim } {
+fn store_rmtree(path: str) needs { std.sys.Fs, ShimSafe } {
     let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { std.sys.Fs.list(path.clone())? }
     let entries = match listed {
         .Ok(v) => v,
@@ -850,7 +850,7 @@ fn store_rmtree(path: str) needs { std.sys.Fs, Shim } {
         i = i + 1u64
     }
     let b = std.bytes.of_str(path)
-    let _ = Shim.rmdir(b.view_of())
+    let _ = ShimSafe.rmdir(b.view_of())
 }
 
 struct CleanupUnit {
@@ -972,7 +972,7 @@ fn cleanup_size_rows(db: u64) -> Result<Vec<CleanupSizeRow>, StoreError> needs {
     .Ok(out)
 }
 
-fn cleanup_project_tx(db: u64, config_dir: str, project_key: str, now_ms: i64) -> Result<i64, StoreError> needs { Sqlite, std.sys.Fs, Shim } {
+fn cleanup_project_tx(db: u64, config_dir: str, project_key: str, now_ms: i64) -> Result<i64, StoreError> needs { Sqlite, std.sys.Fs, ShimSafe } {
     if store_list_live_owners(config_dir, project_key).len() > 0u64 {
         return .Ok(0i64)
     }
@@ -1017,7 +1017,7 @@ fn cleanup_project_tx(db: u64, config_dir: str, project_key: str, now_ms: i64) -
 
 /// Row-level retention and the 500 MB size cap inside one write transaction, skipped when another
 /// live server owns the project. Returns the number of deleted sources.
-pub fn store_cleanup_project(store: Shared<Mutex<u64>>, config_dir: str, project_key: str) -> Result<i64, StoreError> needs { Sqlite, std.sys.Fs, std.sys.Clock, Shim } {
+pub fn store_cleanup_project(store: Shared<Mutex<u64>>, config_dir: str, project_key: str) -> Result<i64, StoreError> needs { Sqlite, std.sys.Fs, std.sys.Clock, ShimSafe } {
     let now_ms = std.time.wall_ns() / 1_000_000i64
     store.with_mutex({ mut h =>
         let db = h
@@ -1056,7 +1056,7 @@ fn store_last_access(db: u64) -> Result<i64, StoreError> needs { Sqlite } {
     .Ok(value)
 }
 
-fn sweep_one_tx(db: u64, config_dir: str, project_key: str, cutoff: i64) -> Result<bool, StoreError> needs { Sqlite, std.sys.Fs, Shim } {
+fn sweep_one_tx(db: u64, config_dir: str, project_key: str, cutoff: i64) -> Result<bool, StoreError> needs { Sqlite, std.sys.Fs, ShimSafe } {
     if store_list_live_owners(config_dir, project_key).len() != 0u64 {
         return .Ok(false)
     }
@@ -1064,7 +1064,7 @@ fn sweep_one_tx(db: u64, config_dir: str, project_key: str, cutoff: i64) -> Resu
     .Ok(access < cutoff)
 }
 
-fn sweep_one_project(db_path: str, config_dir: str, project_key: str, cutoff: i64) -> Result<bool, StoreError> needs { Sqlite, std.sys.Fs, std.sys.Clock, Shim } {
+fn sweep_one_project(db_path: str, config_dir: str, project_key: str, cutoff: i64) -> Result<bool, StoreError> needs { Sqlite, std.sys.Fs, std.sys.Clock, ShimSafe } {
     let st = open_store(db_path)?
     let result = st.with_mutex({ mut h =>
         let db = h
@@ -1093,7 +1093,7 @@ fn sweep_one_project(db_path: str, config_dir: str, project_key: str, cutoff: i6
 
 /// Delete whole projects with no live owner and no access for 14 days. Any open, prepare, step or
 /// busy error skips that project; the live-owner and age checks run inside BEGIN IMMEDIATE.
-pub fn store_sweep_dead_projects(config_dir: str) needs { Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Stdio, Shim } {
+pub fn store_sweep_dead_projects(config_dir: str) needs { Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Stdio, ShimSafe } {
     let projects = std.path.join(config_dir.clone(), "projects")
     let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { std.sys.Fs.list(projects.clone())? }
     let entries = match listed {
