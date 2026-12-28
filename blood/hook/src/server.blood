@@ -601,6 +601,24 @@ fn fail_pending(pending: Map<u64, str>, lock: Shared<Mutex<u64>>) -> () needs { 
     }
 }
 
+fn fail_ctl_message(msg: str, lock: Shared<Mutex<u64>>) -> () needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(msg)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let kind = match str_field(c, "kind") { .Some(v) => v, .None => "".clone() }
+    if kind != "mcp" && kind != "hook" { return }
+    if raw_field(c, "hostIdRaw") is .Some(host_id) {
+        emit_error(lock, host_id, -32603, "server.mjs child exited")
+    }
+}
+
+fn fail_queue(queue: Vec<str>, lock: Shared<Mutex<u64>>) -> () needs { std.sys.Stdio } {
+    let i: u64 = 0u64
+    while i < queue.len() {
+        fail_ctl_message(queue[i].clone(), lock)
+        i = i + 1u64
+    }
+}
+
 fn init_params_from(msg: str) -> str {
     let bytes = std.bytes.of_str(msg)
     let c = std.json.Cursor.new(bytes.view_of())
@@ -758,15 +776,18 @@ priv fn manage_child(move child: std.sys.IoChild, lock: Shared<Mutex<u64>>, rx: 
     let chunk = std.bytes.Bytes.with_capacity(65536)
     let init_params = init_params_from(first_msg)
     let init_line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":$init_params}"
-    if !child_send_line(mut child, init_line) {
-        shutdown_child(move child)
-        return
-    }
     // Queue the first request until initialize completes; a cancel of it before that is dropped.
     let first_bytes = std.bytes.of_str(first_msg)
     let first_c = std.json.Cursor.new(first_bytes.view_of())
     let first_kind = match str_field(first_c, "kind") { .Some(v) => v, .None => "".clone() }
     if first_kind == "shutdown" {
+        shutdown_child(move child)
+        return
+    }
+    if !child_send_line(mut child, init_line) {
+        if first_kind != "cancel" && first_kind != "host_reply" {
+            fail_ctl_message(first_msg.clone(), lock)
+        }
         shutdown_child(move child)
         return
     }
@@ -808,6 +829,8 @@ priv fn manage_child(move child: std.sys.IoChild, lock: Shared<Mutex<u64>>, rx: 
             }
             match (try { child.try_wait()? }) {
                 .Ok(.Some(_)) => {
+                    fail_pending(pending, lock)
+                    fail_queue(queue.clone(), lock)
                     shutdown_child(move child)
                     return
                 }
