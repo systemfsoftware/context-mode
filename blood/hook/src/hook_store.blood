@@ -1,0 +1,166 @@
+namespace context_mode_hook
+
+// Hook-side project lookup and store access. The command path opens and closes a store per hook
+// process; the server passes the handle owned by its index loop to the same store functions.
+
+pub const HOOK_BUSY_MS: i32 = 250i32
+
+pub struct HookProject {
+    pub agent: str
+    pub session_id: str
+    pub worktree: str
+    pub common_dir: Option<str>
+    pub source_kind: str
+}
+
+pub enum HookProjectResult {
+    Ok(HookProject),
+    NoProject { kind: str },
+    NoGitDir { path: str },
+    Error { label: str, message: str },
+}
+
+pub struct HookStoreError {
+    pub label: str
+    pub message: str
+    pub busy: bool
+}
+
+pub struct HookStoreRef {
+    pub config_dir: str
+    pub project_key: str
+    pub project_dir: str
+    pub db_path: str
+}
+
+fn hook_source_kind(agent: str) -> str {
+    if agent == "vscode" {
+        return "arg:workspaceFolder".clone()
+    }
+    "spawn-cwd".clone()
+}
+
+pub fn hook_resolve_project(agent: str, session_id: str, ev_cwd: str) -> HookProjectResult needs { std.sys.Env, std.sys.Fs } {
+    let source = hook_source_kind(agent.clone())
+    if ev_cwd == "" {
+        return .NoProject { kind: source }
+    }
+    match resolve_project(agent.clone(), ev_cwd.clone()) {
+        .Ok(p) => .Ok(HookProject {
+            agent: agent.clone(),
+            session_id: session_id.clone(),
+            worktree: p.worktree.clone(),
+            common_dir: p.common_dir,
+            source_kind: source,
+        }),
+        .NoProject => .NoProject { kind: source },
+        .NoGitDir => .NoGitDir { path: ev_cwd.clone() },
+        .Error => .Error { label: "Error".clone(), message: "project resolution failed".clone() },
+    }
+}
+
+fn hook_io_label(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "ENOENT",
+        .NotPermitted => "EACCES",
+        .Denied => "EPERM",
+        .Exists => "EEXIST",
+        _ => "EIO",
+    }
+}
+
+fn hook_io_error(kind: std.sys.IoKind, op: str, path: str) -> HookStoreError {
+    let detail = std.sys.IoKind.message(kind)
+    HookStoreError { label: hook_io_label(kind), message: "${detail}, ${op} '${path}'", busy: false }
+}
+
+pub fn hook_config_dir() -> Result<str, HookStoreError> needs { std.sys.Env, std.sys.Fs } {
+    let raw = match env_nonempty(DATA_DIR_ENV) {
+        .Some(v) => pt_path_resolve("", v),
+        .None => {
+            let home = match env_nonempty("HOME") {
+                .Some(v) => v,
+                .None => match env_nonempty("USERPROFILE") {
+                    .Some(v) => v,
+                    .None => return .Err(HookStoreError {
+                        label: "NO_HOME".clone(),
+                        message: "Env var HOME is not set. Fix: set HOME to your home directory.".clone(),
+                        busy: false,
+                    }),
+                },
+            }
+            if std.path.is_abs(home.clone()) {
+                std.path.join(home, ".context-mode")
+            } else {
+                std.path.join(pt_cwd(), std.path.join(home, ".context-mode"))
+            }
+        },
+    }
+    let made: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(raw.clone())? }
+    match made {
+        .Ok(_) => {}
+        .Err(e) => return .Err(hook_io_error(e.kind, "mkdir", raw.clone())),
+    }
+    match pt_real_existing(raw.clone()) {
+        .Some(r) => .Ok(r),
+        .None => .Ok(raw),
+    }
+}
+
+pub fn hook_store_ref(project: HookProject) -> Result<HookStoreRef, HookStoreError> needs { std.sys.Env, std.sys.Fs } {
+    let config_dir = hook_config_dir()?
+    let common = match project.common_dir {
+        .Some(c) => c.clone(),
+        .None => project.worktree.clone(),
+    }
+    let key = idx_sha256_prefix16(common)
+    let project_dir = std.path.join(std.path.join(config_dir.clone(), "projects"), key.clone())
+    let db_path = std.path.join(project_dir.clone(), "context.db")
+    .Ok(HookStoreRef {
+        config_dir,
+        project_key: key,
+        project_dir,
+        db_path,
+    })
+}
+
+pub fn hook_store_error(e: StoreError) -> HookStoreError {
+    match e.kind {
+        .DbGone => HookStoreError {
+            label: "DB_GONE".clone(),
+            message: "context.db is gone and its WAL file is still in place. Fix: run ctx_doctor once; it keeps the WAL file in a dated folder and starts a new index.".clone(),
+            busy: false,
+        },
+        .DbCorrupt => HookStoreError {
+            label: "DB_CORRUPT".clone(),
+            message: "context.db failed integrity_check. Fix: run ctx_doctor.".clone(),
+            busy: false,
+        },
+        .SchemaStale => HookStoreError {
+            label: "SCHEMA_STALE".clone(),
+            message: "context.db schema is version ${e.found}, expected ${SCHEMA_VERSION}. Fix: run ctx_doctor.".clone(),
+            busy: false,
+        },
+        .Sqlite => HookStoreError {
+            label: "Error".clone(),
+            message: e.message.clone(),
+            busy: e.code == 5i64,
+        },
+        _ => HookStoreError {
+            label: "Error".clone(),
+            message: e.message.clone(),
+            busy: false,
+        },
+    }
+}
+
+/// Open a project store for one hook process, with the hook's short lock wait.
+pub fn hook_open_store(project: HookProject) -> Result<u64, HookStoreError> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite } {
+    let rec = hook_store_ref(project)?
+    let db = match open_store(rec.db_path.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(hook_store_error(e)),
+    }
+    let _ = Sqlite.busy_timeout(db, HOOK_BUSY_MS)
+    .Ok(db)
+}
