@@ -28,13 +28,14 @@ import { AGENT_IDS } from "../src/core/contracts/agents.ts";
 import piExtension, { toolZodSchema } from "../src/entries/pi.ts";
 import * as opencodePlugin from "../src/entries/opencode.ts";
 import { spawnBundle } from "../e2e/harness/mcp-client.mjs";
+import { callBinaryTool } from "./_lib/binary-tools.mjs";
 
 describe("ADR-0005 tool registry", { concurrency: CONC }, () => {
   // Unit tests for src/core/tools/registry.ts (impl/11 §1). TOOLS holds the eight TypeScript handlers;
   // ctx_index is served by the Blood binary and its schema lives in blood/hook/tools.json -> TOOL_SURFACE.
 
-  test("TOOLS has exactly the 8 built tools in TOOL_ORDER order (ctx_index is served by Blood)", () => {
-    assert.deepEqual(TOOLS.map((t) => t.name), C.TOOL_ORDER.filter((name) => name !== "ctx_index"));
+  test("TOOLS has exactly the 7 built tools in TOOL_ORDER order (ctx_index and ctx_execute are served by Blood)", () => {
+    assert.deepEqual(TOOLS.map((t) => t.name), C.TOOL_ORDER.filter((name) => name !== "ctx_index" && name !== "ctx_execute"));
   });
 
   test("TOOLS is frozen", () => {
@@ -46,9 +47,9 @@ describe("ADR-0005 tool registry", { concurrency: CONC }, () => {
     assert.deepEqual(readOnlyNames, ["ctx_resume", "ctx_search", "ctx_stats"]);
   });
 
-  test("alwaysLoad is true only for ctx_execute", () => {
+  test("no built tool is alwaysLoad (ctx_execute is served by Blood)", () => {
     const alwaysLoadNames = TOOLS.filter((t) => t.alwaysLoad).map((t) => t.name);
-    assert.deepEqual(alwaysLoadNames, ["ctx_execute"]);
+    assert.deepEqual(alwaysLoadNames, []);
   });
 
   test("every ToolDef has a name, description, schema and handler", () => {
@@ -203,6 +204,13 @@ describe("ADR-0007 call shape on every host", () => {
     return a < 0 || b < 0 ? "" : description.slice(a + 1, b);
   }
   const builtByName = new Map(TOOLS.map((tool) => [tool.name, tool]));
+  const surfaceByName = new Map(TOOL_SURFACE.map((surface) => [surface.name, surface]));
+  const toolByName = (name) => {
+    const built = builtByName.get(name);
+    if (built !== undefined) return built;
+    const surface = surfaceByName.get(name);
+    return { name, description: surface.description, schema: toolZodSchema(surface) };
+  };
   const requiredOf = (surface) => {
     const built = builtByName.get(surface.name);
     return built === undefined
@@ -248,7 +256,7 @@ describe("ADR-0007 call shape on every host", () => {
   // Owner 2026-11-03 (D-TIC-PROMPT-1): "her yerde Code Mode felsefesini ... gormek istiyorum". The model reads the
   // ctx_execute description on every turn, so it says the principle in one plain line.
   test("ctx_execute description tells the agent to write code that prints only the answer (Code Mode)", () => {
-    const exec = TOOLS.find((t) => t.name === "ctx_execute");
+    const exec = TOOL_SURFACE.find((t) => t.name === "ctx_execute");
     assert.ok(exec.description.includes("Write code that prints only the answer, not the raw data."), exec.description);
     assert.ok(exec.description.length <= DESCRIPTION_CAP);
   });
@@ -266,8 +274,15 @@ describe("ADR-0007 call shape on every host", () => {
   ];
 
   for (const [name, input] of BAD) {
-    const tool = TOOLS.find((t) => t.name === name);
-    test(`checkCall ${name} ${JSON.stringify(input)}: one isError line that shows the exact call`, () => {
+    const tool = toolByName(name);
+    test(`checkCall ${name} ${JSON.stringify(input)}: one isError line that shows the exact call`, async () => {
+      if (name === "ctx_execute") {
+        const out = await callBinaryTool("claude-code", name, input, { cwd: repo });
+        assert.equal(out.isError, true);
+        assert.ok(oneLine(out.text), out.text);
+        assert.ok(showsCorrectCall(out.text, tool), out.text);
+        return;
+      }
       const out = checkCall(tool, input);
       assert.equal(out.ok, false);
       assert.ok(oneLine(out.line), out.line);
@@ -284,7 +299,7 @@ describe("ADR-0007 call shape on every host", () => {
   }
 
   for (const [name, input] of BAD) {
-    const tool = TOOLS.find((t) => t.name === name);
+    const tool = toolByName(name);
     test(`Pi ${name} ${JSON.stringify(input)}: the thrown line shows the exact call`, async () => {
       const pi = await fakePi();
       await assert.rejects(
@@ -329,11 +344,11 @@ describe("ADR-0007 call shape on every host", () => {
     assert.match(text, /Correct call: ctx_execute\(\{language:"[a-z]+",code:"echo repro-1438"\}\)$/);
   });
 
-  test("#1438 checkCall ctx_execute {code} only: the corrected call is a copy of the caller's args plus language", () => {
-    const out = checkCall(TOOLS.find((t) => t.name === "ctx_execute"), { code: "echo repro-1438" });
-    assert.equal(out.ok, false);
-    assert.ok(oneLine(out.line), out.line);
-    assert.ok(out.line.includes('Correct call: ctx_execute({language:"shell",code:"echo repro-1438"})'), out.line);
+  test("#1438 checkCall ctx_execute {code} only: the corrected call is a copy of the caller's args plus language", async () => {
+    const out = await callBinaryTool("claude-code", "ctx_execute", { code: "echo repro-1438" }, { cwd: repo });
+    assert.equal(out.isError, true);
+    assert.ok(oneLine(out.text), out.text);
+    assert.ok(out.text.includes('Correct call: ctx_execute({language:"shell",code:"echo repro-1438"})'), out.text);
   });
 
   // #1354, #1353: Pi with a JSON-schema model fills every optional field with its zero value.
