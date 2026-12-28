@@ -7,9 +7,10 @@ pub fn hook_answer(agent: str, root: std.json.Cursor) -> Option<Answer> needs { 
     }
     match hook_decode_event(agent.clone(), root) {
         .Some(ev) => {
-            if !ev.is_usage {
-                return Option.Some(hook_precompact_answer(agent, ev.session_id, ev.cwd))
+            if ev.is_usage {
+                return Option.Some(hook_usage_answer(agent, ev.session_id, ev.cwd, ev.turn))
             }
+            return Option.Some(hook_precompact_answer(agent, ev.session_id, ev.cwd))
         },
         .None => {}
     }

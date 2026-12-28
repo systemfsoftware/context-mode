@@ -418,3 +418,50 @@ pub fn hook_precompact_answer(agent: str, session_id: str, cwd: str) -> Answer n
         .Err(e) => hook_store_fault(agent, hook_store_error(e)),
     }
 }
+
+// ---------- Usage ----------
+
+fn hook_usage_row(agent: str, project: HookProject, session_id: str, turn: i64) -> HookRow {
+    HookRow {
+        session_id: session_id.clone(),
+        worktree: project.worktree.clone(),
+        agent: agent.clone(),
+        kind: "cost".clone(),
+        tool: .None,
+        key: .None,
+        path: .None,
+        ok: 1i64,
+        exit_code: .None,
+        bytes: 0i64,
+        body: "".clone(),
+        turn: turn,
+        sandbox_bytes: 0i64,
+        returned_bytes: 0i64,
+        subagent: .None,
+        call_id: .None,
+    }
+}
+
+fn hook_journal_fault(message: str) -> Answer needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("hooks: journal write failed: ${message}")
+    allow_answer()
+}
+
+pub fn hook_usage_answer(agent: str, session_id: str, cwd: str, turn: i64) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, ShimSafe, Sqlite } {
+    let project = match hook_project_of(agent.clone(), session_id.clone(), cwd) {
+        .Ok(p) => p,
+        .Err(ans) => return ans,
+    }
+    let at = std.time.wall_ns() / 1_000_000i64
+    let db = match hook_open_store(project.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return hook_journal_fault(e.message),
+    }
+    let row = hook_usage_row(agent.clone(), project, session_id, turn)
+    let result = store_append_hook_row(db, row, at)
+    close_store(db)
+    match result {
+        .Ok(_) => allow_answer(),
+        .Err(e) => hook_journal_fault(hook_store_error(e).message),
+    }
+}
