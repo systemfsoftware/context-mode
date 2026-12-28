@@ -174,7 +174,7 @@ pub fn pd_is_user_policy_deny(reason: str, agent: str) -> bool {
     reason == pd_with_prefix(PD_PARSE_ERROR_DENY_LINE, agent)
 }
 
-fn pd_is_shell_language(lang: Option<str>) -> bool {
+pub fn pd_is_shell_language(lang: Option<str>) -> bool {
     let language = match lang {
         .Some(v) => v,
         .None => return false,
@@ -580,6 +580,7 @@ fn pd_dump_runs_then_replaces(agent: str) -> bool {
 
 fn pd_has_native_read(agent: str) -> bool {
     agent == "claude-code" || agent == "gemini" || agent == "qwen" || agent == "vscode" || agent == "zcode"
+        || agent == "pi" || agent == "omp" || agent == "opencode"
 }
 
 pub fn pd_is_subagent_call(agent_id: Option<str>) -> bool {

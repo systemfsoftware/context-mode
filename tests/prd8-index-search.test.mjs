@@ -7,6 +7,8 @@
 //      http.request through the parity shim, so a concurrent neighbour would see the change.
 
 import "./e2e/_parity-net-shim.mjs";
+import { pathToFileURL } from "node:url";
+process.env.NODE_OPTIONS = [process.env.NODE_OPTIONS, `--import=${pathToFileURL(join(import.meta.dirname, "e2e/_parity-net-shim.mjs")).href}`].filter(Boolean).join(" ");
 import { test, before, after, describe } from "node:test";
 import { CONC } from "./_lib/concurrency.mjs";
 import assert from "node:assert/strict";
@@ -24,11 +26,12 @@ import { selectChunks, selectChunksInMemory } from "../src/core/index/select.ts"
 import { shapeDigest, jsonShape, lineShape } from "../src/core/index/shape.ts";
 import { buildUnits } from "../src/core/index/units.ts";
 import { pickRecall, pickUnits, unitLine } from "../src/core/compaction/recall.ts";
-import { walkDir } from "../src/core/index/walk.ts";
 import { appendEvent } from "../src/core/journal/append.ts";
 import { blankTokens, isWordChar, wordTokens } from "../src/core/store/words.ts";
 import ts from "typescript";
-import { ctxIndex } from "../src/core/tools/index.ts";
+import { ctxIndex, folderLabels } from "./_lib/binary-tools.mjs";
+import { TOOL_SURFACE } from "../src/prompt/_generated.ts";
+import { toolZodSchema } from "../src/entries/pi.ts";
 import { ctxExecute } from "../src/core/tools/execute.ts";
 import { ctxBatch } from "../src/core/tools/batch.ts";
 import { ctxStats } from "../src/core/tools/stats.ts";
@@ -36,7 +39,7 @@ import { ctxPurge } from "../src/core/tools/purge.ts";
 import { buildReport, buildReportHead } from "../src/core/ops/report.ts";
 import http, { createServer } from "node:http";
 import https from "node:https";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { safeFetch } from "../src/core/sandbox/fetch.ts";
 import dns from "node:dns";
@@ -736,8 +739,8 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
 
     // Moved from tests/index/walk.test.mjs
     describe("PRD-v2 section 8 / directory walk", () => {
-      // Unit tests for src/core/index/walk.ts (impl/05 §1).
-      // walkDir(root, containmentRoot): WalkFile[]. Nested .gitignore incl. negation, no regex, symlink containment.
+      // Folder indexing through the native binary (impl/05 §1): nested .gitignore incl. negation, no regex,
+      // symlink containment, deterministic traversal order.
 
 
 
@@ -758,10 +761,10 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
         return root;
       }
 
-      test("walkDir returns regular files, skipping .git unconditionally", () => {
+      test("folder indexing returns regular files, skipping .git unconditionally", async () => {
         const root = tree();
         try {
-          const files = walkDir(root, root).map((f) => f.relPath).sort();
+          const files = (await folderLabels(root)).map((f) => f.replaceAll("\\", "/"));
           assert.ok(!files.some((f) => f.startsWith(".git")));
           assert.ok(files.includes("a.txt"));
         } finally {
@@ -769,29 +772,34 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
         }
       });
 
-      test("walkDir honours nested .gitignore with a negation override", () => {
+      test("folder indexing honours nested .gitignore with a negation override", async () => {
         const root = tree();
         try {
-          const files = walkDir(root, root).map((f) => f.relPath);
-          assert.ok(!files.includes(join("sub", "ignored.log")));
-          assert.ok(files.includes(join("sub", "keep.log")));
+          const files = (await folderLabels(root)).map((f) => f.replaceAll("\\", "/"));
+          assert.ok(!files.includes("sub/ignored.log"));
+          assert.ok(files.includes("sub/keep.log"));
         } finally {
           rmSync(root, { recursive: true, force: true });
         }
       });
 
-      test("walkDir throws OUTSIDE_ROOT when root is not inside containmentRoot", () => {
+      test("ctx_index rejects a path outside the project", async () => {
         const root = mkdtempSync(join(tmpdir(), "cm-walk2-"));
         const outerContain = mkdtempSync(join(tmpdir(), "cm-walk2-contain-"));
         try {
-          assert.throws(() => walkDir(root, outerContain), /OUTSIDE_ROOT|outside the project/);
+          writeFileSync(join(outerContain, "secret.txt"), "s");
+          const { binaryProject } = await import("./_lib/binary-tools.mjs");
+          const ctx = { project: binaryProject(root, { configDir: root }), sessionId: "w", turn: 1, signal: new AbortController().signal };
+          const out = await ctxIndex.handler({ path: join(outerContain, "secret.txt") }, ctx);
+          assert.equal(out.isError, true);
+          assert.match(out.text, /outside the project/);
         } finally {
           rmSync(root, { recursive: true, force: true });
           rmSync(outerContain, { recursive: true, force: true });
         }
       });
 
-      test("walkDir skips a symlink that escapes containment, without throwing for the whole walk", () => {
+      test("folder indexing skips a symlink that escapes containment, without failing the whole walk", async () => {
         if (process.platform === "win32") return;
         const root = mkdtempSync(join(tmpdir(), "cm-walk3-"));
         const outside = mkdtempSync(join(tmpdir(), "cm-walk3-outside-"));
@@ -799,7 +807,7 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
         writeFileSync(join(root, "a.txt"), "a");
         try {
           symlinkSync(join(outside, "secret.txt"), join(root, "link.txt"));
-          const files = walkDir(root, root).map((f) => f.relPath);
+          const files = (await folderLabels(root)).map((f) => f.replaceAll("\\", "/"));
           assert.ok(files.includes("a.txt"));
           assert.ok(!files.includes("link.txt"));
         } finally {
@@ -808,28 +816,30 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
         }
       });
 
-      test("walkDir '**' pattern matches zero or more whole segments", () => {
+      test("folder indexing '**' pattern matches zero or more whole segments", async () => {
         const root = mkdtempSync(join(tmpdir(), "cm-walk4-"));
         mkdirSync(join(root, "x", "y"), { recursive: true });
         writeFileSync(join(root, ".gitignore"), "a/**/b\n");
         mkdirSync(join(root, "a", "b"), { recursive: true });
         writeFileSync(join(root, "a", "b", "f.txt"), "f");
         try {
-          const files = walkDir(root, root).map((f) => f.relPath);
-          assert.ok(!files.some((f) => f.startsWith(join("a", "b"))));
+          const files = (await folderLabels(root)).map((f) => f.replaceAll("\\", "/"));
+          assert.ok(!files.some((f) => f.startsWith("a/b")));
         } finally {
           rmSync(root, { recursive: true, force: true });
         }
       });
 
-      test("walkDir returns a deterministic directory-then-name sort order", () => {
-        const root = tree();
+      test("folder indexing returns a deterministic directory-then-name sort order", async () => {
+        const root1 = tree();
+        const root2 = tree();
         try {
-          const files1 = walkDir(root, root).map((f) => f.relPath);
-          const files2 = walkDir(root, root).map((f) => f.relPath);
+          const files1 = (await folderLabels(root1)).map((f) => f.replaceAll("\\", "/"));
+          const files2 = (await folderLabels(root2)).map((f) => f.replaceAll("\\", "/"));
           assert.deepEqual(files1, files2);
         } finally {
-          rmSync(root, { recursive: true, force: true });
+          rmSync(root1, { recursive: true, force: true });
+          rmSync(root2, { recursive: true, force: true });
         }
       });
 
@@ -843,18 +853,18 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
         }
         return root;
       }
-      const rels = (root) => walkDir(root, root).map((f) => f.relPath.split("\\").join("/"));
+      const rels = async (root) => (await folderLabels(root)).map((f) => f.split("\\").join("/"));
 
-      test("[M2] GP5/globstar-zero-depth: docs/**/*.md matches docs/top.md (zero dirs) and docs/a/b/deep.md (#1291)", () => {
+      test("[M2] GP5/globstar-zero-depth: docs/**/*.md matches docs/top.md (zero dirs) and docs/a/b/deep.md (#1291)", async () => {
         const root = build({ ".gitignore": "docs/**/*.md\n", "docs/top.md": "t", "docs/top.txt": "t", "docs/a/b/deep.md": "d", "x/docs/top.md": "x", "x/keep.txt": "k" });
         try {
-          assert.deepEqual(rels(root), [".gitignore", "docs/top.txt", "x/keep.txt"]);
+          assert.deepEqual(await rels(root), [".gitignore", "docs/top.txt", "x/keep.txt"]);
         } finally {
           rmSync(root, { recursive: true, force: true });
         }
       });
 
-      test("[M2] GP5/nested-gitignore-negation: a/.gitignore ignoring x drops a/x; negation re-includes (#1292)", () => {
+      test("[M2] GP5/nested-gitignore-negation: a/.gitignore ignoring x drops a/x; negation re-includes (#1292)", async () => {
         const root = build({
           "a/.gitignore": "x\n*.log\n!keep.log\n",
           "a/x": "1", "a/y": "2", "a/b/x": "3", "a/keep.log": "k", "a/drop.log": "d",
@@ -863,16 +873,16 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
           "build/keep.txt": "k", "build/drop.txt": "d",
         });
         try {
-          assert.deepEqual(rels(root), [".gitignore", "x", "a/.gitignore", "a/keep.log", "a/y", "build/keep.txt"]);
+          assert.deepEqual(await rels(root), [".gitignore", "x", "a/.gitignore", "a/keep.log", "a/y", "build/keep.txt"]);
         } finally {
           rmSync(root, { recursive: true, force: true });
         }
       });
 
-      test("walkDir: a negation cannot re-include a file whose parent directory is excluded", () => {
+      test("folder indexing: a negation cannot re-include a file whose parent directory is excluded", async () => {
         const root = build({ ".gitignore": "build/\n!build/keep.txt\n", "build/keep.txt": "k", "a.txt": "a" });
         try {
-          assert.deepEqual(rels(root), [".gitignore", "a.txt"]);
+          assert.deepEqual(await rels(root), [".gitignore", "a.txt"]);
         } finally {
           rmSync(root, { recursive: true, force: true });
         }
@@ -1963,6 +1973,7 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
       test("ctxSearch with a source stored only in another worktree names the scope that holds it (#1390)", async () => {
         const root = mkdtempSync(join(tmpdir(), "cm-se-1390b-"));
         try {
+          mkdirSync(join(root, "other-wt"));
           const ctx = ctxFor(root);
           const elsewhere = { ...ctx, project: { ...ctx.project, worktree: join(root, "other-wt") } };
           assert.equal((await ctxIndex.handler({ content: "alpha-token lives there", source: "notes-other" }, elsewhere)).isError, false);
@@ -3049,11 +3060,11 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
 
     /** A minimal MCP stdio client: newline-delimited JSON-RPC, one request at a time. */
     async function mcpRun(host, home, proj, calls) {
-      const args = [join(pkg, "server.mjs"), "--agent", host];
+      const args = [join(pkg, "hook"), "server", "--agent", host];
       if (host === "vscode") args.push("--workspace-folder", proj);
       const env = { ...process.env, HOME: home, USERPROFILE: home, NODE_OPTIONS: `--import=${pathToFileURL(SHIM).href}` };
       delete env.CLAUDE_PROJECT_DIR;
-      const child = spawn(process.execPath, args, { cwd: proj, env, stdio: ["pipe", "pipe", "pipe"] });
+      const child = spawn(args[0], args.slice(1), { cwd: proj, env, stdio: ["pipe", "pipe", "pipe"] });
       let buf = "";
       let stderr = "";
       let id = 0;
@@ -3213,7 +3224,9 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
       assert.equal(piRow.installMode, "in-process");
       assert.equal(piRow.config, undefined, "setup must not write an MCP server entry for pi");
       // opencode is spawn-cwd: its MCP entry is valid and covered by the test above.
-      assert.deepEqual(rows.find((r) => r.id === "opencode").config.value.command.slice(-2), ["--agent", "opencode"]);
+      const opencodeCommand = rows.find((r) => r.id === "opencode").config.value.command;
+      assert.ok(Array.isArray(opencodeCommand));
+      assert.equal(opencodeCommand[opencodeCommand.indexOf("--agent") + 1], "opencode");
     });
   });
 });
@@ -3397,9 +3410,8 @@ describe("PRD-v2 section 8 / ctx_index", () => {
         ctxIndex.handler({ url: "http://docs.parity.test/page" }, ctxFor(root)));
       assert.equal(out.isError, false, out.text);
       assert.equal(p.seen[0]?.url, "http://docs.parity.test/page", "the proxy got the absolute URL");
-      const tls = await withDns({ "gateway.docker.internal": "127.0.0.1" }, () =>
-        withProxyEnv({ https_proxy: `http://gateway.docker.internal:${p.port}` }, () =>
-          ctxIndex.handler({ url: "https://docs.parity.test/page" }, ctxFor(root))));
+      const tls = await withProxyEnv({ https_proxy: `http://127.0.0.1:${p.port}` }, () =>
+        ctxIndex.handler({ url: "https://docs.parity.test/page" }, ctxFor(root)));
       assert.equal(tls.text, "Fetch failed: 403. Fix: check the URL or proxy.", "the CONNECT reached the proxy");
       assert.ok(p.seen.some((x) => x.method === "CONNECT" && x.url === "docs.parity.test:443"), JSON.stringify(p.seen));
     } finally {
@@ -3427,7 +3439,7 @@ describe("PRD-v2 section 8 / ctx_index", () => {
   test("[M2-review] ctx_execute, ctx_batch, ctx_index schemas name the fix for an unknown key (00 §5.2 step 1)", async () => {
     const { ctxExecuteSchema } = await import("../src/core/tools/execute.ts");
     const { ctxBatchSchema } = await import("../src/core/tools/batch.ts");
-    const { ctxIndexSchema } = await import("../src/core/tools/index.ts");
+    const ctxIndexSchema = toolZodSchema(TOOL_SURFACE.find((t) => t.name === "ctx_index"));
     for (const [schema, input] of [[ctxExecuteSchema, { language: "shell", code: "x", bogus: 1 }], [ctxBatchSchema, { commands: ["x"], queries: ["x"], bogus: 1 }], [ctxIndexSchema, { content: "x", bogus: 1 }]]) {
       const r = schema.safeParse(input);
       assert.equal(r.success, false);

@@ -9,7 +9,7 @@ import { test, before, after, describe } from "node:test";
 import { CONC } from "./_lib/concurrency.mjs";
 import { rewriteWindowsBuildTools as rw } from "../src/core/sandbox/win-build.ts";
 import { ctxExecute } from "../src/core/tools/execute.ts";
-import { ctxIndex } from "../src/core/tools/index.ts";
+import { ctxIndex } from "./_lib/binary-tools.mjs";
 import { ctxSearch } from "../src/core/tools/search.ts";
 
 describe("ADR-0017: every v1 PreToolUse call through the built v2 hook bundle", () => {

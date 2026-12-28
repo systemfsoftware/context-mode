@@ -21,7 +21,7 @@ import piExtension from "../src/entries/pi.ts";
 import { ctxResume } from "../src/core/tools/resume.ts";
 import { pickRecall, recallLine } from "../src/core/compaction/recall.ts";
 import { ctxSearch } from "../src/core/tools/search.ts";
-import { ctxIndex } from "../src/core/tools/index.ts";
+import { ctxIndex } from "./_lib/binary-tools.mjs";
 import { ftsInsert, insertUnits, queryUnits } from "../src/core/store/fts.ts";
 import { indexText } from "../src/core/index/text.ts";
 

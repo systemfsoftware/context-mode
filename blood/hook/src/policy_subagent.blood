@@ -369,7 +369,8 @@ fn psa_builtin(agent: str, type: str) -> Option<PAgentDef> {
     .None
 }
 
-fn psa_native_shell(agent: str) -> Vec<str> {
+/// Native shell tool names for an agent; the single table shared by subagent planning and PreToolUse.
+pub fn psa_native_shell(agent: str) -> Vec<str> {
     if agent == "claude-code" {
         return ["Bash", "PowerShell"]
     } else if agent == "codex" {
@@ -386,6 +387,10 @@ fn psa_native_shell(agent: str) -> Vec<str> {
         return ["execute_bash", "execute_pwsh", "shell"]
     } else if agent == "zcode" {
         return ["Bash"]
+    } else if agent == "opencode" {
+        return ["bash"]
+    } else if agent == "pi" || agent == "omp" {
+        return ["bash", "powershell"]
     }
     []
 }
@@ -526,10 +531,22 @@ fn psa_unique(names: Vec<str>) -> Vec<str> {
     out
 }
 
-pub fn tool_set_for_agent_type(agent: str, project_dir: str, agent_id: Option<str>, agent_type: Option<str>) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Fs } {
+pub fn tool_set_for_agent_type(agent: str, project_dir: str, agent_id: Option<str>, agent_type: Option<str>, manifest_tools: Option<Vec<str>>) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Fs } {
     match agent_id {
         .None => return .None,
         .Some(v) => if v == "" { return .None },
+    }
+    match manifest_tools {
+        .Some(list) => {
+            let out: Vec<str> = []
+            let i: u64 = 0
+            while i < list.len() {
+                out.push(psa_norm(agent, list[i]))
+                i += 1
+            }
+            return Option.Some(psa_unique(out))
+        },
+        .None => {},
     }
     let type = match agent_type {
         .Some(v) => v,

@@ -321,10 +321,12 @@ pub fn idx_resolve_project(agent: str, meta_raw: str, forward: Vec<str>, client_
     } else {
         agent.clone()
     }
-    if eff_agent == "pi" || eff_agent == "omp" {
-        return .Err(.NoProject("pi:ctx.cwd".clone()))
-    }
-    let ev_cwd: str = if eff_agent == "vscode" {
+    let ev_cwd: str = if eff_agent == "pi" || eff_agent == "omp" {
+        match idx_workspace_from_meta(meta_raw.clone()) {
+            .Some(v) => v,
+            .None => return .Err(.NoProject("pi:ctx.cwd".clone())),
+        }
+    } else if eff_agent == "vscode" {
         match idx_arg_value(forward, "--workspace-folder") {
             .Some(v) => {
                 if v == "" || v == "$${workspaceFolder}" {
