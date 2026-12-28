@@ -1693,8 +1693,18 @@ fn finish_fetch_call(
     let project_raw = match raw_field(jc, "project") { .Some(v) => v, .None => "{}".clone() }
     let tool_name = match str_field(jc, "tool") { .Some(v) => v, .None => "ctx_index".clone() }
     let project_res = idx_parse_project_result(project_raw)
-    let db = match worker_store_handle(mut stores, project_res.clone(), config_dir.clone(), server_id.clone()) {
+    let db = match worker_store_handle(mut stores, project_res.clone()) {
         .Ok(v) => v,
+        .Err(e) => {
+            if !suppress {
+                let reply = idx_error_reply(idx_store_error_line(e))
+                write_tool_reply(lock, host_id, params, reply)
+            }
+            return
+        },
+    }
+    match worker_store_settle(mut stores, project_res.clone(), config_dir.clone(), server_id.clone()) {
+        .Ok(_) => {}
         .Err(e) => {
             if !suppress {
                 let reply = idx_error_reply(idx_store_error_line(e))
@@ -1717,6 +1727,7 @@ fn finish_fetch_call(
 struct StoreEntry {
     path: str
     handle: u64
+    settled: bool
 }
 
 fn close_all_stores(stores: Vec<StoreEntry>) needs { Sqlite } {
@@ -1729,10 +1740,8 @@ fn close_all_stores(stores: Vec<StoreEntry>) needs { Sqlite } {
 
 fn worker_store_handle(
     mut stores: Vec<StoreEntry>,
-    project_res: IdxProjectResult,
-    config_dir: str,
-    server_id: str
-) -> Result<u64, StoreError> needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ShimSafe } {
+    project_res: IdxProjectResult
+) -> Result<u64, StoreError> needs { Sqlite, std.sys.Fs, std.sys.Clock, ShimSafe } {
     if !project_res.ok {
         return .Ok(0u64)
     }
@@ -1748,19 +1757,39 @@ fn worker_store_handle(
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
-    match store_cleanup_project(db, config_dir.clone(), project.project_key.clone()) {
-        .Ok(_) => {}
-        .Err(e) => {
-            close_store(db)
-            return .Err(e)
-        },
-    }
-    if !idx_write_owner(config_dir.clone(), project.project_key.clone(), server_id) {
-        close_store(db)
-        return .Err(StoreError { kind: .Io, code: 0i64, message: "owner write failed".clone(), found: 0i64 })
-    }
-    stores.push(StoreEntry { path: project.db_path.clone(), handle: db })
+    stores.push(StoreEntry { path: project.db_path.clone(), handle: db, settled: false })
     .Ok(db)
+}
+
+fn worker_store_settle(
+    mut stores: Vec<StoreEntry>,
+    project_res: IdxProjectResult,
+    config_dir: str,
+    server_id: str
+) -> Result<(), StoreError> needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ShimSafe } {
+    if !project_res.ok {
+        return .Ok(())
+    }
+    let project = project_res.project.clone()
+    let i = 0u64
+    while i < stores.len() {
+        if stores[i].path == project.db_path {
+            if stores[i].settled {
+                return .Ok(())
+            }
+            match store_cleanup_project(stores[i].handle, config_dir.clone(), project.project_key.clone()) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(e),
+            }
+            if !idx_write_owner(config_dir.clone(), project.project_key.clone(), server_id) {
+                return .Err(StoreError { kind: .Io, code: 0i64, message: "owner write failed".clone(), found: 0i64 })
+            }
+            stores[i].settled = true
+            return .Ok(())
+        }
+        i = i + 1u64
+    }
+    .Ok(())
 }
 
 fn write_tool_reply(lock: Shared<Mutex<u64>>, host_id: str, params: str, reply: IndexReply) -> () needs { std.sys.Stdio } {
@@ -1893,8 +1922,18 @@ priv fn idx_worker_handle_msg(
             .None => Vec.new<str>(),
         }
         let project_res = idx_parse_project_result_with_roots(project_raw, granted_roots)
-        let db = match worker_store_handle(mut stores, project_res.clone(), config_dir.clone(), server_id.clone()) {
+        let db = match worker_store_handle(mut stores, project_res.clone()) {
             .Ok(v) => v,
+            .Err(e) => {
+                if !suppress {
+                    let reply = idx_error_reply(idx_store_error_line(e))
+                    write_tool_reply(lock, host_id, params, reply)
+                }
+                return true
+            },
+        }
+        match worker_store_settle(mut stores, project_res.clone(), config_dir.clone(), server_id.clone()) {
+            .Ok(_) => {}
             .Err(e) => {
                 if !suppress {
                     let reply = idx_error_reply(idx_store_error_line(e))
@@ -1928,8 +1967,18 @@ priv fn idx_worker_handle_msg(
                 },
                 .None => {
                     let project_res = idx_parse_project_result(project_raw)
-                    let db = match worker_store_handle(mut stores, project_res.clone(), config_dir.clone(), server_id.clone()) {
+                    let db = match worker_store_handle(mut stores, project_res.clone()) {
                         .Ok(v) => v,
+                        .Err(e) => {
+                            if !suppress {
+                                let reply = idx_error_reply(idx_store_error_line(e))
+                                write_tool_reply(lock, host_id, params, reply)
+                            }
+                            return true
+                        },
+                    }
+                    match worker_store_settle(mut stores, project_res.clone(), config_dir.clone(), server_id.clone()) {
+                        .Ok(_) => {}
                         .Err(e) => {
                             if !suppress {
                                 let reply = idx_error_reply(idx_store_error_line(e))
@@ -1952,7 +2001,7 @@ priv fn idx_worker_handle_msg(
                 .None => Vec.new<str>(),
             }
             let project_res = idx_parse_project_result_with_roots(project_raw, granted_roots)
-            let db = match worker_store_handle(mut stores, project_res.clone(), config_dir.clone(), server_id.clone()) {
+            let db = match worker_store_handle(mut stores, project_res.clone()) {
                 .Ok(v) => v,
                 .Err(e) => {
                     if !suppress {
@@ -1962,7 +2011,23 @@ priv fn idx_worker_handle_msg(
                     return true
                 },
             }
+            let reads_first = tool_dispatch_reads_first(tool_name.clone())
+            if !reads_first {
+                match worker_store_settle(mut stores, project_res.clone(), config_dir.clone(), server_id.clone()) {
+                    .Ok(_) => {}
+                    .Err(e) => {
+                        if !suppress {
+                            let reply = idx_error_reply(idx_store_error_line(e))
+                            write_tool_reply(lock, host_id, params, reply)
+                        }
+                        return true
+                    },
+                }
+            }
             let reply = tool_dispatch_run(tool_name.clone(), params.clone(), agent.clone(), server_id.clone(), project_res, session_id, node.clone(), db)
+            if reads_first {
+                let _ = worker_store_settle(mut stores, project_res.clone(), config_dir.clone(), server_id.clone())
+            }
             if !suppress {
                 write_tool_reply(lock, host_id, params, reply)
             }

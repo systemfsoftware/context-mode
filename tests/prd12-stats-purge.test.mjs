@@ -14,8 +14,7 @@ import { appendEvent } from "../src/core/journal/append.ts";
 import { openDb, closeDb } from "../src/core/store/db.ts";
 import { OUTPUT_CAP, ISSUE_REPO_SLUG, STATS_COLUMNS, STATS_NO_DATA, STATS_SUMMARY, STATS_UNKNOWN_FIELD_LINE } from "../src/core/contracts/constants.ts";
 import { DatabaseSync } from "node:sqlite";
-import { HOOK_BIN, callCtxTool, ctxIndex } from "./_lib/binary-tools.mjs";
-import { ctxSearch } from "../src/core/tools/search.ts";
+import { HOOK_BIN, callCtxTool, ctxIndex, ctxSearch } from "./_lib/binary-tools.mjs";
 
 const PURGE_NO_SCOPE_LINE = "ctx_purge: pick one scope — session, source, or project.";
 const PURGE_MANY_SCOPES_LINE = "ctx_purge: pick only one scope — session, source, or project.";

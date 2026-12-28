@@ -4,11 +4,16 @@ namespace context_mode_hook
 // and one line in tool_dispatch_owns.
 
 pub fn tool_dispatch_owns(name: str) -> bool {
-    name == "ctx_index" || name == "ctx_purge"
+    name == "ctx_index" || name == "ctx_search" || name == "ctx_purge"
 }
 
 pub fn tool_dispatch_async(name: str) -> bool {
     name == "ctx_purge"
+}
+
+/// Tools that answer from the store before retention cleanup runs; their call settles the store after the reply.
+pub fn tool_dispatch_reads_first(name: str) -> bool {
+    name == "ctx_search"
 }
 
 pub enum ToolJob {
@@ -60,6 +65,9 @@ pub fn tool_dispatch_run(
 ) -> IndexReply needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ShimSafe } {
     if tool_name == "ctx_index" {
         return idx_ctx_index_content(params_raw, agent, server_id, project_res, session_id, node, store)
+    }
+    if tool_name == "ctx_search" {
+        return ctx_search_dispatch(params_raw, agent, server_id, project_res, session_id, store)
     }
     if tool_name == "ctx_purge" {
         return purge_run_to_reply(params_raw, agent, server_id, project_res, session_id, store)
