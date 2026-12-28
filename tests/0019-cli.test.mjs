@@ -13,6 +13,7 @@ import { ADAPTERS } from "../src/adapters/table.ts";
 import { TOOL_ORDER, UNSUPPORTED_HOSTS } from "../src/core/contracts/constants.ts";
 import { vscodeUserDirOf } from "../src/core/project/config-dir.ts";
 import { isEntry } from "../src/entries/is-entry.ts";
+import { writeHookBinary } from "./_lib/hook-binary.mjs";
 
 // Serial: tests share one scratch dir and one built package from before(); every CLI call is spawnSync, which blocks the event loop.
 describe("ADR-0019 cli", () => {
@@ -66,8 +67,7 @@ describe("ADR-0019 cli", () => {
       copyFileSync(path.join(out, "cli.mjs"), path.join(dir, "cli.mjs"));
       writeFileSync(path.join(dir, "server.mjs"), FAKE_SERVER);
       writeFileSync(path.join(dir, "hook.mjs"), FAKE_HOOK);
-      copyFileSync(path.join(out, "hook"), path.join(dir, "hook"));
-      chmodSync(path.join(dir, "hook"), 0o755);
+      writeHookBinary(dir);
       writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "context-mode", version: "2.0.0", type: "module" }));
       cpSync(path.join(REPO, "skills"), path.join(dir, "skills"), { recursive: true }); // ADR-0020: package ships skills/
       cpSync(path.join(REPO, "skills"), path.join(dir, "pi", "skills"), { recursive: true }); // D-HQ-SKILLS-1: pi prefix is ""
@@ -267,7 +267,7 @@ describe("ADR-0019 cli", () => {
       assert.match(r.stdout, /codex\s+PASS/);
       const toml = readFileSync(f, "utf8");
       assert.match(toml, /model = "o3"/, "user keys kept");
-      assert.ok(toml.includes(path.join(s.pkg, "server.mjs").replaceAll("\\", "\\\\")), "server path (TOML-escaped)");
+      assert.ok(toml.includes(path.join(s.pkg, "hook").replaceAll("\\", "\\\\")), "hook binary path (TOML-escaped)");
     });
 
     test("[M7] cli/exit-fail: a failing verify step is exit 1, the agent is rolled back byte for byte", (t) => {
@@ -422,7 +422,7 @@ describe("ADR-0019 cli", () => {
       assert.equal(r.status, 0, r.stdout + r.stderr);
       const log = readFileSync(s.env.LOG, "utf8");
       assert.match(log, /npm i -g context-mode@next/);
-      assert.match(readFileSync(f, "utf8"), new RegExp(path.join(root, "context-mode", "server.mjs").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+      assert.match(readFileSync(f, "utf8"), new RegExp(path.join(root, "context-mode", "hook").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
     });
 
     test("[US] cli/upgrade-tag: with no --tag, upgrade stays on the dist-tag of the running version (D-US-1)", (t) => {
@@ -515,7 +515,7 @@ describe("ADR-0019 cli", () => {
       assert.equal(r.code, 0, r.out);
       assert.match(r.out, /codex/);
       assert.match(r.out, /PASS/);
-      assert.match(readFileSync(f, "utf8"), /server\.mjs/);
+      assert.ok(readFileSync(f, "utf8").includes(path.join(s.pkg, "hook")), "hook binary path written");
     });
 
     test("[M7] cli/pty-cancel: Escape at the agent prompt cancels with exit 130, nothing written", { skip: !hasPython }, (t) => {
@@ -546,7 +546,7 @@ describe("ADR-0019 cli", () => {
       const r = pty(s, ["setup", "--yes", "--agents", "codex"], [{ expect: "codex", send: "\x03", delay: 1.0 }], { env: { CM_FAKE_SLOW: "1" } });
       assert.equal(r.code, 130, r.out);
       const now = readFileSync(f, "utf8");
-      assert.ok(now === CODEX_V1 || now.includes(path.join(s.pkg, "server.mjs")), `half-applied file:\n${now}`);
+      assert.ok(now === CODEX_V1 || now.includes(path.join(s.pkg, "hook")), `half-applied file:\n${now}`);
       assert.equal(existsSync(path.join(s.home, ".context-mode", "setup.lock")), false, "lock released");
     });
 
