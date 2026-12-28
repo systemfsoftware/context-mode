@@ -4,7 +4,7 @@
 import { after, before, describe, test } from "node:test";
 import { CONC } from "./_lib/concurrency.mjs";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync, chmodSync, readdirSync, renameSync, symlinkSync, readlinkSync, cpSync } from "node:fs";
+import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync, chmodSync, readdirSync, renameSync, symlinkSync, readlinkSync, cpSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path, { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -2762,6 +2762,22 @@ createInterface({ input: process.stdin }).on("line", (l) => {
   }
 
   const d3Parts = (row) => row.detail.split(":")[0] === "wrong" ? row.detail.replace("wrong: ", "").split(", ") : [];
+
+  test("[D-DOC-RT-1] doctor verifies MCP through the built release-out hook binary, not the package stand-ins", async (t) => {
+    const s = sandbox(t);
+    mkdirSync(s.tmp, { recursive: true });
+    copyFileSync(path.join(REPO, "release-out", "hook"), path.join(s.pkgDir, "hook"));
+    chmodSync(path.join(s.pkgDir, "hook"), 0o755);
+    writeFileSync(path.join(s.pkgDir, "server.mjs"), "process.exit(42);");
+    writeFileSync(path.join(s.pkgDir, "hook.mjs"), "process.exit(42);");
+    const setup = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["codex"], runId: "r1" });
+    assert.equal(setup.exitCode, 0, JSON.stringify(setup.agents));
+    const res = await runDoctor({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["codex"] });
+    const a = res.agents[0];
+    assert.equal(a.status, "PASS", JSON.stringify(a));
+    const mcp = a.checks.find((c) => c.name === "mcp");
+    assert.ok(mcp && mcp.ok, JSON.stringify(a.checks));
+  });
 
   test("[D-DOC-RT-1] codex: setup --yes --agents codex, then D3 and D4 PASS on a fresh HOME", async (t) => {
     const s = sandbox(t);

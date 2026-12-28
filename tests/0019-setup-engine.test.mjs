@@ -5,7 +5,7 @@ import { describe, test } from "node:test";
 import { CONC } from "./_lib/concurrency.mjs";
 import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import ts from "typescript";
@@ -147,6 +147,19 @@ rl.on("line", (l) => {
     assert.equal(stableNodePath(cellar, { exists: () => false, real: () => cellar }), cellar); // no link: keep the real path
     assert.equal(stableNodePath(cellar, { exists: () => true, real: (p) => p }), cellar); // link names another node: keep
     assert.equal(stableNodePath("/usr/local/bin/node", same), "/usr/local/bin/node"); // not a Cellar path: unchanged
+  });
+
+  test("setup verifies MCP through the built release-out hook binary, not the package stand-ins", async (t) => {
+    const s = sandbox(t);
+    copyFileSync(path.join(import.meta.dirname, "..", "release-out", "hook"), path.join(s.pkgDir, "hook"));
+    chmodSync(path.join(s.pkgDir, "hook"), 0o755);
+    // Preflight needs both files present; if either is spawned, tools/list never answers.
+    writeFileSync(path.join(s.pkgDir, "server.mjs"), "process.exit(42);");
+    writeFileSync(path.join(s.pkgDir, "hook.mjs"), "process.exit(42);");
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["codex"], runId: "r1" });
+    assert.equal(res.exitCode, 0, JSON.stringify(res, null, 2));
+    const mcp = res.agents[0].checks.find((c) => c.name === "mcp");
+    assert.ok(mcp && mcp.ok, JSON.stringify(res.agents[0].checks));
   });
 
   test("registry: hook commands start the native binary with node pinned; server stays node + server.mjs", () => {
