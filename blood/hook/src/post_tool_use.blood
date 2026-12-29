@@ -542,7 +542,7 @@ fn pc_whole_output(ev: PcEvent) -> (str, Option<str>, i64) needs { std.sys.Env, 
             let p = p0.clone()
             if !pc_host_tool_result(p.clone(), ev.session_id.clone()) {
                 let _ = log_hook_error(HookLog {
-                    agent: "claude-code".clone(),
+                    agent: ev.agent.clone(),
                     stage: "persisted-output".clone(),
                     label: "Error".clone(),
                     message: "persisted output path is outside this session's tool-results dir or too large; kept the head".clone(),
@@ -1030,15 +1030,27 @@ fn pc_claude_replace_shape(ev: PcEvent, output: str) -> str {
                 }
                 match pt_jc_field(shape, "filenames") {
                     .Some(f) => if pt_jc_is_arr(f) {
+                        let mut_all_strings = true
                         let i: u64 = 0u64
                         while i < 1_000_000u64 {
                             match pt_jc_at(f, i) {
-                                .Some(e) => if pt_jc_as_str(e) is .None { break },
-                                .None => break,
+                                .Some(e) => match pt_jc_as_str(e) {
+                                    .Some(_) => {},
+                                    .None => {
+                                        mut_all_strings = false
+                                        break
+                                    },
+                                },
+                                .None => {
+                                    mut_all_strings = false
+                                    break
+                                },
                             }
                             i += 1u64
                         }
-                        return pc_obj_replace_one(shape, "filenames".clone(), pc_lines_array_json(output))
+                        if mut_all_strings {
+                            return pc_obj_replace_one(shape, "filenames".clone(), pc_lines_array_json(output))
+                        }
                     },
                     .None => {},
                 }

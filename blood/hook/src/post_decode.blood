@@ -845,19 +845,19 @@ fn pc_decode_claude_shape(agent: str, root: std.json.Cursor, own_prefix: str, to
     if tool_name == "" && !pt_jc_has(root, "tool_name") {
         return .None
     }
-    let canonical = pc_canonical_claude(agent, tool_name.clone(), own_prefix.clone())
+    let mut_canonical = pc_canonical_claude(agent, tool_name.clone(), own_prefix.clone())
     if agent == "qwen" {
         if tool_name == "run_shell_command" || tool_name == "Shell" {
-            canonical = "Bash".clone()
+            mut_canonical = "Bash".clone()
         } else if tool_name == "read_file" {
-            canonical = "Read".clone()
+            mut_canonical = "Read".clone()
         } else if tool_name == "grep_search" {
-            canonical = "Grep".clone()
+            mut_canonical = "Grep".clone()
         } else if tool_name == "web_fetch" {
-            canonical = "WebFetch".clone()
+            mut_canonical = "WebFetch".clone()
         }
     }
-    let input = pc_extract_input(root, "tool_input", tool_name.clone(), canonical.clone())
+    let input = pc_extract_input(root, "tool_input", tool_name.clone(), mut_canonical.clone())
     let call_id: Option<str> = .None
     match pc_str_field(root, "tool_use_id") {
         .Some(v) => if v != "" { call_id = .Some(v) },
@@ -914,7 +914,7 @@ fn pc_decode_claude_shape(agent: str, root: std.json.Cursor, own_prefix: str, to
         session_id: pc_js_field(root, "session_id"),
         cwd,
         tool_name,
-        canonical,
+        canonical: mut_canonical,
         input_json: input.input_json.clone(),
         input_command: input.input_command.clone(),
         input_file_path: input.input_file_path.clone(),
