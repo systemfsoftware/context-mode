@@ -1041,10 +1041,7 @@ fn pc_claude_replace_shape(ev: PcEvent, output: str) -> str {
                                         break
                                     },
                                 },
-                                .None => {
-                                    mut_all_strings = false
-                                    break
-                                },
+                                .None => break,
                             }
                             i += 1u64
                         }
