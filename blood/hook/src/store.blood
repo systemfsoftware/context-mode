@@ -2486,3 +2486,72 @@ pub fn store_hook_src_tx(
     }
     .Ok(())
 }
+
+/// Write one hook-indexed source (chunks already built by the caller) and return its id.
+/// The source row, chunks and optional line units land in one transaction.
+pub fn store_hook_write_source(
+    db: u64,
+    session_id: str,
+    worktree: str,
+    agent: str,
+    kind: str,
+    label: str,
+    created_ms: i64,
+    ics: Vec<IndexChunk>,
+    text: str,
+    with_units: bool
+) -> Result<i64, StoreError> needs { Sqlite } {
+    let mut_total: i64 = 0i64
+    let chunks: Vec<StoreChunk> = []
+    let ci: u64 = 0u64
+    while ci < ics.len() {
+        mut_total = mut_total + ics[ci].bytes
+        chunks.push(StoreChunk { ord: ics[ci].ord, body: ics[ci].text.clone(), title: ics[ci].title.clone() })
+        ci = ci + 1u64
+    }
+    match db_exec(db, "BEGIN IMMEDIATE") {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e),
+    }
+    let id = match hook_insert_source_row_tx(
+        db,
+        session_id.clone(),
+        worktree.clone(),
+        agent.clone(),
+        kind,
+        label,
+        created_ms,
+        mut_total,
+        chunks.len().to_i64()
+    ) {
+        .Ok(v) => v,
+        .Err(e) => {
+            let _ = db_exec(db, "ROLLBACK")
+            return .Err(e)
+        },
+    }
+    match hook_insert_chunks_tx(db, id, session_id.clone(), worktree, agent, chunks) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let _ = db_exec(db, "ROLLBACK")
+            return .Err(e)
+        },
+    }
+    if with_units {
+        let us = hook_build_units(text)
+        match hook_insert_units_tx(db, id, session_id, us) {
+            .Ok(_) => {}
+            .Err(e) => {
+                let _ = db_exec(db, "ROLLBACK")
+                return .Err(e)
+            },
+        }
+    }
+    match db_exec(db, "COMMIT") {
+        .Ok(_) => .Ok(id),
+        .Err(e) => {
+            let _ = db_exec(db, "ROLLBACK")
+            .Err(e)
+        },
+    }
+}

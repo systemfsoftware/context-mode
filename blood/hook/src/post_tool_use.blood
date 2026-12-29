@@ -1,0 +1,1307 @@
+namespace context_mode_hook
+
+// PostToolUse decision, journal, and encode, a port of src/core/hooks/dispatch.ts + adapters.
+
+const PC_REPLACE_TRIGGER_BYTES: i64 = 4096i64
+const PC_REPLACE_RETURN_BYTES: i64 = 96i64
+const PC_REPLACE_CHUNK_BYTES: i64 = 48i64
+const PC_SHAPE_RETURN_BYTES: i64 = 256i64
+const PC_SYNC_INDEX_MAX_BYTES: i64 = 65536i64
+const PC_OUTPUT_CAP: i64 = 16384i64
+const PC_ECHO_MAX_BYTES: i64 = 256i64
+const PC_SOURCE_LABEL_MAX_CHARS: u64 = 80u64
+const PC_PERSISTED_OUTPUT_MAX_BYTES: u64 = 16777216u64
+const PC_HANDLE_PROMPT_WORDS: u64 = 3u64
+const PC_GEMINI_REPLACE_LEAD: str = "the tool ran and succeeded; context-mode indexed its full output, and this is the part that answers the call:\n"
+
+@derive(Copy, Eq)
+pub enum PcChoiceKind {
+    Allow,
+    Replace,
+}
+
+pub struct PcChoice {
+    pub kind: PcChoiceKind
+    pub output: str
+}
+
+fn pc_allow() -> PcChoice {
+    PcChoice { kind: .Allow, output: "" }
+}
+
+fn pc_replace_out(output: str) -> PcChoice {
+    PcChoice { kind: .Replace, output: output.clone() }
+}
+
+fn pc_is_subagent(ev: PcEvent) -> bool {
+    match ev.agent_id {
+        .Some(v) => v != "",
+        .None => false,
+    }
+}
+
+fn pc_subagent_label(ev: PcEvent) -> str {
+    match ev.agent_type {
+        .Some(v) => if v != "" { v.clone() } else { "subagent".clone() },
+        .None => "subagent".clone(),
+    }
+}
+
+fn pc_has_replace(agent: str) -> bool {
+    agent == "claude-code" || agent == "gemini" || agent == "copilot-cli" || agent == "pi" || agent == "omp" || agent == "opencode"
+}
+
+fn pc_in_str(ev: PcEvent, key: str) -> Option<str> {
+    if key == "command" {
+        return ev.input_command.clone()
+    }
+    if key == "file_path" {
+        return ev.input_file_path.clone()
+    }
+    if key == "path" {
+        return ev.input_path.clone()
+    }
+    .None
+}
+
+fn pc_edit_path(ev: PcEvent) -> Option<str> {
+    match pc_in_str(ev.clone(), "file_path") {
+        .Some(v) => .Some(v),
+        .None => pc_in_str(ev, "path"),
+    }
+}
+
+fn pc_input_has_shell(ev: PcEvent) -> bool {
+    ev.canonical == "Bash"
+}
+
+fn pc_is_shell_tool(ev: PcEvent) -> bool {
+    if ev.canonical == "Bash" {
+        return true
+    }
+    let shells = psa_native_shell(ev.agent.clone())
+    let i: u64 = 0u64
+    while i < shells.len() {
+        if shells[i] == ev.tool_name {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn pc_is_edit_tool(ev: PcEvent) -> bool {
+    if ev.canonical == "Write" || ev.canonical == "Edit" {
+        return true
+    }
+    if ev.agent == "claude-code" || ev.agent == "zcode" {
+        return ev.tool_name == "NotebookEdit"
+    }
+    if ev.agent == "codex" {
+        return ev.tool_name == "apply_patch"
+    }
+    if ev.agent == "pi" || ev.agent == "omp" {
+        return ev.tool_name == "edit" || ev.tool_name == "write"
+    }
+    false
+}
+
+fn pc_journal_kind(ev: PcEvent) -> str {
+    if ev.result.is_error {
+        return "toolerr".clone()
+    }
+    if pc_is_edit_tool(ev.clone()) {
+        return "edit".clone()
+    }
+    if pc_is_shell_tool(ev) {
+        return "cmd".clone()
+    }
+    "".clone()
+}
+
+fn pc_intent(ev: PcEvent) -> str {
+    ev.intent.clone()
+}
+
+fn pc_label_stem(ev: PcEvent) -> str {
+    let cmd = match pc_in_str(ev.clone(), "command") {
+        .Some(v) => v,
+        .None => match pc_in_str(ev, "file_path") {
+            .Some(v) => v,
+            .None => "".clone(),
+        },
+    }
+    ev.canonical.clone() + ":" + cmd
+}
+
+fn pc_first_line(s: str) -> str {
+    match pt_find_opt(s.clone(), "\n") {
+        .Some(nl) => pt_str_slice(s, 0u64, nl),
+        .None => s,
+    }
+}
+
+fn pc_truncate_80(s: str) -> str {
+    if s.len() <= PC_SOURCE_LABEL_MAX_CHARS {
+        return s.clone()
+    }
+    pt_str_slice(s, 0u64, PC_SOURCE_LABEL_MAX_CHARS)
+}
+
+fn pc_turn_or_call(ev: PcEvent) -> str {
+    match ev.call_id {
+        .Some(v) => v.clone(),
+        .None => pt_f64_to_str(ev.turn),
+    }
+}
+
+fn pc_main_label(ev: PcEvent) -> str {
+    let cmd = match pc_in_str(ev.clone(), "command") {
+        .Some(v) => pc_first_line(v),
+        .None => match pc_in_str(ev.clone(), "file_path") {
+            .Some(v) => v,
+            .None => "".clone(),
+        },
+    }
+    let head = pc_truncate_80("${ev.canonical.clone()}:${cmd}")
+    "${head}#${pc_turn_or_call(ev)}"
+}
+
+fn pc_sub_label(ev: PcEvent) -> str {
+    "subagent:${ev.canonical.clone()}:${pc_turn_or_call(ev)}"
+}
+
+fn pc_canonical_key(tool: str, code: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let quote: u32 = 0u32
+    let mut_escaped = false
+    let mut_gap = false
+    let i: u64 = 0u64
+    while i < code.len() {
+        let d = std.text.decode_char(code.clone(), i)
+        let cp: u32 = d.c
+        let is_space = cp == 32u32 || (cp >= 9u32 && cp <= 13u32)
+        if quote == 0u32 && !mut_escaped && is_space {
+            mut_gap = out.len() > 0u64
+            i = i + d.len
+            continue
+        }
+        if mut_gap {
+            out.push_byte(32u8)
+            mut_gap = false
+        }
+        out.push_scalar(cp)
+        if mut_escaped {
+            mut_escaped = false
+        } else if cp == 92u32 && quote != 39u32 {
+            mut_escaped = true
+        } else if quote == 0u32 && (cp == 39u32 || cp == 34u32) {
+            quote = cp
+        } else if cp == quote {
+            quote = 0u32
+        }
+        i = i + d.len
+    }
+    "${tool}:${out.into_str_lossy()}"
+}
+
+fn pc_exit_code_of(text: str) -> Option<i64> {
+    let first = pc_first_line(text)
+    let prefix = "Exit code "
+    if !first.starts_with(prefix.clone()) {
+        return .None
+    }
+    let rest = pt_str_slice(first.clone(), prefix.len(), first.len())
+    let mut_n: i64 = 0i64
+    let digits: u64 = 0u64
+    let i: u64 = 0u64
+    while i < rest.len() {
+        let b = rest.byte(i)
+        if b < 48u8 || b > 57u8 {
+            break
+        }
+        mut_n = mut_n * 10i64 + (b - 48u8).to_i64()
+        i += 1u64
+    }
+    if i == 0u64 { .None } else { .Some(mut_n) }
+}
+
+fn pc_stable_json(ev: PcEvent) -> str {
+    ev.input_json.clone()
+}
+
+fn pc_asked_words(intent: str, prompt: str, text: str) -> str {
+    let want: Vec<str> = []
+    let p_tokens = word_tokens(fr_js_lower(prompt.clone()))
+    let i: u64 = 0u64
+    while i < p_tokens.len() {
+        want.push(p_tokens[i].clone())
+        i += 1u64
+    }
+    let i_tokens = word_tokens(fr_js_lower(intent.clone()))
+    let remove: Vec<str> = []
+    let j: u64 = 0u64
+    while j < i_tokens.len() {
+        remove.push(i_tokens[j].clone())
+        j += 1u64
+    }
+    let kept_want: Vec<str> = []
+    let k: u64 = 0u64
+    while k < want.len() {
+        let mut_drop = false
+        let d: u64 = 0u64
+        while d < remove.len() {
+            if remove[d] == want[k] {
+                mut_drop = true
+                break
+            }
+            d += 1u64
+        }
+        if !mut_drop {
+            kept_want.push(want[k].clone())
+        }
+        k += 1u64
+    }
+    if kept_want.len() == 0u64 {
+        return ""
+    }
+    let words: Vec<str> = []
+    let counts: Vec<i64> = []
+    let t_tokens = word_tokens(fr_js_lower(text.clone()))
+    let t: u64 = 0u64
+    while t < t_tokens.len() {
+        let w = t_tokens[t].clone()
+        let mut_wanted = false
+        let wi: u64 = 0u64
+        while wi < kept_want.len() {
+            if kept_want[wi] == w {
+                mut_wanted = true
+                break
+            }
+            wi += 1u64
+        }
+        if mut_wanted {
+            let mut_found = false
+            let ci: u64 = 0u64
+            while ci < words.len() {
+                if words[ci] == w {
+                    counts[ci] = counts[ci] + 1i64
+                    mut_found = true
+                    break
+                }
+                ci += 1u64
+            }
+            if !mut_found {
+                words.push(w)
+                counts.push(1i64)
+            }
+        }
+        t += 1u64
+    }
+    // insertion sort by count asc then word lexicographic asc
+    let order: Vec<u64> = []
+    let oi: u64 = 0u64
+    while oi < words.len() {
+        order.push(oi)
+        oi += 1u64
+    }
+    let idx: u64 = 1u64
+    while idx < order.len() {
+        let cur = order[idx]
+        let mut_j: i64 = idx.to_i64() - 1i64
+        while mut_j >= 0i64 {
+            let jj = mut_j.to_u64()
+            let prev = order[jj]
+            let swap = if counts[prev] > counts[cur] {
+                true
+            } else if counts[prev] < counts[cur] {
+                false
+            } else {
+                pc_str_less(words[cur].clone(), words[prev].clone())
+            }
+            if !swap { break }
+            order[jj + 1u64] = prev
+            mut_j -= 1i64
+        }
+        order[(mut_j + 1i64).to_u64()] = cur
+        idx += 1u64
+    }
+    let b = std.text.Builder.new()
+    let take = if order.len() < PC_HANDLE_PROMPT_WORDS { order.len() } else { PC_HANDLE_PROMPT_WORDS }
+    let ri: u64 = 0u64
+    while ri < take {
+        if ri > 0u64 { b.push_str(" ") }
+        b.push_str(words[order[ri]].clone())
+        ri += 1u64
+    }
+    b.finish()
+}
+
+fn pc_shell_word(s: str) -> str {
+    "'${std.text.replace(s.clone(), "'", "'\\''")}'"
+}
+
+fn pc_binary_path() -> str needs { std.sys.Process } {
+    match binary_sibling("hook".clone()) {
+        .Some(p) => p,
+        .None => "hook".clone(),
+    }
+}
+
+fn pc_search_twin(handle: str, intent: str, worktree: str) -> str needs { std.sys.Process } {
+    let terms = if idx_utf8_len(intent.clone()) > PC_ECHO_MAX_BYTES { "".clone() } else { intent }
+    " Or run: ${pc_shell_word(pc_binary_path())} search ${handle} ${pc_shell_word(terms)} ${pc_shell_word(worktree)}"
+}
+
+fn pc_replace_handle_line(intent: str, handle: str, bytes: i64, prefix: str, asked: str) -> str {
+    let q_intent = quote_json(intent.clone())
+    let queries = if asked == "" {
+        "[${q_intent}]"
+    } else {
+        "[${q_intent},${quote_json(asked)}]"
+    }
+    let empty_q = quote_json("".clone())
+    "Cut, ${bytes} B: ${prefix}ctx_search({queries:${queries}, source:${quote_json(handle)}}); queries:[${empty_q}] in order"
+}
+
+fn pc_subagent_handle_line(handle: str, bytes: i64, can_read: bool) -> str {
+    let base = "The full output (${bytes} B) is stored as ${handle}; above is the best-matching part."
+    if can_read {
+        "${base} Read the file with offset and limit for other lines."
+    } else {
+        base
+    }
+}
+
+fn pc_persisted_file_line(file: str) -> str {
+    " The whole output is also in ${quote_json(file)}; Read it with offset and limit."
+}
+
+fn pc_replace_budget(handle_line: str, more: str) -> i64 {
+    let n = PC_REPLACE_RETURN_BYTES + idx_utf8_len("\n${more}") - 1i64 - idx_utf8_len(handle_line)
+    if n < 0i64 { 0i64 } else { n }
+}
+
+fn pc_replace_output(body: str, handle_line: str) -> str {
+    if body == "" {
+        handle_line.clone()
+    } else {
+        "${body}\n${handle_line}"
+    }
+}
+
+fn pc_more_line(intent: str, label: str) -> str {
+    more_line(intent, .Some(label.clone()))
+}
+
+fn pc_busy(e: StoreError) -> bool {
+    e.kind is .Sqlite && e.code == 5i64
+}
+
+fn pc_store_err_text(e: StoreError) -> str {
+    if e.message.len() > 0u64 { e.message } else { "store error".clone() }
+}
+
+fn pc_write_row(rec: HookStoreRef, db: u64, row: HookRow, at: i64) -> Option<str> needs { std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite } {
+    match store_append_hook_row(db, row.clone(), at) {
+        .Ok(_) => .None,
+        .Err(e) => {
+            if pc_busy(e.clone()) {
+                let op = SpoolOp.Row { row: row.clone(), at: .Some(at) }
+                match hook_spool_write(rec, op, 0u64) {
+                    .Ok(_) => .None,
+                    .Err(se) => .Some(se.message.clone()),
+                }
+            } else {
+                .Some(pc_store_err_text(e))
+            }
+        },
+    }
+}
+
+fn pc_spool_sub(rec: HookStoreRef, call_id: str, agent: str, subagent: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, ShimSafe } {
+    let op = SpoolOp.Sub { call_id: call_id.clone(), agent: agent.clone(), subagent: subagent.clone() }
+    match hook_spool_write(rec, op, 0u64) {
+        .Ok(_) => .None,
+        .Err(se) => .Some(se.message.clone()),
+    }
+}
+
+fn pc_tag_subagent(rec: HookStoreRef, db: u64, call_id: str, agent: str, subagent: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite } {
+    match store_tag_subagent(db, call_id.clone(), agent.clone(), subagent.clone()) {
+        .Ok(_) => .None,
+        .Err(e) => {
+            if pc_busy(e.clone()) {
+                pc_spool_sub(rec, call_id, agent, subagent)
+            } else {
+                .Some(pc_store_err_text(e))
+            }
+        },
+    }
+}
+
+fn pc_write_source_or_spool(rec: HookStoreRef, db: u64, ev: PcEvent, worktree: str, label: str, text: str) -> Option<i64> needs { std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite } {
+    let chunks = chunk_text(text.clone(), "text".clone(), PC_REPLACE_CHUNK_BYTES)
+    let now = std.time.wall_ns() / 1_000_000i64
+    match store_hook_write_source(db, ev.session_id.clone(), worktree.clone(), ev.agent.clone(), "content".clone(), label.clone(), now, chunks, text.clone(), true) {
+        .Ok(id) => .Some(id),
+        .Err(e) => {
+            if pc_busy(e.clone()) {
+                let op = SpoolOp.Src {
+                    id: .None,
+                    session_id: ev.session_id.clone(),
+                    worktree: worktree.clone(),
+                    agent: ev.agent.clone(),
+                    kind: "content".clone(),
+                    label: label.clone(),
+                    created_ms: now,
+                    text: text.clone(),
+                    max_bytes: PC_REPLACE_CHUNK_BYTES,
+                    units: true,
+                }
+                match hook_spool_write(rec, op, 0u64) {
+                    .Ok(_) => .None,
+                    .Err(_) => .None,
+                }
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+fn pc_claude_dir() -> Option<str> needs { std.sys.Env } {
+    match env_nonempty("CLAUDE_CONFIG_DIR") {
+        .Some(v) => .Some(v),
+        .None => match home_dir() {
+            .Some(h) => .Some(std.path.join(h, ".claude")),
+            .None => .None,
+        },
+    }
+}
+
+fn pc_host_tool_result(file: str, session_id: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if session_id == "" || session_id.contains("/") || session_id.contains("\\") {
+        return false
+    }
+    let claude_dir = match pc_claude_dir() {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let projects = std.path.join(claude_dir, "projects")
+    let abs = if std.path.is_abs(file) {
+        std.path.normalize(file)
+    } else {
+        match resolve_path(pt_cwd(), file) {
+            .Some(v) => v,
+            .None => return false,
+        }
+    }
+    let projects_n = match resolve_path(pt_cwd(), projects.clone()) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let prefix = if projects_n.ends_with("/") { projects_n.clone() } else { "${projects_n}/" }
+    if !abs.starts_with(prefix.clone()) {
+        return false
+    }
+    let rel = pt_str_slice(abs.clone(), prefix.len(), abs.len())
+    let parts = rel.split("/")
+    if parts.len() != 4u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if parts[i] == "" || parts[i] == ".." {
+            return false
+        }
+        i += 1u64
+    }
+    if parts[1] != session_id || parts[2] != "tool-results" {
+        return false
+    }
+    let lst: Result<std.sys.Stat, std.sys.IoError> = try { std.sys.Fs.lstat(abs.clone())? }
+    match lst {
+        .Ok(st) => {
+            if !(st.kind is .File) || st.len > PC_PERSISTED_OUTPUT_MAX_BYTES {
+                return false
+            }
+        },
+        .Err(_) => return false,
+    }
+    let roots: Vec<str> = [projects]
+    is_inside_any(roots, abs)
+}
+
+fn pc_whole_output(ev: PcEvent) -> (str, Option<str>, i64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let head = ev.result.text.clone()
+    let persisted_opt = ev.result.persisted_path.clone()
+    match persisted_opt {
+        .None => (head.clone(), .None, idx_utf8_len(head)),
+        .Some(p0) => {
+            let p = p0.clone()
+            if !pc_host_tool_result(p.clone(), ev.session_id.clone()) {
+                let _ = log_hook_error(HookLog {
+                    agent: ev.agent.clone(),
+                    stage: "persisted-output".clone(),
+                    label: "Error".clone(),
+                    message: "persisted output path is outside this session's tool-results dir or too large; kept the head".clone(),
+                })
+                return (head.clone(), .None, idx_utf8_len(head))
+            }
+            match pt_read_text_lossy(p.clone()) {
+                .Some(t) => {
+                    let n = idx_utf8_len(t.clone())
+                    (t, .Some(p.clone()), n)
+                },
+                .None => (head.clone(), .None, idx_utf8_len(head)),
+            }
+        },
+    }
+}
+
+fn pc_bounded_read(ev: PcEvent) -> bool {
+    if ev.canonical != "Read" && ev.canonical != "view" {
+        return false
+    }
+    ev.input_has_range
+}
+
+fn pc_own_read(ev: PcEvent) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if ev.canonical != "Read" && ev.canonical != "view" {
+        return false
+    }
+    let b = std.bytes.of_str(ev.input_json.clone())
+    let inp = std.json.Cursor.new(b.view_of())
+    if !pt_jc_is_obj(inp) {
+        return false
+    }
+    let keys: [str; 4] = ["file_path", "absolute_path", "path", "filePath"]
+    let i: u64 = 0u64
+    while i < keys.len() {
+        match ptu_str_field(inp, keys[i].clone()) {
+            .Some(p) => if p != "" {
+                return is_own_file(ev.agent.clone(), ev.cwd.clone(), p)
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn pc_is_plugin_mcp_call(ev: PcEvent) -> bool {
+    match ev.call_id {
+        .Some(v) => v.starts_with("toolu_plugin_") && ev.tool_name.starts_with("mcp__"),
+        .None => false,
+    }
+}
+
+fn pc_subagent_set(ev: PcEvent, worktree: str) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Fs } {
+    tool_set_for_agent_type(
+        ev.agent.clone(),
+        worktree,
+        ev.agent_id.clone(),
+        ev.agent_type.clone(),
+        ev.agent_tools.clone(),
+    )
+}
+
+fn pc_has_any_name(set: Vec<str>, names: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < names.len() {
+        let k: u64 = 0u64
+        while k < set.len() {
+            if set[k] == names[i] {
+                return true
+            }
+            k += 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn pc_has_name(set: Vec<str>, name: str) -> bool {
+    let k: u64 = 0u64
+    while k < set.len() {
+        if set[k] == name {
+            return true
+        }
+        k += 1u64
+    }
+    false
+}
+
+fn pc_native_read_names(agent: str) -> [str; 2] {
+    if agent == "claude-code" || agent == "zcode" {
+        ["Read".clone(), "".clone()]
+    } else if agent == "pi" || agent == "omp" || agent == "opencode" {
+        ["read".clone(), "".clone()]
+    } else {
+        ["read_file".clone(), "view".clone()]
+    }
+}
+
+fn pc_native_shell_has(agent: str, name: str) -> bool {
+    let shells = psa_native_shell(agent)
+    let i: u64 = 0u64
+    while i < shells.len() {
+        if shells[i] == name {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn pc_write_decisions(rec: HookStoreRef, db: u64, ev: PcEvent, worktree: str, parts: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite } {
+    // parts holds "question\tbody" entries
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let entry = parts[i].clone()
+        let tab = match pt_find_opt(entry.clone(), "\t") {
+            .Some(v) => v,
+            .None => 0u64,
+        }
+        let question = pt_str_slice(entry.clone(), 0u64, tab)
+        let body = pt_str_slice(entry, tab + 1u64, entry.len())
+        let now = std.time.wall_ns() / 1_000_000i64
+        let row = HookRow {
+            session_id: ev.session_id.clone(),
+            worktree: worktree.clone(),
+            agent: ev.agent.clone(),
+            kind: "decision".clone(),
+            tool: .Some("AskUserQuestion".clone()),
+            key: .Some(question),
+            path: .None,
+            ok: 1i64,
+            exit_code: .None,
+            bytes: idx_utf8_len(body.clone()),
+            body: body.clone(),
+            turn: ev.turn,
+            sandbox_bytes: 0i64,
+            returned_bytes: 0i64,
+            subagent: .None,
+            call_id: .None,
+        }
+        match pc_write_row(rec.clone(), db, row, now) {
+            .Some(msg) => return .Some(msg),
+            .None => {},
+        }
+        match store_text(db, ev.session_id.clone(), worktree.clone(), ev.agent.clone(), "content".clone(), "decision".clone(), now, body, "text".clone()) {
+            .Ok(_) => {},
+            .Err(e) => return .Some(pc_store_err_text(e)),
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn pc_decision_parts(response_text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b = std.bytes.of_str(response_text)
+    let root = std.json.Cursor.new(b.view_of())
+    let parsed = try {
+        let scan = root
+        scan.skip_value()?
+        scan.at_end() && pt_jc_is_obj(root)
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !parsed {
+        return out
+    }
+    let answers = match pt_jc_field(root, "answers") {
+        .Some(v) => v,
+        .None => return out,
+    }
+    if pt_jc_is_arr(answers) {
+        let i: u64 = 0u64
+        while i < 1_000_000u64 {
+            match pt_jc_at(answers, i) {
+                .Some(a) => {
+                    if pt_jc_is_obj(a) {
+                        let q = match ptu_str_field(a, "question") { .Some(v) => v, .None => "".clone() }
+                        let mut_label = "".clone()
+                        match pt_jc_field(a, "label") {
+                            .Some(l) => {
+                                if pt_jc_is_str(l) {
+                                    match pt_jc_as_str(l) { .Some(s) => mut_label = s, .None => {} }
+                                } else if pt_jc_is_arr(l) {
+                                    let lb = std.bytes.Bytes.new()
+                                    let first = true
+                                    let li: u64 = 0u64
+                                    while li < 1_000_000u64 {
+                                        match pt_jc_at(l, li) {
+                                            .Some(e) => match pt_jc_as_str(e) {
+                                                .Some(s) => {
+                                                    if s != "" {
+                                                        if !first { lb.push_str(" | ") }
+                                                        first = false
+                                                        lb.push_str(s)
+                                                    }
+                                                },
+                                                .None => {},
+                                            },
+                                            .None => break,
+                                        }
+                                        li += 1u64
+                                    }
+                                    mut_label = lb.to_str() ?? ""
+                                }
+                            },
+                            .None => {},
+                        }
+                        if q != "" && mut_label != "" {
+                            out.push("${q}\tQ: ${q} \u{2192} A: ${mut_label}")
+                        }
+                    }
+                },
+                .None => break,
+            }
+            i += 1u64
+        }
+    } else if pt_jc_is_obj(answers) {
+        let keys = pt_jc_keys(answers)
+        let i: u64 = 0u64
+        while i < keys.len() {
+            let q = keys[i].clone()
+            let mut_label = "".clone()
+            match pt_jc_field(answers, q.clone()) {
+                .Some(l) => {
+                    if pt_jc_is_str(l) {
+                        match pt_jc_as_str(l) { .Some(s) => mut_label = s, .None => {} }
+                    } else if pt_jc_is_arr(l) {
+                        let lb = std.bytes.Bytes.new()
+                        let first = true
+                        let li: u64 = 0u64
+                        while li < 1_000_000u64 {
+                            match pt_jc_at(l, li) {
+                                .Some(e) => match pt_jc_as_str(e) {
+                                    .Some(s) => {
+                                        if s != "" {
+                                            if !first { lb.push_str(" | ") }
+                                            first = false
+                                            lb.push_str(s)
+                                        }
+                                    },
+                                    .None => {},
+                                },
+                                .None => break,
+                            }
+                            li += 1u64
+                        }
+                        mut_label = lb.to_str() ?? ""
+                    }
+                },
+                .None => {},
+            }
+            if q != "" && mut_label != "" {
+                out.push("${q}\tQ: ${q} \u{2192} A: ${mut_label}")
+            }
+            i += 1u64
+        }
+    }
+    out
+}
+
+fn pc_ask_labels(ev: PcEvent) -> Vec<str> {
+    ev.offer_labels.clone()
+}
+
+fn pc_ask_detached(rec: HookStoreRef, db: u64, ev: PcEvent, worktree: str, text: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite } {
+    let parts = pc_decision_parts(text)
+    if parts.len() > 0u64 {
+        return pc_write_decisions(rec, db, ev, worktree, parts)
+    }
+    let labels = pc_ask_labels(ev.clone())
+    if labels.len() == 0u64 {
+        return .None
+    }
+    let prompts = match read_session_events(db, ev.session_id.clone(), .Some("prompt".clone())) {
+        .Ok(v) => v,
+        .Err(e) => return .Some(pc_store_err_text(e)),
+    }
+    if prompts.len() == 0u64 || ev.session_id == "" {
+        return .None
+    }
+    let last = prompts[prompts.len() - 1u64].clone()
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"seq\":${last.seq},\"labels\":[")
+    let i: u64 = 0u64
+    while i < labels.len() {
+        if i > 0u64 { b.push_byte(',') }
+        b.push_str(quote_json(labels[i].clone()))
+        i += 1u64
+    }
+    b.push_str("]}")
+    let key = "decision:option:${ev.session_id.clone()}"
+    match store_meta_set(db, key, b.to_str() ?? "") {
+        .Ok(_) => .None,
+        .Err(e) => .Some(pc_store_err_text(e)),
+    }
+}
+
+fn pc_read_file_replace(file: std.json.Cursor, output: str) -> str {
+    let start: i64 = match pt_jc_field(file, "startLine") {
+        .Some(v) => match pt_jc_as_f64(v) { .Some(n) => n.to_i64(), .None => 1i64 },
+        .None => 1i64,
+    }
+    let content = match ptu_str_field(file, "content") { .Some(v) => v, .None => "".clone() }
+    let lines = content.split("\n")
+    let read_n: i64 = match pt_jc_field(file, "numLines") {
+        .Some(v) => match pt_jc_as_f64(v) { .Some(n) => n.to_i64(), .None => lines.len().to_i64() },
+        .None => lines.len().to_i64(),
+    }
+    let out_lines = output.split("\n")
+    let out_len = out_lines.len()
+    // find longest run of leading output lines in file lines
+    let best_at: i64 = -1i64
+    let best_len: u64 = 0u64
+    if out_len > 0u64 {
+        let i: u64 = 0u64
+        while i < lines.len() {
+            if lines[i] == out_lines[0] {
+                let mut_n: u64 = 1u64
+                while mut_n < out_len && i + mut_n < lines.len() && lines[i + mut_n] == out_lines[mut_n] {
+                    mut_n += 1u64
+                }
+                if best_at < 0i64 || mut_n > best_len {
+                    best_at = i.to_i64()
+                    best_len = mut_n
+                }
+                if mut_n == out_len { break }
+            }
+            i += 1u64
+        }
+    }
+    let mut_new_start = start
+    let mut_new_num: i64 = out_len.to_i64()
+    let mut_new_content = output.clone()
+    if best_at >= 0i64 {
+        let kept: Vec<str> = []
+        let k: u64 = 0u64
+        while k < best_len {
+            kept.push(out_lines[k].clone())
+            k += 1u64
+        }
+        if best_len < out_len {
+            kept.push(out_lines[out_len - 1u64].clone())
+        }
+        let kb = std.bytes.Bytes.new()
+        let ki: u64 = 0u64
+        while ki < kept.len() {
+            if ki > 0u64 { kb.push_byte('\n') }
+            kb.push_str(kept[ki].clone())
+            ki += 1u64
+        }
+        mut_new_content = kb.to_str() ?? ""
+        mut_new_start = start + best_at
+        mut_new_num = kept.len().to_i64()
+    } else {
+        mut_new_start = start + read_n
+        mut_new_num = out_len.to_i64()
+    }
+    // rebuild file object replacing content, startLine, numLines
+    let keys = pt_jc_keys(file)
+    let b = std.bytes.Bytes.new()
+    b.push_byte('{')
+    let first = true
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let key = keys[i].clone()
+        if !first { b.push_byte(',') }
+        first = false
+        b.push_str(quote_json(key.clone()))
+        b.push_byte(':')
+        if key == "content" {
+            b.push_str(quote_json(mut_new_content.clone()))
+        } else if key == "startLine" {
+            b.push_str("${mut_new_start}")
+        } else if key == "numLines" {
+            b.push_str("${mut_new_num}")
+        } else {
+            match pt_jc_field(file, key) {
+                .Some(v) => b.push_str(pc_json_value(v, false)),
+                .None => b.push_str("null"),
+            }
+        }
+        i += 1u64
+    }
+    b.push_byte('}')
+    b.to_str() ?? "{}"
+}
+
+fn pc_obj_replace_one(obj: std.json.Cursor, key_want: str, replacement: str) -> str {
+    let keys = pt_jc_keys(obj)
+    let b = std.bytes.Bytes.new()
+    b.push_byte('{')
+    let first = true
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let key = keys[i].clone()
+        if !first { b.push_byte(',') }
+        first = false
+        b.push_str(quote_json(key.clone()))
+        b.push_byte(':')
+        if key == key_want {
+            b.push_str(replacement.clone())
+        } else {
+            match pt_jc_field(obj, key) {
+                .Some(v) => b.push_str(pc_json_value(v, false)),
+                .None => b.push_str("null"),
+            }
+        }
+        i += 1u64
+    }
+    b.push_byte('}')
+    b.to_str() ?? "{}"
+}
+
+fn pc_lines_array_json(out: str) -> str {
+    let lines = out.split("\n")
+    let b = std.bytes.Bytes.new()
+    b.push_byte('[')
+    let i: u64 = 0u64
+    while i < lines.len() {
+        if i > 0u64 { b.push_byte(',') }
+        b.push_str(quote_json(lines[i].clone()))
+        i += 1u64
+    }
+    b.push_byte(']')
+    b.to_str() ?? "[]"
+}
+
+fn pc_claude_replace_shape(ev: PcEvent, output: str) -> str {
+    if ev.canonical == "Bash" {
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"interrupted\":false")
+        match ev.result.shape_json.clone() {
+            .Some(sj) => {
+                let sb = std.bytes.of_str(sj.clone())
+                let shape = std.json.Cursor.new(sb.view_of())
+                if pt_jc_is_obj(shape) {
+                    let keys = pt_jc_keys(shape)
+                    let i: u64 = 0u64
+                    while i < keys.len() {
+                        let key = keys[i].clone()
+                        if key != "persistedOutputPath" && key != "persistedOutputSize" && key != "stdout" && key != "stderr" && key != "interrupted" {
+                            b.push_byte(',')
+                            b.push_str(quote_json(key.clone()))
+                            b.push_byte(':')
+                            match pt_jc_field(shape, key) {
+                                .Some(v) => b.push_str(pc_json_value(v, false)),
+                                .None => b.push_str("null"),
+                            }
+                        }
+                        i += 1u64
+                    }
+                }
+            },
+            .None => {},
+        }
+        b.push_str(",\"stdout\":${quote_json(output.clone())},\"stderr\":\"\"}")
+        return b.to_str() ?? "{}"
+    }
+    match ev.result.shape_json.clone() {
+        .Some(sj) => {
+            let sb = std.bytes.of_str(sj.clone())
+            let shape = std.json.Cursor.new(sb.view_of())
+            if pt_jc_is_obj(shape) {
+                // text slot: file / content / filenames / result
+                match ptu_str_field(shape, "type") {
+                    .Some(t) => if t == "text" {
+                        match pt_jc_field(shape, "file") {
+                            .Some(file) => if pt_jc_is_obj(file) && ptu_str_field(file, "content") is .Some(_) {
+                                let nf = pc_read_file_replace(file, output.clone())
+                                return pc_obj_replace_one(shape, "file".clone(), nf)
+                            },
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+                match ptu_str_field(shape, "mode") {
+                    .Some(m) => if (m == "content" || m == "count") && ptu_str_field(shape, "content") is .Some(_) {
+                        return pc_obj_replace_one(shape, "content".clone(), quote_json(output))
+                    },
+                    .None => {},
+                }
+                // Match TypeScript's every((f) => typeof f === "string"): the end of the array is a normal stop,
+                // and only a non-string element prevents replacing filenames.
+                match pt_jc_field(shape, "filenames") {
+                    .Some(f) => if pt_jc_is_arr(f) {
+                        let mut_all_strings = true
+                        let i: u64 = 0u64
+                        while i < 1_000_000u64 {
+                            match pt_jc_at(f, i) {
+                                .Some(e) => match pt_jc_as_str(e) {
+                                    .Some(_) => {},
+                                    .None => {
+                                        mut_all_strings = false
+                                        break
+                                    },
+                                },
+                                .None => break,
+                            }
+                            i += 1u64
+                        }
+                        if mut_all_strings {
+                            return pc_obj_replace_one(shape, "filenames".clone(), pc_lines_array_json(output))
+                        }
+                    },
+                    .None => {},
+                }
+                match ptu_str_field(shape, "result") {
+                    .Some(_) => return pc_obj_replace_one(shape, "result".clone(), quote_json(output)),
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    if ev.result.blocks {
+        return "[{\"type\":\"text\",\"text\":${quote_json(output)}}]"
+    }
+    quote_json(output)
+}
+
+fn pc_encode_replace(ev: PcEvent, output: str) -> str {
+    if ev.agent == "claude-code" {
+        let inner = pc_claude_replace_shape(ev, output)
+        return "{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"updatedToolOutput\":${inner}}}"
+    }
+    if ev.agent == "gemini" {
+        return "{\"decision\":\"deny\",\"reason\":${quote_json("${PC_GEMINI_REPLACE_LEAD}${output}")}}"
+    }
+    if ev.agent == "copilot-cli" {
+        return "{\"modifiedResult\":{\"resultType\":\"success\",\"textResultForLlm\":${quote_json(output)}}}"
+    }
+    if ev.agent == "opencode" || ev.agent == "pi" || ev.agent == "omp" {
+        return output.clone()
+    }
+    "".clone()
+}
+
+fn pc_post_replace(rec: HookStoreRef, db: u64, ev: PcEvent, worktree: str, bytes: i64, text: str, persisted_file: Option<str>) -> PcChoice needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ShimSafe, Sqlite } {
+    if pc_bounded_read(ev.clone()) {
+        return pc_allow()
+    }
+    if bytes <= PC_REPLACE_TRIGGER_BYTES {
+        return pc_allow()
+    }
+    if pc_own_read(ev.clone()) {
+        return pc_allow()
+    }
+    if ev.canonical == "Skill" {
+        return pc_allow()
+    }
+    if ev.result.keep {
+        return pc_allow()
+    }
+    if !pc_has_replace(ev.agent.clone()) {
+        return pc_allow()
+    }
+    let mut_label = ""
+    let mut_caller_ctx = true
+    let mut_caller_shell = true
+    let mut_caller_read = false
+    let mut_can_read = true
+    let is_sub = pc_is_subagent(ev.clone())
+    if is_sub {
+        let set_opt = pc_subagent_set(ev.clone(), worktree.clone())
+        let sub_case = match set_opt.clone() {
+            .None => PSubCase.C,
+            .Some(s) => pick_subagent_case(ev.agent.clone(), .Some(s)),
+        }
+        let set_vec = match set_opt.clone() {
+            .None => [],
+            .Some(s) => s.clone(),
+        }
+        let has_shell = pc_has_any_name(set_vec.clone(), psa_native_shell(ev.agent.clone()))
+        let reads = pc_native_read_names(ev.agent.clone())
+        let has_read = pc_has_name(set_vec.clone(), reads[0].clone()) || pc_has_name(set_vec.clone(), reads[1].clone())
+        mut_can_read = has_read
+        mut_caller_ctx = sub_case is .A
+        mut_caller_shell = has_shell
+        mut_caller_read = (ev.canonical == "Read" || ev.canonical == "view") && has_read
+        if set_opt is .Some(_) && !mut_caller_ctx && !mut_caller_shell && !mut_caller_read {
+            return pc_allow()
+        }
+        mut_label = pc_sub_label(ev.clone())
+    } else {
+        mut_label = pc_main_label(ev.clone())
+    }
+    let intent = pc_intent(ev.clone())
+    let mut_handle_label = mut_label.clone()
+    let source_id_opt = pc_write_source_or_spool(rec, db, ev.clone(), worktree.clone(), mut_handle_label.clone(), text.clone())
+    let _ = mut_handle_label
+    if pc_is_plugin_mcp_call(ev.clone()) {
+        return pc_allow()
+    }
+    let handle = match source_id_opt {
+        .Some(id) => source_handle(id),
+        .None => mut_label.clone(),
+    }
+    let prompt = match read_last_prompt(db, ev.session_id.clone()) {
+        .Ok(v) => v,
+        .Err(_) => "".clone(),
+    }
+    let prompt_trim = prompt.trim()
+    let rank_query_opt: Option<str> = if prompt_trim == "" { .None } else { .Some("${intent} ${prompt}") }
+    let prefix = tool_prefix(ev.agent.clone())
+    let handle_line = if mut_caller_ctx {
+        pc_replace_handle_line(intent.clone(), handle.clone(), bytes, prefix, pc_asked_words(intent.clone(), prompt.clone(), text.clone()))
+    } else {
+        pc_subagent_handle_line(handle.clone(), bytes, mut_caller_read)
+    }
+    let more = pc_more_line(intent.clone(), mut_label.clone())
+    let budget = pc_replace_budget(handle_line.clone(), more)
+    let mut_pointer = handle_line.clone()
+    if mut_caller_shell && ev.agent == "claude-code" && source_id_opt is .Some(_) {
+        mut_pointer = "${mut_pointer}${pc_search_twin(handle.clone(), intent.clone(), worktree.clone())}"
+    }
+    match persisted_file {
+        .Some(file) => if mut_can_read {
+            mut_pointer = "${mut_pointer}${pc_persisted_file_line(file)}"
+        },
+        .None => {},
+    }
+    let rank_for_digest = match rank_query_opt.clone() {
+        .Some(v) => v,
+        .None => intent.clone(),
+    }
+    match shape_digest(text.clone(), rank_for_digest, PC_SHAPE_RETURN_BYTES) {
+        .Ok(.Some(digest)) => return pc_replace_out(pc_replace_output(digest, mut_pointer)),
+        .Ok(.None) => {},
+        .Err(_) => {},
+    }
+    let chunks = chunk_text(text.clone(), "text".clone(), PC_REPLACE_CHUNK_BYTES)
+    let sel_chunks: Vec<SelectChunk> = []
+    let i: u64 = 0u64
+    while i < chunks.len() {
+        sel_chunks.push(SelectChunk { ord: chunks[i].ord, text: chunks[i].text.clone(), bytes: chunks[i].bytes })
+        i += 1u64
+    }
+    let selected = match select_chunks_in_memory(sel_chunks, intent, budget, .Some(mut_label), rank_query_opt) {
+        .Ok(v) => v,
+        .Err(_) => return pc_allow(),
+    }
+    match selected.more {
+        .Some(_) => pc_replace_out(pc_replace_output(selected.text, mut_pointer)),
+        .None => pc_replace_out(selected.text),
+    }
+}
+
+fn pc_answer_with_store(ev: PcEvent, worktree: str, rec: HookStoreRef, db: u64) -> Answer needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ShimSafe, Sqlite } {
+    let mut_err = "".clone()
+    // step 1: own ctx_* tool (the server wrote the call row)
+    if ev.canonical.starts_with("ctx_") {
+        if pc_is_subagent(ev.clone()) {
+            match ev.call_id {
+                .Some(cid) => {
+                    match pc_tag_subagent(rec, db, cid, ev.agent.clone(), pc_subagent_label(ev.clone())) {
+                        .Some(msg) => mut_err = "hooks: journal write failed: ${msg}",
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        }
+        return Answer { stdout: "", stderr: mut_err, exit_code: 0u8 }
+    }
+    let (text, persisted, bytes) = pc_whole_output(ev.clone())
+    if ev.canonical == "AskUserQuestion" {
+        match pc_ask_detached(rec.clone(), db, ev.clone(), worktree.clone(), text.clone()) {
+            .Some(msg) => {
+                if mut_err != "" { mut_err = "${mut_err}\n" }
+                mut_err = "${mut_err}hooks: decision write failed: ${msg}"
+            },
+            .None => {},
+        }
+    }
+    let kind = pc_journal_kind(ev.clone())
+    let choice = pc_post_replace(rec.clone(), db, ev.clone(), worktree.clone(), bytes, text.clone(), persisted)
+    let mut_stdout = "".clone()
+    let returned_bytes = match choice.kind {
+        .Replace => idx_utf8_len(choice.output.clone()),
+        .Allow => bytes,
+    }
+    match choice.kind {
+        .Replace => mut_stdout = pc_encode_replace(ev.clone(), choice.output.clone()),
+        .Allow => {},
+    }
+    // journal row after the decision, using what the model got
+    let mut_kind = kind.clone()
+    if mut_kind == "" && choice.kind is .Replace {
+        mut_kind = "index".clone()
+    }
+    if mut_kind != "" {
+        let path_opt = pc_edit_path(ev.clone())
+        let mut_key: Option<str> = .None
+        if mut_kind == "cmd" {
+            let cmd = match pc_in_str(ev.clone(), "command") { .Some(v) => v, .None => "".clone() }
+            mut_key = .Some(pc_canonical_key(ev.canonical.clone(), cmd))
+        } else if mut_kind == "toolerr" {
+            mut_key = .Some("${ev.canonical.clone()}:${pc_stable_json(ev.clone())}")
+        } else if mut_kind == "index" {
+            mut_key = match path_opt.clone() {
+                .Some(p) => .Some(p),
+                .None => .Some(ev.canonical.clone()),
+            }
+        }
+        let row_body = if mut_kind == "index" { "".clone() } else { text.clone() }
+        let sub_opt: Option<str> = if pc_is_subagent(ev.clone()) { .Some(pc_subagent_label(ev.clone())) } else { .None }
+        let row = HookRow {
+            session_id: ev.session_id.clone(),
+            worktree: worktree.clone(),
+            agent: ev.agent.clone(),
+            kind: mut_kind,
+            tool: .Some(ev.canonical.clone()),
+            key: mut_key,
+            path: path_opt,
+            ok: if ev.result.is_error { 0i64 } else { 1i64 },
+            exit_code: pc_exit_code_of(text.clone()),
+            bytes: bytes,
+            body: row_body,
+            turn: ev.turn,
+            sandbox_bytes: bytes,
+            returned_bytes,
+            subagent: sub_opt,
+            call_id: .None,
+        }
+        let now = std.time.wall_ns() / 1_000_000i64
+        match pc_write_row(rec, db, row, now) {
+            .Some(msg) => {
+                if mut_err != "" { mut_err = "${mut_err}\n" }
+                mut_err = "${mut_err}hooks: journal write failed: ${msg}"
+            },
+            .None => {},
+        }
+    }
+    Answer { stdout: mut_stdout, stderr: mut_err, exit_code: 0u8 }
+}
+
+pub fn post_tool_use_answer(agent: str, root: std.json.Cursor) -> Option<Answer> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ShimSafe, Sqlite } {
+    let ev = match pc_decode_post(agent.clone(), root) {
+        .Some(e) => e,
+        .None => return Option.None,
+    }
+    let project = match hook_project_of(agent.clone(), ev.session_id.clone(), ev.cwd.clone()) {
+        .Ok(p) => p,
+        .Err(ans) => return Option.Some(ans),
+    }
+    let worktree = project.worktree.clone()
+    let rec = match hook_store_ref(project) {
+        .Ok(r) => r,
+        .Err(e) => return Option.Some(hook_journal_fault(e.message)),
+    }
+    let db = match hook_open_ref_store(rec.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return Option.Some(hook_journal_fault(e.message)),
+    }
+    let ans = pc_answer_with_store(ev, worktree, rec, db)
+    close_store(db)
+    Option.Some(ans)
+}

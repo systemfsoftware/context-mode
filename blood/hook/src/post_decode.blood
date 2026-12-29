@@ -1,0 +1,1334 @@
+namespace context_mode_hook
+
+// PostToolUse decode and result readers, a port of the adapters' PostToolUse branches.
+
+pub struct PcResult {
+    pub text: str
+    pub bytes: i64
+    pub is_error: bool
+    pub keep: bool
+    pub blocks: bool
+    pub shape_json: Option<str>
+    pub persisted_path: Option<str>
+}
+
+pub struct PcInputData {
+    pub input_json: str
+    pub input_command: Option<str>
+    pub input_file_path: Option<str>
+    pub input_path: Option<str>
+    pub input_has_range: bool
+    pub offer_labels: Vec<str>
+    pub intent: str
+}
+
+pub struct PcEvent {
+    pub agent: str
+    pub session_id: str
+    pub cwd: str
+    pub tool_name: str
+    pub canonical: str
+    pub input_json: str
+    pub input_command: Option<str>
+    pub input_file_path: Option<str>
+    pub input_path: Option<str>
+    pub input_has_range: bool
+    pub offer_labels: Vec<str>
+    pub intent: str
+    pub call_id: Option<str>
+    pub agent_id: Option<str>
+    pub agent_type: Option<str>
+    pub agent_tools: Option<Vec<str>>
+    pub turn: f64
+    pub result: PcResult
+}
+
+pub fn pc_empty_result() -> PcResult {
+    PcResult {
+        text: "".clone(),
+        bytes: 0i64,
+        is_error: false,
+        keep: false,
+        blocks: false,
+        shape_json: .None,
+        persisted_path: .None,
+    }
+}
+
+fn pc_str_less(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0u64
+    while i < n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca != cb {
+            return ca < cb
+        }
+        i = i + 1u64
+    }
+    a.len() < b.len()
+}
+
+fn pc_json_string(s: str) -> str {
+    std.json.encode<str>(s.clone())
+}
+
+fn pc_json_ser_depth(c: std.json.Cursor, sort_keys: bool, skip_original: bool, depth: u64) -> str {
+    if depth > 128u64 {
+        return "null".clone()
+    }
+    match pt_jc_kind(c) {
+        .None => "null".clone(),
+        .Some(k) => {
+            if k is .Str {
+                match pt_jc_as_str(c) {
+                    .Some(s) => pc_json_string(s),
+                    .None => "null".clone(),
+                }
+            } else if k is .Number {
+                match pt_jc_as_f64(c) {
+                    .Some(n) => pt_f64_to_str(n),
+                    .None => "null".clone(),
+                }
+            } else if k is .Bool {
+                match pt_jc_as_bool(c) {
+                    .Some(b) => if b { "true".clone() } else { "false".clone() },
+                    .None => "null".clone(),
+                }
+            } else if k is .Null {
+                "null".clone()
+            } else if k is .Array {
+                let b = std.bytes.Bytes.new()
+                b.push_byte('[')
+                let i: u64 = 0u64
+                while i < 1_000_000u64 {
+                    match pt_jc_at(c, i) {
+                        .Some(e) => {
+                            if i > 0u64 { b.push_byte(',') }
+                            b.push_str(pc_json_ser_depth(e, sort_keys, false, depth + 1u64))
+                        },
+                        .None => break,
+                    }
+                    i += 1u64
+                }
+                b.push_byte(']')
+                b.to_str() ?? "[]"
+            } else {
+                let mut_keys = pt_jc_keys(c)
+                if sort_keys {
+                    let sorted: Vec<str> = []
+                    let i: u64 = 0u64
+                    while i < mut_keys.len() {
+                        let x = mut_keys[i].clone()
+                        let pos: i64 = -1i64
+                        let k2: u64 = 0u64
+                        while k2 < sorted.len() {
+                            if pos < 0i64 && pc_str_less(x.clone(), sorted[k2].clone()) {
+                                pos = k2.to_i64()
+                            }
+                            k2 += 1u64
+                        }
+                        if pos < 0i64 {
+                            sorted.push(x)
+                        } else {
+                            let p = pos.to_u64()
+                            let rebuilt: Vec<str> = []
+                            let j: u64 = 0u64
+                            while j < sorted.len() {
+                                if j == p {
+                                    rebuilt.push(x.clone())
+                                }
+                                rebuilt.push(sorted[j].clone())
+                                j += 1u64
+                            }
+                            if p >= sorted.len() {
+                                rebuilt.push(x.clone())
+                            }
+                            mut_keys = rebuilt
+                        }
+                        i += 1u64
+                    }
+                }
+                let b = std.bytes.Bytes.new()
+                b.push_byte('{')
+                let first = true
+                let i: u64 = 0u64
+                while i < mut_keys.len() {
+                    let key = mut_keys[i].clone()
+                    if !(skip_original && key == "originalFile") {
+                        match pt_jc_field(c, key.clone()) {
+                            .Some(v) => {
+                                if !first { b.push_byte(',') }
+                                first = false
+                                b.push_str(pc_json_string(key))
+                                b.push_byte(':')
+                                b.push_str(pc_json_ser_depth(v, sort_keys, false, depth + 1u64))
+                            },
+                            .None => {},
+                        }
+                    }
+                    i += 1u64
+                }
+                b.push_byte('}')
+                b.to_str() ?? "{}"
+            }
+        },
+    }
+}
+
+pub fn pc_json_value(c: std.json.Cursor, sort_keys: bool) -> str {
+    pc_json_ser_depth(c, sort_keys, false, 0u64)
+}
+
+fn pc_json_obj_skip(c: std.json.Cursor, skip_original: bool) -> str {
+    pc_json_ser_depth(c, false, skip_original, 0u64)
+}
+
+fn pc_str_field(c: std.json.Cursor, key: str) -> Option<str> {
+    ptu_str_field(c, key)
+}
+
+fn pc_js_field(c: std.json.Cursor, key: str) -> str {
+    ptu_field_js(c, key)
+}
+
+fn pc_field_opt_str_any(c: std.json.Cursor, keys: [str]) -> Option<str> {
+    for key in keys {
+        match pc_str_field(c, key) {
+            .Some(v) => return .Some(v),
+            .None => {},
+        }
+    }
+    .None
+}
+
+fn pc_field_js_any(c: std.json.Cursor, keys: [str]) -> str {
+    for key in keys {
+        if pt_jc_has(c, key) {
+            return pc_js_field(c, key)
+        }
+    }
+    ""
+}
+
+fn pc_turn_of(c: std.json.Cursor) -> f64 {
+    match pt_jc_field(c, "turn") {
+        .Some(v) => match pt_jc_kind(v) {
+            .Some(k) => if k is .Number {
+                match pt_jc_as_f64(v) { .Some(n) => n, .None => 0.0 }
+            } else {
+                0.0
+            },
+            .None => 0.0,
+        },
+        .None => 0.0,
+    }
+}
+
+fn pc_bool_field(c: std.json.Cursor, key: str) -> bool {
+    match pt_jc_field(c, key) {
+        .Some(v) => match pt_jc_as_bool(v) { .Some(b) => b, .None => false },
+        .None => false,
+    }
+}
+
+fn pc_is_err_true(c: std.json.Cursor, key: str) -> bool {
+    match pt_jc_field(c, key) {
+        .Some(v) => match pt_jc_kind(v) {
+            .Some(k) => if k is .Bool {
+                match pt_jc_as_bool(v) { .Some(b) => b, .None => false }
+            } else {
+                false
+            },
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+fn pc_str_array_field(c: std.json.Cursor, key: str) -> Option<Vec<str>> {
+    let v = match pt_jc_field(c, key) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !pt_jc_is_arr(v) {
+        return .None
+    }
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < 1_000_000u64 {
+        match pt_jc_at(v, i) {
+            .Some(e) => match pt_jc_as_str(e) {
+                .Some(s) => out.push(s),
+                .None => {},
+            },
+            .None => break,
+        }
+        i += 1u64
+    }
+    .Some(out)
+}
+
+fn pc_array_blocks(v: std.json.Cursor) -> (str, bool) {
+    let b = std.bytes.Bytes.new()
+    let first = true
+    let keep = false
+    let i: u64 = 0u64
+    while i < 1_000_000u64 {
+        match pt_jc_at(v, i) {
+            .Some(blk) => {
+                let mut_type = "".clone()
+                let mut_text = "".clone()
+                let mut_is_text = false
+                if pt_jc_is_obj(blk) {
+                    match pc_str_field(blk, "type") {
+                        .Some(s) => mut_type = s,
+                        .None => {},
+                    }
+                    match pc_str_field(blk, "text") {
+                        .Some(s) => {
+                            mut_text = s
+                            mut_is_text = true
+                        },
+                        .None => {},
+                    }
+                }
+                if mut_type == "text" && mut_is_text {
+                    if !first { b.push_byte('\n') }
+                    first = false
+                    b.push_str(mut_text)
+                } else {
+                    keep = true
+                }
+            },
+            .None => break,
+        }
+        i += 1u64
+    }
+    (b.to_str() ?? "", keep)
+}
+
+fn pc_text_slot(r: std.json.Cursor) -> Option<(str, str)> {
+    // returns (slot kind, text): "file", "content", "filenames", "result"
+    match pc_str_field(r, "type") {
+        .Some(t) => if t == "text" {
+            match pt_jc_field(r, "file") {
+                .Some(file) => if pt_jc_is_obj(file) {
+                    match pc_str_field(file, "content") {
+                        .Some(c) => return .Some(("file".clone(), c)),
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    match pc_str_field(r, "mode") {
+        .Some(m) => if (m == "content" || m == "count") {
+            match pc_str_field(r, "content") {
+                .Some(c) => return .Some(("content".clone(), c)),
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    match pt_jc_field(r, "filenames") {
+        .Some(f) => if pt_jc_is_arr(f) {
+            let all = true
+            let parts: Vec<str> = []
+            let i: u64 = 0u64
+            while i < 1_000_000u64 {
+                match pt_jc_at(f, i) {
+                    .Some(e) => match pt_jc_as_str(e) {
+                        .Some(s) => parts.push(s),
+                        .None => { all = false; break; },
+                    },
+                    .None => break,
+                }
+                i += 1u64
+            }
+            if all {
+                // join with newline
+                let b = std.bytes.Bytes.new()
+                let j: u64 = 0u64
+                while j < parts.len() {
+                    if j > 0u64 { b.push_byte('\n') }
+                    b.push_str(parts[j].clone())
+                    j += 1u64
+                }
+                return .Some(("filenames".clone(), b.to_str() ?? ""))
+            }
+        },
+        .None => {},
+    }
+    match pc_str_field(r, "result") {
+        .Some(s) => return .Some(("result".clone(), s)),
+        .None => {},
+    }
+    .None
+}
+
+fn pc_is_shell_shape(r: std.json.Cursor) -> bool {
+    let has_stdout = match pt_jc_field(r, "stdout") {
+        .Some(v) => pt_jc_is_str(v),
+        .None => false,
+    }
+    if has_stdout { return true }
+    match pt_jc_field(r, "stderr") {
+        .Some(v) => pt_jc_is_str(v),
+        .None => false,
+    }
+}
+
+fn pc_edit_confirmation(r: std.json.Cursor) -> Option<str> {
+    let fp = match pc_str_field(r, "filePath") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !pt_jc_has(r, "originalFile") || !pt_jc_has(r, "structuredPatch") {
+        return .None
+    }
+    match pc_str_field(r, "type") {
+        .Some(t) => if t == "create" {
+            return .Some("File created successfully at: ${fp}")
+        },
+        .None => {},
+    }
+    .Some("The file ${fp} has been updated successfully.")
+}
+
+fn pc_claude_read_result(resp: Option<std.json.Cursor>) -> PcResult {
+    let c = match resp {
+        .None => return pc_empty_result(),
+        .Some(v) => v,
+    }
+    let mut_text = "".clone()
+    let mut_keep = false
+    let mut_blocks = false
+    let mut_shape: Option<str> = .None
+    let mut_is_error = false
+    let mut_persisted: Option<str> = .None
+    if pt_jc_kind(c) is .Some(k) {
+        if k is .Str {
+            match pt_jc_as_str(c) { .Some(s) => mut_text = s, .None => {} }
+        } else if k is .Array {
+            mut_blocks = true
+            let (t, kp) = pc_array_blocks(c)
+            mut_text = t
+            if kp { mut_keep = true }
+        } else if k is .Object {
+            mut_is_error = pc_is_err_true(c, "is_error")
+            let shell_shape = pc_is_shell_shape(c)
+            let mut_stdout = "".clone()
+            let mut_stderr = "".clone()
+            let mut_has_shell = false
+            match pc_str_field(c, "stdout") {
+                .Some(s) => { mut_stdout = s; mut_has_shell = true },
+                .None => {
+                    match pt_jc_field(c, "stdout") {
+                        .Some(v) => if pt_jc_is_str(v) { mut_has_shell = true },
+                        .None => {},
+                    }
+                },
+            }
+            match pc_str_field(c, "stderr") {
+                .Some(s) => { mut_stderr = s; mut_has_shell = true },
+                .None => {
+                    match pt_jc_field(c, "stderr") {
+                        .Some(v) => if pt_jc_is_str(v) { mut_has_shell = true },
+                        .None => {},
+                    }
+                },
+            }
+            if mut_has_shell {
+                if mut_stderr == "" {
+                    mut_text = mut_stdout
+                } else if mut_stdout == "" {
+                    mut_text = mut_stderr
+                } else {
+                    mut_text = "${mut_stdout}\n${mut_stderr}"
+                }
+            } else {
+                match pc_text_slot(c) {
+                    .Some((_, t)) => mut_text = t,
+                    .None => {
+                        if pt_jc_has(c, "originalFile") {
+                            mut_text = pc_json_obj_skip(c, true)
+                        } else {
+                            mut_text = pc_json_obj_skip(c, false)
+                        }
+                    },
+                }
+            }
+            let _ = shell_shape
+            // shape / keep decisions
+            if pc_is_shell_shape(c) {
+                mut_shape = .Some(pc_json_value(c, false))
+            } else {
+                match pc_text_slot(c) {
+                    .Some(_) => mut_shape = .Some(pc_json_value(c, false)),
+                    .None => mut_keep = true,
+                }
+            }
+            match pc_edit_confirmation(c) {
+                .Some(_) => {},
+                .None => {},
+            }
+            // persisted path
+            match pc_str_field(c, "persistedOutputPath") {
+                .Some(p) => if p != "" {
+                    match pt_jc_field(c, "persistedOutputSize") {
+                        .Some(sz) => match pt_jc_as_f64(sz) {
+                            .Some(n) => if n > idx_utf8_len(mut_text.clone()).to_f64() {
+                                mut_persisted = .Some(p)
+                            },
+                            .None => {},
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        } else if k is .Null {
+            mut_text = "null".clone()
+        } else if k is .Number {
+            match pt_jc_as_f64(c) { .Some(n) => mut_text = pt_f64_to_str(n), .None => {} }
+        } else if k is .Bool {
+            match pt_jc_as_bool(c) { .Some(b) => mut_text = if b { "true".clone() } else { "false".clone() }, .None => {} }
+        }
+    }
+    let mut_bytes = idx_utf8_len(mut_text.clone())
+    match pc_edit_confirmation(c) {
+        .Some(confirm) => mut_bytes = idx_utf8_len(confirm),
+        .None => {},
+    }
+    PcResult {
+        text: mut_text,
+        bytes: mut_bytes,
+        is_error: mut_is_error,
+        keep: mut_keep,
+        blocks: mut_blocks,
+        shape_json: mut_shape,
+        persisted_path: mut_persisted,
+    }
+}
+
+fn pc_simple_result(resp: Option<std.json.Cursor>, is_error: bool) -> PcResult {
+    let mut_text = "".clone()
+    match resp {
+        .None => {},
+        .Some(c) => match pt_jc_kind(c) {
+            .Some(k) => {
+                if k is .Str {
+                    match pt_jc_as_str(c) { .Some(s) => mut_text = s, .None => {} }
+                } else if k is .Null {
+                    mut_text = "null".clone()
+                } else if k is .Object || k is .Array {
+                    mut_text = pc_json_obj_skip(c, false)
+                } else if k is .Number {
+                    match pt_jc_as_f64(c) { .Some(n) => mut_text = pt_f64_to_str(n), .None => {} }
+                } else if k is .Bool {
+                    match pt_jc_as_bool(c) { .Some(b) => mut_text = if b { "true".clone() } else { "false".clone() }, .None => {} }
+                }
+            },
+            .None => {},
+        },
+    }
+    PcResult {
+        text: mut_text.clone(),
+        bytes: idx_utf8_len(mut_text),
+        is_error,
+        keep: false,
+        blocks: false,
+        shape_json: .None,
+        persisted_path: .None,
+    }
+}
+
+fn pc_gemini_parts_text(llm: std.json.Cursor) -> Option<str> {
+    if !pt_jc_is_arr(llm) {
+        return .None
+    }
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 1_000_000u64 {
+        match pt_jc_at(llm, i) {
+            .Some(e) => {
+                if pt_jc_is_str(e) {
+                    match pt_jc_as_str(e) {
+                        .Some(s) => { b.push_str(s); },
+                        .None => return .None,
+                    }
+                } else if pt_jc_is_obj(e) {
+                    match pc_str_field(e, "text") {
+                        .Some(s) => b.push_str(s),
+                        .None => return .None,
+                    }
+                } else {
+                    return .None
+                }
+            },
+            .None => break,
+        }
+        i += 1u64
+    }
+    if i == 0u64 {
+        return .None
+    }
+    .Some(b.to_str() ?? "")
+}
+
+fn pc_has_media_part(llm: std.json.Cursor) -> bool {
+    if pt_jc_is_arr(llm) {
+        let i: u64 = 0u64
+        while i < 1_000_000u64 {
+            match pt_jc_at(llm, i) {
+                .Some(e) => if pt_jc_is_obj(e) && (pt_jc_has(e, "inlineData") || pt_jc_has(e, "fileData")) {
+                    return true
+                },
+                .None => break,
+            }
+            i += 1u64
+        }
+        return false
+    }
+    pt_jc_is_obj(llm) && (pt_jc_has(llm, "inlineData") || pt_jc_has(llm, "fileData"))
+}
+
+fn pc_gemini_result(resp: Option<std.json.Cursor>) -> PcResult {
+    let c = match resp {
+        .None => return pc_empty_result(),
+        .Some(v) => v,
+    }
+    let mut_text = "".clone()
+    let mut_is_error = false
+    let mut_keep = false
+    match pt_jc_kind(c) {
+        .Some(k) => {
+            if k is .Str {
+                match pt_jc_as_str(c) { .Some(s) => mut_text = s, .None => {} }
+            } else if k is .Object {
+                mut_is_error = match pt_jc_field(c, "error") {
+                    .Some(e) => !pt_jc_is_null(e),
+                    .None => false,
+                }
+                match pt_jc_field(c, "llmContent") {
+                    .Some(llm) => {
+                        mut_keep = pc_has_media_part(llm)
+                        if pt_jc_is_str(llm) {
+                            match pt_jc_as_str(llm) { .Some(s) => mut_text = s, .None => {} }
+                        } else {
+                            match pc_gemini_parts_text(llm) {
+                                .Some(t) => mut_text = t,
+                                .None => mut_text = pc_json_obj_skip(c, false),
+                            }
+                        }
+                    },
+                    .None => mut_text = pc_json_obj_skip(c, false),
+                }
+            } else {
+                mut_text = pc_json_obj_skip(c, false)
+            }
+        },
+        .None => {},
+    }
+    PcResult {
+        text: mut_text.clone(),
+        bytes: idx_utf8_len(mut_text),
+        is_error: mut_is_error,
+        keep: mut_keep,
+        blocks: false,
+        shape_json: .None,
+        persisted_path: .None,
+    }
+}
+
+pub fn pc_detect_post(agent: str, root: std.json.Cursor) -> bool {
+    if agent == "claude-code" || agent == "qwen" || agent == "codex" {
+        let name = match pc_str_field(root, "hook_event_name") { .Some(v) => v, .None => return false }
+        if name == "PostToolUse" { return true }
+        if (agent == "claude-code" || agent == "qwen") && name == "PostToolUseFailure" { return true }
+        return false
+    }
+    if agent == "zcode" {
+        let name = match pc_field_opt_str_any(root, ["hook_event_name", "hookEventName"]) {
+            .Some(v) => v,
+            .None => return false,
+        }
+        name == "PostToolUse" || name == "PostToolUseFailure"
+    } else if agent == "gemini" {
+        match pc_str_field(root, "hook_event_name") {
+            .Some(n) => n == "AfterTool",
+            .None => false,
+        }
+    } else if agent == "copilot-cli" {
+        let has_camel = pt_jc_has(root, "hookEventName")
+        let has_snake = pt_jc_has(root, "hook_event_name")
+        if has_camel {
+            match pc_str_field(root, "hookEventName") {
+                .Some(n) => return n == "postToolUse" || n == "postToolUseFailure",
+                .None => return false,
+            }
+        }
+        if has_snake {
+            match pc_str_field(root, "hook_event_name") {
+                .Some(n) => return n == "PostToolUse" || n == "PostToolUseFailure",
+                .None => return false,
+            }
+        }
+        pt_jc_has(root, "toolResult")
+    } else if agent == "vscode" {
+        if pt_jc_has(root, "hookEventName") {
+            match pc_str_field(root, "hookEventName") {
+                .Some(n) => return n == "postToolUse" || n == "PostToolUse",
+                .None => return false,
+            }
+        }
+        if pt_jc_has(root, "hook_event_name") {
+            match pc_str_field(root, "hook_event_name") {
+                .Some(n) => return n == "PostToolUse",
+                .None => return false,
+            }
+        }
+        pt_jc_has(root, "toolResult")
+    } else if agent == "kiro" {
+        match pc_str_field(root, "hook_event_name") {
+            .Some(n) => n == "PostToolUse" || n == "postToolUse",
+            .None => false,
+        }
+    } else if agent == "pi" || agent == "omp" {
+        match pc_str_field(root, "type") {
+            .Some(n) => n == "tool_result",
+            .None => false,
+        }
+    } else if agent == "opencode" {
+        match pc_str_field(root, "type") {
+            .Some(n) => n == "execute.after",
+            .None => false,
+        }
+    } else {
+        false
+    }
+}
+
+fn pc_canonical_claude(agent: str, name: str, prefix: str) -> str {
+    if name.starts_with(prefix.clone()) {
+        return pt_str_slice(name, prefix.len(), name.len())
+    }
+    if !name.starts_with("mcp__") {
+        if agent == "codex" && name == "apply_patch" {
+            return "apply_patch".clone()
+        }
+        if agent == "claude-code" && name == "PowerShell" {
+            return "Bash".clone()
+        }
+        return name.clone()
+    }
+    let rest = pt_str_slice(name.clone(), 5u64, name.len())
+    let sep = match pt_find_opt(rest.clone(), "__") {
+        .Some(v) => v,
+        .None => return name.clone(),
+    }
+    let server = pt_str_slice(rest.clone(), 0u64, sep)
+    let tool = pt_str_slice(rest, sep + 2u64, rest.len())
+    "mcp:${server}:${tool}"
+}
+
+fn pc_extract_input(root: std.json.Cursor, key: str, tool_name: str, canonical: str) -> PcInputData {
+    let mut_json = "{}".clone()
+    let mut_command: Option<str> = .None
+    let mut_file_path: Option<str> = .None
+    let mut_path: Option<str> = .None
+    let mut_has_range = false
+    let labels: Vec<str> = []
+    let mut_intent = "".clone()
+    match pt_jc_field(root, key) {
+        .Some(inp) => {
+            if pt_jc_is_obj(inp) || pt_jc_is_arr(inp) {
+                mut_json = pc_json_value(inp, false)
+            }
+            if pt_jc_is_obj(inp) {
+                match ptu_str_field(inp, "command") { .Some(v) => mut_command = .Some(v), .None => {} }
+                match ptu_str_field(inp, "file_path") { .Some(v) => mut_file_path = .Some(v), .None => {} }
+                match ptu_str_field(inp, "path") { .Some(v) => mut_path = .Some(v), .None => {} }
+                let range_keys: [str; 3] = ["offset", "limit", "view_range"]
+                for rk in range_keys {
+                    match pt_jc_field(inp, rk) {
+                        .Some(v) => if !pt_jc_is_null(v) { mut_has_range = true },
+                        .None => {},
+                    }
+                }
+                let intent_keys: [str; 8] = ["description", "command", "file_path", "pattern", "url", "absolute_path", "path", "filePath"]
+                for ik in intent_keys {
+                    if mut_intent == "" {
+                        match ptu_str_field(inp, ik) {
+                            .Some(v) => if v.trim() != "" { mut_intent = v },
+                            .None => {},
+                        }
+                    }
+                }
+                if mut_intent == "" {
+                    match ptu_str_field(inp, "i") {
+                        .Some(v) => if v.trim() != "" { mut_intent = v },
+                        .None => {},
+                    }
+                }
+                match pt_jc_field(inp, "questions") {
+                    .Some(qs) => if pt_jc_is_arr(qs) {
+                        let qi: u64 = 0u64
+                        while qi < 1_000_000u64 {
+                            match pt_jc_at(qs, qi) {
+                                .Some(q) => {
+                                    if pt_jc_is_obj(q) {
+                                        match pt_jc_field(q, "options") {
+                                            .Some(opts) => if pt_jc_is_arr(opts) {
+                                                let oi: u64 = 0u64
+                                                while oi < 1_000_000u64 {
+                                                    match pt_jc_at(opts, oi) {
+                                                        .Some(o) => if pt_jc_is_obj(o) {
+                                                            match ptu_str_field(o, "label") {
+                                                                .Some(l) => if l != "" { labels.push(l) },
+                                                                .None => {},
+                                                            }
+                                                        },
+                                                        .None => break,
+                                                    }
+                                                    oi += 1u64
+                                                }
+                                            },
+                                            .None => {},
+                                        }
+                                    }
+                                },
+                                .None => break,
+                            }
+                            qi += 1u64
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    if mut_intent == "" {
+        if tool_name.trim() != "" {
+            mut_intent = tool_name.clone()
+        } else {
+            mut_intent = canonical.clone()
+        }
+    }
+    PcInputData {
+        input_json: mut_json,
+        input_command: mut_command,
+        input_file_path: mut_file_path,
+        input_path: mut_path,
+        input_has_range: mut_has_range,
+        offer_labels: labels,
+        intent: mut_intent,
+    }
+}
+
+fn pc_decode_claude_shape(agent: str, root: std.json.Cursor, own_prefix: str, tool_prefix_name: str) -> Option<PcEvent> needs { std.sys.Env, std.sys.Fs } {
+    let name = match pc_str_field(root, "hook_event_name") { .Some(v) => v, .None => return .None }
+    let mut_failure = false
+    if name == "PostToolUseFailure" {
+        if agent != "claude-code" && agent != "qwen" {
+            return .None
+        }
+        mut_failure = true
+    } else if name != "PostToolUse" {
+        return .None
+    }
+    let tool_name = match pc_str_field(root, "tool_name") { .Some(v) => v, .None => "".clone() }
+    if tool_name == "" && !pt_jc_has(root, "tool_name") {
+        return .None
+    }
+    let mut_canonical = pc_canonical_claude(agent, tool_name.clone(), own_prefix.clone())
+    if agent == "qwen" {
+        if tool_name == "run_shell_command" || tool_name == "Shell" {
+            mut_canonical = "Bash".clone()
+        } else if tool_name == "read_file" {
+            mut_canonical = "Read".clone()
+        } else if tool_name == "grep_search" {
+            mut_canonical = "Grep".clone()
+        } else if tool_name == "web_fetch" {
+            mut_canonical = "WebFetch".clone()
+        }
+    }
+    let input = pc_extract_input(root, "tool_input", tool_name.clone(), mut_canonical.clone())
+    let call_id: Option<str> = .None
+    match pc_str_field(root, "tool_use_id") {
+        .Some(v) => if v != "" { call_id = .Some(v) },
+        .None => {},
+    }
+    let agent_id: Option<str> = .None
+    let agent_type: Option<str> = .None
+    match pc_str_field(root, "agent_id") {
+        .Some(a) => {
+            agent_id = .Some(a)
+            match pc_str_field(root, "agent_type") {
+                .Some(t) => agent_type = .Some(t),
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    let result: PcResult = if mut_failure {
+        let mut_text = "".clone()
+        match pt_jc_field(root, "error") {
+            .Some(e) => match pt_jc_kind(e) {
+                .Some(k) => {
+                    if k is .Str {
+                        match pt_jc_as_str(e) { .Some(s) => mut_text = s, .None => {} }
+                    } else if !(k is .Null) {
+                        mut_text = pc_json_obj_skip(e, false)
+                    }
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+        PcResult {
+            text: mut_text.clone(),
+            bytes: idx_utf8_len(mut_text),
+            is_error: true,
+            keep: true,
+            blocks: false,
+            shape_json: .None,
+            persisted_path: .None,
+        }
+    } else {
+        pc_claude_read_result(pt_jc_field(root, "tool_response"))
+    }
+    let cwd = pc_js_field(root, "cwd")
+    if cwd == "" && agent == "claude-code" {
+        cwd = match env_nonempty("CLAUDE_PROJECT_DIR") {
+            .Some(v) => v,
+            .None => pt_cwd(),
+        }
+    }
+    .Some(PcEvent {
+        agent: agent.clone(),
+        session_id: pc_js_field(root, "session_id"),
+        cwd,
+        tool_name,
+        canonical: mut_canonical,
+        input_json: input.input_json.clone(),
+        input_command: input.input_command.clone(),
+        input_file_path: input.input_file_path.clone(),
+        input_path: input.input_path.clone(),
+        input_has_range: input.input_has_range,
+        offer_labels: input.offer_labels.clone(),
+        intent: input.intent.clone(),
+        call_id,
+        agent_id,
+        agent_type,
+        agent_tools: .None,
+        turn: pc_turn_of(root),
+        result,
+    })
+}
+
+fn pc_decode_event(agent: str, root: std.json.Cursor) -> Option<PcEvent> needs { std.sys.Env, std.sys.Fs } {
+    if agent == "claude-code" {
+        return pc_decode_claude_shape(agent, root, "mcp__plugin_context-mode_context-mode__".clone(), "".clone())
+    }
+    if agent == "codex" {
+        return pc_decode_claude_shape(agent, root, "mcp__context_mode__".clone(), "".clone())
+    }
+    if agent == "qwen" {
+        return pc_decode_claude_shape(agent, root, "mcp__context-mode__".clone(), "".clone())
+    }
+    if agent == "zcode" {
+        let mut_ev = pc_decode_claude_shape(agent, root, "mcp__context-mode__".clone(), "".clone())
+        return mut_ev
+    }
+    if agent == "gemini" {
+        let tool_name = match pc_str_field(root, "tool_name") { .Some(v) => v, .None => "".clone() }
+        let mut_canonical = tool_name.clone()
+        if tool_name.starts_with("mcp_context-mode_") {
+            mut_canonical = pt_str_slice(tool_name.clone(), "mcp_context-mode_".len(), tool_name.len())
+        } else if tool_name == "run_shell_command" {
+            mut_canonical = "Bash".clone()
+        } else if tool_name == "read_file" {
+            mut_canonical = "Read".clone()
+        } else if tool_name == "grep_search" {
+            mut_canonical = "Grep".clone()
+        } else if tool_name == "web_fetch" {
+            mut_canonical = "WebFetch".clone()
+        } else {
+            match pt_jc_field(root, "mcp_context") {
+                .Some(mc) => if pt_jc_is_obj(mc) {
+                    match pc_str_field(mc, "server_name") {
+                        .Some(server) => match pc_str_field(mc, "tool_name") {
+                            .Some(tool) => mut_canonical = "mcp:${server}:${tool}",
+                            .None => {},
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        }
+        let result = pc_gemini_result(pt_jc_field(root, "tool_response"))
+        let input = pc_extract_input(root, "tool_input", tool_name.clone(), mut_canonical.clone())
+        return .Some(PcEvent {
+            agent: agent.clone(),
+            session_id: pc_js_field(root, "session_id"),
+            cwd: pc_js_field(root, "cwd"),
+            tool_name,
+            canonical: mut_canonical,
+            input_json: input.input_json.clone(),
+            input_command: input.input_command.clone(),
+            input_file_path: input.input_file_path.clone(),
+            input_path: input.input_path.clone(),
+            input_has_range: input.input_has_range,
+            offer_labels: input.offer_labels.clone(),
+            intent: input.intent.clone(),
+            call_id: .None,
+            agent_id: .None,
+            agent_type: .None,
+            agent_tools: .None,
+            turn: pc_turn_of(root),
+            result,
+        })
+    }
+    if agent == "copilot-cli" {
+        let camel = if pt_jc_has(root, "hookEventName") {
+            match pc_str_field(root, "hookEventName") {
+                .Some(n) => n == "postToolUse" || n == "postToolUseFailure",
+                .None => false,
+            }
+        } else if pt_jc_has(root, "hook_event_name") {
+            match pc_str_field(root, "hook_event_name") {
+                .Some(n) => n == "PostToolUse" || n == "PostToolUseFailure",
+                .None => false,
+            }
+        } else {
+            pt_jc_has(root, "toolResult")
+        }
+        let mut_failure = false
+        if pt_jc_has(root, "hookEventName") {
+            match pc_str_field(root, "hookEventName") {
+                .Some(n) => mut_failure = n == "postToolUseFailure",
+                .None => {},
+            }
+        } else if pt_jc_has(root, "hook_event_name") {
+            match pc_str_field(root, "hook_event_name") {
+                .Some(n) => mut_failure = n == "PostToolUseFailure",
+                .None => {},
+            }
+        }
+        let session_key = if camel { "sessionId".clone() } else { "session_id".clone() }
+        let tool_key = if camel { "toolName".clone() } else { "tool_name".clone() }
+        let args_key = if camel { "toolArgs".clone() } else { "tool_input".clone() }
+        let result_key = if camel { "toolResult".clone() } else { "tool_result".clone() }
+        let tool_name = match pc_str_field(root, tool_key) { .Some(v) => v, .None => "".clone() }
+        let mut_canonical = tool_name.clone()
+        if tool_name.starts_with("context-mode-") {
+            mut_canonical = pt_str_slice(tool_name.clone(), "context-mode-".len(), tool_name.len())
+        } else if tool_name == "bash" || tool_name == "powershell" {
+            mut_canonical = "Bash".clone()
+        }
+        let input_opt = pc_extract_input(root, args_key.clone(), tool_name.clone(), mut_canonical.clone())
+        let is_err = mut_failure
+        let mut_text = "".clone()
+        match pt_jc_field(root, result_key) {
+            .Some(rv) => if pt_jc_is_obj(rv) {
+                let text_key = if camel { "textResultForLlm".clone() } else { "text_result_for_llm".clone() }
+                let type_key = if camel { "resultType".clone() } else { "result_type".clone() }
+                match pc_str_field(rv, text_key) {
+                    .Some(s) => mut_text = s,
+                    .None => {},
+                }
+                match pc_str_field(rv, type_key) {
+                    .Some(rt) => if rt != "success" { is_err = true },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        let result = PcResult {
+            text: mut_text.clone(),
+            bytes: idx_utf8_len(mut_text),
+            is_error: is_err,
+            keep: false,
+            blocks: false,
+            shape_json: .None,
+            persisted_path: .None,
+        }
+        return .Some(PcEvent {
+            agent: agent.clone(),
+            session_id: pc_js_field(root, session_key),
+            cwd: pc_js_field(root, "cwd"),
+            tool_name,
+            canonical: mut_canonical,
+            input_json: input_opt.input_json.clone(),
+            input_command: input_opt.input_command.clone(),
+            input_file_path: input_opt.input_file_path.clone(),
+            input_path: input_opt.input_path.clone(),
+            input_has_range: input_opt.input_has_range,
+            offer_labels: input_opt.offer_labels.clone(),
+            intent: input_opt.intent.clone(),
+            call_id: .None,
+            agent_id: .None,
+            agent_type: .None,
+            agent_tools: .None,
+            turn: pc_turn_of(root),
+            result,
+        })
+    }
+    if agent == "vscode" {
+        let camel = pt_jc_has(root, "hookEventName")
+        let session_key = if camel { "sessionId".clone() } else { "session_id".clone() }
+        let tool_key = if camel { "toolName".clone() } else { "tool_name".clone() }
+        let args_key = if camel { "toolArgs".clone() } else { "tool_input".clone() }
+        let result_key = if camel { "toolResult".clone() } else { "tool_response".clone() }
+        let tool_name = match pc_str_field(root, tool_key) { .Some(v) => v, .None => "".clone() }
+        let mut_canonical = tool_name.clone()
+        if tool_name.starts_with("context-mode-") {
+            mut_canonical = pt_str_slice(tool_name.clone(), "context-mode-".len(), tool_name.len())
+        } else if tool_name == "run_in_terminal" || tool_name == "runTerminalCommand" || tool_name == "bash" || tool_name == "powershell" {
+            mut_canonical = "Bash".clone()
+        } else if tool_name == "read_file" || tool_name == "view" {
+            mut_canonical = "Read".clone()
+        } else if tool_name == "fetch_webpage" || tool_name == "web_fetch" {
+            mut_canonical = "WebFetch".clone()
+        }
+        let result: PcResult = match pt_jc_field(root, result_key) {
+            .Some(rv) => if camel && pt_jc_is_obj(rv) {
+                let mut_text = match pc_str_field(rv, "textResultForLlm") { .Some(s) => s, .None => "".clone() }
+                let mut_err = match pc_str_field(rv, "resultType") {
+                    .Some(rt) => rt != "success",
+                    .None => false,
+                }
+                PcResult {
+                    text: mut_text.clone(),
+                    bytes: idx_utf8_len(mut_text),
+                    is_error: mut_err,
+                    keep: false,
+                    blocks: false,
+                    shape_json: .None,
+                    persisted_path: .None,
+                }
+            } else {
+                let is_err = pc_is_err_true(rv, "is_error")
+                pc_simple_result(.Some(rv), is_err)
+            },
+            .None => pc_empty_result(),
+        }
+        let input = pc_extract_input(root, args_key, tool_name.clone(), mut_canonical.clone())
+        return .Some(PcEvent {
+            agent: agent.clone(),
+            session_id: pc_js_field(root, session_key),
+            cwd: pc_js_field(root, "cwd"),
+            tool_name,
+            canonical: mut_canonical,
+            input_json: input.input_json.clone(),
+            input_command: input.input_command.clone(),
+            input_file_path: input.input_file_path.clone(),
+            input_path: input.input_path.clone(),
+            input_has_range: input.input_has_range,
+            offer_labels: input.offer_labels.clone(),
+            intent: input.intent.clone(),
+            call_id: .None,
+            agent_id: .None,
+            agent_type: .None,
+            agent_tools: .None,
+            turn: pc_turn_of(root),
+            result,
+        })
+    }
+    if agent == "kiro" {
+        let tool_name = match pc_str_field(root, "tool_name") { .Some(v) => v, .None => "".clone() }
+        let mut_canonical = tool_name.clone()
+        if tool_name.starts_with("mcp_context_mode_") {
+            mut_canonical = pt_str_slice(tool_name.clone(), "mcp_context_mode_".len(), tool_name.len())
+        } else if tool_name.starts_with("mcp_context-mode_") {
+            mut_canonical = pt_str_slice(tool_name.clone(), "mcp_context-mode_".len(), tool_name.len())
+        } else if tool_name == "execute_bash" || tool_name == "execute_pwsh" || tool_name == "shell" {
+            mut_canonical = "Bash".clone()
+        } else if tool_name.starts_with("mcp_") {
+            let rest = pt_str_slice(tool_name.clone(), 4u64, tool_name.len())
+            match pt_find_opt(rest.clone(), "_") {
+                .Some(sep) => {
+                    if sep > 0u64 && sep + 1u64 < rest.len() {
+                        let server = pt_str_slice(rest.clone(), 0u64, sep)
+                        let tool = pt_str_slice(rest, sep + 1u64, rest.len())
+                        mut_canonical = "mcp:${server}:${tool}"
+                    }
+                },
+                .None => {},
+            }
+        }
+        let result = pc_simple_result(pt_jc_field(root, "tool_response"), false)
+        let input = pc_extract_input(root, "tool_input", tool_name.clone(), mut_canonical.clone())
+        return .Some(PcEvent {
+            agent: agent.clone(),
+            session_id: pc_js_field(root, "session_id"),
+            cwd: pc_js_field(root, "cwd"),
+            tool_name,
+            canonical: mut_canonical,
+            input_json: input.input_json.clone(),
+            input_command: input.input_command.clone(),
+            input_file_path: input.input_file_path.clone(),
+            input_path: input.input_path.clone(),
+            input_has_range: input.input_has_range,
+            offer_labels: input.offer_labels.clone(),
+            intent: input.intent.clone(),
+            call_id: .None,
+            agent_id: .None,
+            agent_type: .None,
+            agent_tools: .None,
+            turn: pc_turn_of(root),
+            result,
+        })
+    }
+    if agent == "opencode" {
+        let tool_name = match pc_str_field(root, "tool") { .Some(v) => v, .None => "".clone() }
+        let mut_canonical = tool_name.clone()
+        if tool_name.starts_with("context-mode_") {
+            mut_canonical = pt_str_slice(tool_name.clone(), "context-mode_".len(), tool_name.len())
+        } else if tool_name == "webfetch" {
+            mut_canonical = "WebFetch".clone()
+        } else if tool_name == "read" {
+            mut_canonical = "Read".clone()
+        } else if tool_name == "skill" {
+            mut_canonical = "Skill".clone()
+        } else if tool_name == "bash" || tool_name == "shell" {
+            mut_canonical = "Bash".clone()
+        }
+        let mut_text = "".clone()
+        match pt_jc_field(root, "output") {
+            .Some(v) => match pt_jc_kind(v) {
+                .Some(k) => if k is .Str {
+                    match pt_jc_as_str(v) { .Some(s) => mut_text = s, .None => {} }
+                } else {
+                    mut_text = pc_json_obj_skip(v, false)
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+        let is_err = pc_bool_field(root, "isError")
+        let result = PcResult {
+            text: mut_text.clone(),
+            bytes: idx_utf8_len(mut_text),
+            is_error: is_err,
+            keep: false,
+            blocks: false,
+            shape_json: .None,
+            persisted_path: .None,
+        }
+        let call_id: Option<str> = .None
+        match pc_str_field(root, "callID") {
+            .Some(v) => call_id = .Some(v),
+            .None => {},
+        }
+        let agent_id: Option<str> = .None
+        let agent_type: Option<str> = .None
+        match pc_str_field(root, "agentID") {
+            .Some(v) => if v != "" {
+                agent_id = .Some(v.clone())
+                agent_type = .Some(v)
+            },
+            .None => {},
+        }
+        let agent_tools = pc_str_array_field(root, "agentTools")
+        let input = pc_extract_input(root, "args", tool_name.clone(), mut_canonical.clone())
+        return .Some(PcEvent {
+            agent: agent.clone(),
+            session_id: pc_js_field(root, "sessionID"),
+            cwd: pc_js_field(root, "directory"),
+            tool_name,
+            canonical: mut_canonical,
+            input_json: input.input_json.clone(),
+            input_command: input.input_command.clone(),
+            input_file_path: input.input_file_path.clone(),
+            input_path: input.input_path.clone(),
+            input_has_range: input.input_has_range,
+            offer_labels: input.offer_labels.clone(),
+            intent: input.intent.clone(),
+            call_id,
+            agent_id,
+            agent_type,
+            agent_tools,
+            turn: pc_turn_of(root),
+            result,
+        })
+    }
+    if agent == "pi" || agent == "omp" {
+        let tool_name = match pc_str_field(root, "toolName") { .Some(v) => v, .None => "".clone() }
+        let mut_canonical = tool_name.clone()
+        if tool_name == "bash" {
+            mut_canonical = "Bash".clone()
+        } else if tool_name == "read" {
+            mut_canonical = "Read".clone()
+        } else if tool_name == "edit" {
+            mut_canonical = "Edit".clone()
+        } else if tool_name == "write" {
+            mut_canonical = "Write".clone()
+        } else if tool_name == "skill" {
+            mut_canonical = "Skill".clone()
+        }
+        let mut_text = "".clone()
+        match pt_jc_field(root, "content") {
+            .Some(v) => match pt_jc_kind(v) {
+                .Some(k) => if k is .Str {
+                    match pt_jc_as_str(v) { .Some(s) => mut_text = s, .None => {} }
+                } else if !(k is .Null) {
+                    mut_text = pc_json_obj_skip(v, false)
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+        let is_err = pc_bool_field(root, "isError")
+        let keep = pc_bool_field(root, "keep")
+        let result = PcResult {
+            text: mut_text.clone(),
+            bytes: idx_utf8_len(mut_text),
+            is_error: is_err,
+            keep,
+            blocks: false,
+            shape_json: .None,
+            persisted_path: .None,
+        }
+        let call_id: Option<str> = .None
+        match pc_str_field(root, "toolCallId") {
+            .Some(v) => call_id = .Some(v),
+            .None => {},
+        }
+        let input = pc_extract_input(root, "input", tool_name.clone(), mut_canonical.clone())
+        return .Some(PcEvent {
+            agent: agent.clone(),
+            session_id: pc_js_field(root, "sessionId"),
+            cwd: pc_js_field(root, "cwd"),
+            tool_name,
+            canonical: mut_canonical,
+            input_json: input.input_json.clone(),
+            input_command: input.input_command.clone(),
+            input_file_path: input.input_file_path.clone(),
+            input_path: input.input_path.clone(),
+            input_has_range: input.input_has_range,
+            offer_labels: input.offer_labels.clone(),
+            intent: input.intent.clone(),
+            call_id,
+            agent_id: .None,
+            agent_type: .None,
+            agent_tools: .None,
+            turn: pc_turn_of(root),
+            result,
+        })
+    }
+    .None
+}
+
+pub fn pc_decode_post(agent: str, root: std.json.Cursor) -> Option<PcEvent> needs { std.sys.Env, std.sys.Fs } {
+    if !pc_detect_post(agent.clone(), root) {
+        return .None
+    }
+    pc_decode_event(agent, root)
+}

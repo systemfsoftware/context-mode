@@ -637,7 +637,7 @@ fn sr_reply(text: str, is_error: bool) -> SearchReply {
     }
 }
 
-fn sr_is_lost_bet(store: u64, session_id: str, key: str) -> Result<bool, StoreError> needs { Sqlite } {
+pub fn sr_is_lost_bet(store: u64, session_id: str, key: str) -> Result<bool, StoreError> needs { Sqlite } {
     if session_id == "" || key == "" { return .Ok(false) }
     let full_key = "${SR_LOSTBET_META_PREFIX}${session_id}:${key}"
     let stmt = db_prepare(store, "SELECT value FROM meta WHERE key = ?1")?
@@ -654,7 +654,7 @@ fn sr_is_lost_bet(store: u64, session_id: str, key: str) -> Result<bool, StoreEr
     .Ok(found)
 }
 
-fn sr_bet_key_of_label(label: str) -> Option<str> {
+pub fn sr_bet_key_of_label(label: str) -> Option<str> {
     if std.text.starts_with(label, SR_SUBAGENT_SOURCE_PREFIX) { return .None }
     let hash_res: Result<u64, std.NotFound> = try { std.text.rfind(label.clone(), "#")? }
     let hash: i64 = match hash_res {

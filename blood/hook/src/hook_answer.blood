@@ -15,7 +15,11 @@ pub fn hook_answer(agent: str, root: std.json.Cursor) -> Option<Answer> needs { 
         },
         .None => {}
     }
-    match ptu_answer(agent, root) {
+    match ptu_answer(agent.clone(), root) {
+        .Some(ans) => return Option.Some(ans),
+        .None => {}
+    }
+    match post_tool_use_answer(agent, root) {
         .Some(ans) => Option.Some(ans),
         .None => Option.None,
     }
