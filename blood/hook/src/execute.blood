@@ -1276,7 +1276,7 @@ fn exe_try_journal(move job: ExecuteJob) -> ExecutePoll needs { Sqlite, std.sys.
                     .None => now + EXE_JOURNAL_WAIT_MS * 1_000_000u64,
                 }
                 if now >= deadline_ns {
-                    let dead = exe_reply(exe_error_internal(), true, 0i64)
+                    let dead = exe_reply(exe_error_store(e), true, 0i64)
                     return exe_done_with(move job, dead)
                 }
                 job.pending = .Some(pending)
