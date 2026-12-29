@@ -31,7 +31,6 @@ import ts from "typescript";
 import { callCtxTool, ctxIndex, ctxSearch, folderLabels, openCtxToolSession } from "./_lib/binary-tools.mjs";
 import { TOOL_SURFACE } from "../src/prompt/_generated.ts";
 import { toolZodSchema } from "../src/entries/pi.ts";
-import { ctxBatch } from "../src/core/tools/batch.ts";
 import { buildReport, buildReportHead } from "../src/core/ops/report.ts";
 import http, { createServer } from "node:http";
 import https from "node:https";
@@ -1847,16 +1846,6 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
         } finally { rmSync(root, { recursive: true, force: true }); }
       });
 
-      test("[W1-core] #736: ctx_batch section names each command's output; no counts line (D-BATCH-FRAMING-1)", async () => {
-        const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-echo2-")));
-        try {
-          const out = await ctxBatch.handler({ commands: ["echo alpha", "echo beta"], queries: ["alpha"] }, ctxFor(root));
-          assert.equal(out.isError, false);
-          assert.equal(out.text.includes("command(s)"), false);
-          assert.ok(out.text.startsWith("## alpha\nalpha"));
-        } finally { rmSync(root, { recursive: true, force: true }); }
-      });
-
       // #788(a)(b): non-shell runtimes run in the project root; the sandbox temp dir is removed after the run.
       test("[W1-core] #788: python/javascript run in the project root and leave no temp dir behind", async () => {
         const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-788-")));
@@ -2892,14 +2881,6 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
         assert.ok(r.text.includes('queries:["line"]'));
       });
 
-      test("[NLC] batch: huge queries are named by position, the footer pointer survives", async (t) => {
-        const ctx = ctxFor(t);
-        const r = await ctxBatch.handler({ commands: ["yes line | head -n 5000"], queries: ["q".repeat(9000), "w".repeat(9000)] }, ctx);
-        assert.ok(B(r.text) <= C.OUTPUT_CAP);
-        assert.ok(r.text.includes("## query 1") && r.text.includes("## query 2"));
-        assert.ok(r.text.endsWith("})") && r.text.includes('source:"ctx_batch:1:1"'));
-      });
-
       test("[NLC] index: a huge label is stored whole and named by its handle in the reply", async (t) => {
         const ctx = ctxFor(t);
         const label = "L".repeat(20000);
@@ -3541,11 +3522,10 @@ describe("PRD-v2 section 8 / ctx_index", () => {
     }
   });
 
-  test("[M2-review] ctx_execute, ctx_batch, ctx_index schemas name the fix for an unknown key (00 §5.2 step 1)", async () => {
-    const { ctxBatchSchema } = await import("../src/core/tools/batch.ts");
+  test("[M2-review] ctx_execute, ctx_index schemas name the fix for an unknown key (00 §5.2 step 1)", async () => {
     const ctxIndexSchema = toolZodSchema(TOOL_SURFACE.find((t) => t.name === "ctx_index"));
-    for (const [schema, input] of [[ctxBatchSchema, { commands: ["x"], queries: ["x"], bogus: 1 }], [ctxIndexSchema, { content: "x", bogus: 1 }]]) {
-      const r = schema.safeParse(input);
+    {
+      const r = ctxIndexSchema.safeParse({ content: "x", bogus: 1 });
       assert.equal(r.success, false);
       assert.equal(r.error.issues[0].message, 'Unknown field "bogus". Fix: use "queries".');
     }

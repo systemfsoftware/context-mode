@@ -28,8 +28,8 @@ import { spawnBundle } from "../e2e/harness/mcp-client.mjs";
 import { callBinaryTool } from "./_lib/binary-tools.mjs";
 
 describe("ADR-0005 tool registry", { concurrency: CONC }, () => {
-  test("TOOLS has exactly the 3 built tools in TOOL_ORDER order (ctx_index, ctx_search, ctx_stats, ctx_purge, ctx_execute and ctx_resume are served by Blood)", () => {
-    assert.deepEqual(TOOLS.map((t) => t.name), C.TOOL_ORDER.filter((name) => name !== "ctx_index" && name !== "ctx_search" && name !== "ctx_stats" && name !== "ctx_purge" && name !== "ctx_execute" && name !== "ctx_resume"));
+  test("TOOLS has exactly the 2 built tools in TOOL_ORDER order (ctx_index, ctx_search, ctx_stats, ctx_purge, ctx_execute, ctx_resume and ctx_batch are served by Blood)", () => {
+    assert.deepEqual(TOOLS.map((t) => t.name), C.TOOL_ORDER.filter((name) => name !== "ctx_index" && name !== "ctx_search" && name !== "ctx_stats" && name !== "ctx_purge" && name !== "ctx_execute" && name !== "ctx_resume" && name !== "ctx_batch"));
   });
 
   test("TOOLS is frozen", () => {

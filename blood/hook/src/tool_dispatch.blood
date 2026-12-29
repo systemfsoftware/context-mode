@@ -4,11 +4,11 @@ namespace context_mode_hook
 // and one line in tool_dispatch_owns.
 
 pub fn tool_dispatch_owns(name: str) -> bool {
-    name == "ctx_index" || name == "ctx_search" || name == "ctx_stats" || name == "ctx_purge" || name == "ctx_execute" || name == "ctx_resume"
+    name == "ctx_index" || name == "ctx_search" || name == "ctx_stats" || name == "ctx_purge" || name == "ctx_execute" || name == "ctx_resume" || name == "ctx_batch"
 }
 
 pub fn tool_dispatch_async(name: str) -> bool {
-    name == "ctx_purge" || name == "ctx_execute"
+    name == "ctx_purge" || name == "ctx_execute" || name == "ctx_batch"
 }
 
 /// Tools that answer from the store before retention cleanup runs; their call settles the store after the reply.
@@ -19,6 +19,7 @@ pub fn tool_dispatch_reads_first(name: str) -> bool {
 pub enum ToolJob {
     Purge(PurgeJob),
     Execute(ExecuteJob),
+    Batch(BatchJob),
 }
 
 pub enum ToolJobPoll {
@@ -31,6 +32,7 @@ pub fn tool_dispatch_job_busy_store(job: ToolJob) -> Option<str> {
     match job {
         .Purge(j) => purge_job_busy_store(j),
         .Execute(_) => .None,
+        .Batch(_) => .None,
     }
 }
 
@@ -39,6 +41,7 @@ pub fn tool_dispatch_job_store_path(job: ToolJob) -> Option<str> {
     match job {
         .Purge(j) => purge_job_store_path(j),
         .Execute(_) => .None,
+        .Batch(_) => .None,
     }
 }
 
@@ -46,6 +49,7 @@ pub fn ToolJob.poll_moved(job: ToolJob) -> bool {
     match job {
         .Purge(_) => false,
         .Execute(j) => execute_poll_moved(j),
+        .Batch(j) => batch_poll_moved(j),
     }
 }
 
@@ -58,6 +62,9 @@ pub fn tool_dispatch_params_error(tool_name: str, params_raw: str) -> Option<str
     }
     if tool_name == "ctx_resume" {
         return execute_arguments_type_error(params_raw)
+    }
+    if tool_name == "ctx_batch" {
+        return batch_arguments_type_error(params_raw)
     }
     .None
 }
@@ -109,6 +116,9 @@ pub fn tool_dispatch_start_job(
     if tool_name == "ctx_execute" {
         return ToolJob.Execute(execute_start(params_raw, agent, server_id, project_res, session_id, store))
     }
+    if tool_name == "ctx_batch" {
+        return ToolJob.Batch(batch_start(params_raw, agent, server_id, project_res, session_id, store))
+    }
     ToolJob.Purge(purge_job_start(params_raw, agent, server_id, project_res, session_id, store))
 }
 
@@ -120,6 +130,10 @@ pub fn tool_dispatch_poll_job(move job: ToolJob) -> ToolJobPoll needs { Sqlite, 
         },
         .Execute(j) => match execute_poll(move j) {
             .Running(next) => ToolJobPoll.Running(ToolJob.Execute(next)),
+            .Done(reply) => ToolJobPoll.Done(reply),
+        },
+        .Batch(j) => match batch_poll(move j) {
+            .Running(next) => ToolJobPoll.Running(ToolJob.Batch(next)),
             .Done(reply) => ToolJobPoll.Done(reply),
         },
     }
@@ -140,6 +154,12 @@ pub fn tool_dispatch_cancel_job(mut job: ToolJob) -> () needs { Sqlite, std.sys.
             let placeholder = std.mem.replace(mut job, ToolJob.Execute(ej))
             tool_dispatch_abort_job(move placeholder)
         },
+        .Batch(j) => {
+            let mut_bj = j
+            batch_cancel(mut mut_bj)
+            let placeholder = std.mem.replace(mut job, ToolJob.Batch(mut_bj))
+            tool_dispatch_abort_job(move placeholder)
+        },
     }
 }
 
@@ -147,6 +167,7 @@ pub fn tool_dispatch_abort_job(move job: ToolJob) -> () needs { Sqlite, std.sys.
     match move job {
         .Purge(j) => purge_job_abort(move j),
         .Execute(j) => execute_abort(move j),
+        .Batch(j) => batch_abort(move j),
     }
 }
 
