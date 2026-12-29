@@ -17,7 +17,6 @@ import { TOOL_SURFACE } from "../src/prompt/_generated.ts";
 import * as C from "../src/core/contracts/constants.ts";
 import { ERROR_TEXT } from "../src/core/contracts/errors.ts";
 import { DESCRIPTION_CAP, SURFACE_CAP } from "../src/core/contracts/constants.ts";
-import { ctxResume } from "../src/core/tools/resume.ts";
 import { ctxDoctor } from "../src/core/tools/doctor.ts";
 import { ctxUpgrade } from "../src/core/tools/upgrade.ts";
 import { installExitGuard } from "../src/core/lifecycle/exit.ts";
@@ -29,17 +28,17 @@ import { spawnBundle } from "../e2e/harness/mcp-client.mjs";
 import { callBinaryTool } from "./_lib/binary-tools.mjs";
 
 describe("ADR-0005 tool registry", { concurrency: CONC }, () => {
-  test("TOOLS has exactly the 4 built tools in TOOL_ORDER order (ctx_index, ctx_search, ctx_stats, ctx_purge and ctx_execute are served by Blood)", () => {
-    assert.deepEqual(TOOLS.map((t) => t.name), C.TOOL_ORDER.filter((name) => name !== "ctx_index" && name !== "ctx_search" && name !== "ctx_stats" && name !== "ctx_purge" && name !== "ctx_execute"));
+  test("TOOLS has exactly the 3 built tools in TOOL_ORDER order (ctx_index, ctx_search, ctx_stats, ctx_purge, ctx_execute and ctx_resume are served by Blood)", () => {
+    assert.deepEqual(TOOLS.map((t) => t.name), C.TOOL_ORDER.filter((name) => name !== "ctx_index" && name !== "ctx_search" && name !== "ctx_stats" && name !== "ctx_purge" && name !== "ctx_execute" && name !== "ctx_resume"));
   });
 
   test("TOOLS is frozen", () => {
     assert.ok(Object.isFrozen(TOOLS));
   });
 
-  test("readOnly is true only for ctx_resume", () => {
+  test("no built tool is readOnly (ctx_search, ctx_resume and ctx_stats are served by Blood)", () => {
     const readOnlyNames = TOOLS.filter((t) => t.readOnly).map((t) => t.name).sort();
-    assert.deepEqual(readOnlyNames, ["ctx_resume"]);
+    assert.deepEqual(readOnlyNames, []);
   });
 
   test("no built tool is alwaysLoad (ctx_execute is served by Blood)", () => {
@@ -59,16 +58,6 @@ describe("ADR-0005 tool registry", { concurrency: CONC }, () => {
   test("no tool named ctx_route is registered (internal-only dispatch target)", () => {
     assert.ok(!TOOLS.some((t) => t.name === "ctx_route"));
   });
-
-  // impl/11 §1 step 1, D-M4-arch-3: from M4 the session tools are the real modules, not the not-built stub.
-
-  for (const [name, mod] of [["ctx_resume", ctxResume]]) {
-    test(name + " uses the real module's handler and schema (M4 stub dropped)", () => {
-      const t = TOOLS.find((x) => x.name === name);
-      assert.equal(t.handler, mod.handler);
-      assert.equal(t.schema, mod.schema);
-    });
-  }
 
   // D-M5-arch-6: from M5 ctx_doctor and ctx_upgrade are the real modules; no tool is a stub.
 

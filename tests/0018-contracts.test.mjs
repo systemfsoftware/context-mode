@@ -368,7 +368,7 @@ describe("ADR-0018: contracts (concurrent)", { concurrency: CONC }, () => {
     });
 
     // impl/06: "This module owns none of its own constants" -> the no-literal-number lint covers every M4 file.
-    const M4_FILES = ["compaction/candidates.ts", "compaction/score.ts", "compaction/render.ts", "tools/resume.ts",
+    const M4_FILES = ["compaction/candidates.ts", "compaction/score.ts", "compaction/render.ts",
       "hooks/decision.ts"].map((f) => join(SRC, "..", f));
     test("[M4] no-literal-number lint on M4 files (only 0 and 1)", () => {
       for (const f of M4_FILES.filter((p) => existsSync(p))) {

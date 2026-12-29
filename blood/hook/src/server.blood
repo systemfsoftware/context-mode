@@ -909,6 +909,17 @@ priv fn handle_request(lock: Shared<Mutex<u64>>, ctl: std.sync.Sink<str>, idx_si
         }
         return
     }
+    if msg.method == "hooks/settle" {
+        if msg.has_id {
+            let id_raw = msg.id_raw
+            let text = "{\"kind\":\"mcp\",\"hostIdRaw\":$id_raw,\"method\":\"hooks/settle\",\"params\":{}}"
+            match ctl.send(text) {
+                .Ok(_) => {}
+                .Err(_) => emit_error(lock, msg.id_raw, -32603, "server.mjs child unavailable")
+            }
+        }
+        return
+    }
     emit_error(lock, msg.id_raw, -32601, "Method not found")
 }
 

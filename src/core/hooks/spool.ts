@@ -160,6 +160,11 @@ export function readSeen(project: ProjectContext, db: DbHandle, key: string): Ar
 // D-1401-SEEN-SPOOL-1: the time until which this process takes the lock as busy. One hook run waits at most once
 // (HOOK_BUSY_MS) for another writer's lock; its later detached writes in that window go to the spool at once.
 let busyUntil = 0;
+const detachedPending = new Set<Promise<void>>();
+
+export async function settleDetachedWrites(): Promise<void> {
+  while (detachedPending.size > 0) await Promise.allSettled([...detachedPending]);
+}
 
 /** Apply `op` now; on a busy lock, spool what is left. Returns the source id of a "src" op when it is known. */
 export function writeOrSpool(project: ProjectContext, db: DbHandle, op: SpoolOp, chunks?: Chunk[]): number | null {
@@ -176,7 +181,7 @@ export function writeOrSpool(project: ProjectContext, db: DbHandle, op: SpoolOp,
 
 /** Fire-and-forget hook write: drain the spool, then apply `op` (or spool it). Never throws, never rejects. */
 export function writeDetached(project: ProjectContext, op: SpoolOp, what: string, chunks?: Chunk[]): void {
-  void (async () => {
+  const run = (async () => {
     try {
       const db = await hookDb(project);
       if (Date.now() < busyUntil) {
@@ -197,6 +202,8 @@ export function writeDetached(project: ProjectContext, op: SpoolOp, what: string
       }
     }
   })();
+  detachedPending.add(run);
+  void run.finally(() => { detachedPending.delete(run); });
 }
 
 // Take one spool file for this process: one rename, so two drainers never apply the same file. A claim older than

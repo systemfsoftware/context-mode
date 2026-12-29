@@ -4,7 +4,7 @@ namespace context_mode_hook
 // and one line in tool_dispatch_owns.
 
 pub fn tool_dispatch_owns(name: str) -> bool {
-    name == "ctx_index" || name == "ctx_search" || name == "ctx_stats" || name == "ctx_purge" || name == "ctx_execute"
+    name == "ctx_index" || name == "ctx_search" || name == "ctx_stats" || name == "ctx_purge" || name == "ctx_execute" || name == "ctx_resume"
 }
 
 pub fn tool_dispatch_async(name: str) -> bool {
@@ -13,7 +13,7 @@ pub fn tool_dispatch_async(name: str) -> bool {
 
 /// Tools that answer from the store before retention cleanup runs; their call settles the store after the reply.
 pub fn tool_dispatch_reads_first(name: str) -> bool {
-    name == "ctx_search" || name == "ctx_stats"
+    name == "ctx_search" || name == "ctx_stats" || name == "ctx_resume"
 }
 
 pub enum ToolJob {
@@ -56,6 +56,9 @@ pub fn tool_dispatch_params_error(tool_name: str, params_raw: str) -> Option<str
     if tool_name == "ctx_execute" {
         return execute_arguments_type_error(params_raw)
     }
+    if tool_name == "ctx_resume" {
+        return execute_arguments_type_error(params_raw)
+    }
     .None
 }
 
@@ -87,6 +90,9 @@ pub fn tool_dispatch_run(
     }
     if tool_name == "ctx_purge" {
         return purge_run_to_reply(params_raw, agent, server_id, project_res, session_id, store)
+    }
+    if tool_name == "ctx_resume" {
+        return ctx_resume_dispatch(params_raw, agent, project_res, session_id, store)
     }
     IndexReply { text: "Unknown tool. Fix: run ctx_doctor.".clone(), is_error: true, sandbox_bytes: 0i64, outside_root: false }
 }

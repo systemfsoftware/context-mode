@@ -205,6 +205,7 @@ export class HookServer {
   private closed = false;
   private activeCalls = 0;
   private held = false;
+  private hooksDirty = false;
 
   constructor(agent: string) {
     this.agent = agent;
@@ -439,6 +440,11 @@ export class HookServer {
         return { text: aborted() ? CANCELLED_LINE : INTERNAL_ERROR_LINE, isError: true };
       }
       if (aborted()) return { text: CANCELLED_LINE, isError: true };
+      if (this.hooksDirty) {
+        this.hooksDirty = false;
+        await this.request("hooks/settle", {}, 30_000);
+      }
+      if (aborted()) return { text: CANCELLED_LINE, isError: true };
       const child = this.child;
       if (child === undefined) return { text: INTERNAL_ERROR_LINE, isError: true };
       const id = ++this.nextId;
@@ -548,6 +554,7 @@ export class HookServer {
         this.pending.set(id, {
           resolve: (msg) => {
             const r = (typeof msg.result === "object" && msg.result !== null ? msg.result : {}) as { stdout?: unknown; exitCode?: unknown };
+            this.hooksDirty = true;
             finish({ stdout: typeof r.stdout === "string" ? r.stdout : "", exitCode: r.exitCode === 2 ? 2 : 0 });
           },
           reject: () => finish(allow),

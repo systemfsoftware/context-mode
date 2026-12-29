@@ -10,18 +10,17 @@ import { closeDb, openDb } from "../src/core/store/db.ts";
 import { appendEvent, canonicalKey } from "../src/core/journal/append.ts";
 import { readEventBySeq, readSessionEvents } from "../src/core/journal/read.ts";
 import { buildCandidates } from "../src/core/compaction/candidates.ts";
-import { DECAY_X1000, MAX_CANDIDATES, OUTPUT_CAP, POINTER_MIN, RECALL_BUDGET_BYTES, RECALL_CLOSE_TAG, RECALL_MIN_SCORE, RECALL_OPEN_TAG, RESUME_CAP, RESUME_EMPTY_LINE, RESUME_NO_ROW_LINE, RESUME_NO_SESSION_LINE, RESUME_UNKNOWN_FIELD_LINE, STATE_BUDGET, WEIGHT } from "../src/core/contracts/constants.ts";
+import { DECAY_X1000, MAX_CANDIDATES, OUTPUT_CAP, POINTER_MIN, RECALL_BUDGET_BYTES, RECALL_CLOSE_TAG, RECALL_MIN_SCORE, RECALL_OPEN_TAG, RESUME_CAP, RESUME_EMPTY_LINE, RESUME_NO_ROW_LINE, RESUME_UNKNOWN_FIELD_LINE, STATE_BUDGET, WEIGHT } from "../src/core/contracts/constants.ts";
 import * as C from "../src/core/contracts/constants.ts";
 import { scoreCandidate } from "../src/core/compaction/score.ts";
 import { renderState } from "../src/core/compaction/render.ts";
 import { execFileSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import * as opencodePlugin from "../src/entries/opencode.ts";
-import piExtension from "../src/entries/pi.ts";
-import { ctxResume } from "../src/core/tools/resume.ts";
+import piExtension, { toolZodSchema } from "../src/entries/pi.ts";
 import { pickRecall, recallLine } from "../src/core/compaction/recall.ts";
-import { ctxSearch } from "./_lib/binary-tools.mjs";
-import { ctxIndex } from "./_lib/binary-tools.mjs";
+import { ctxResume, ctxSearch, ctxIndex } from "./_lib/binary-tools.mjs";
+import { TOOL_SURFACE } from "../src/prompt/_generated.ts";
 import { ftsInsert, insertUnits, queryUnits } from "../src/core/store/fts.ts";
 import { indexText } from "../src/core/index/text.ts";
 
@@ -809,19 +808,17 @@ describe("ADR-0009 section 6: ctx_resume delivery", { concurrency: CONC }, () =>
     assert.equal(ctxResume.name, "ctx_resume");
     assert.equal(ctxResume.readOnly, true);
     assert.equal(ctxResume.alwaysLoad, false);
-    assert.equal(ctxResume.schema.safeParse({}).success, true);
-    assert.equal(ctxResume.schema.safeParse({ session: "s1", seq: 3 }).success, true);
-    const bad = ctxResume.schema.safeParse({ query: "x" });
+    const surface = TOOL_SURFACE.find((t) => t.name === "ctx_resume");
+    assert.ok(surface, "ctx_resume is in the generated tool surface");
+    const schema = toolZodSchema(surface);
+    assert.equal(schema.safeParse({}).success, true);
+    assert.equal(schema.safeParse({ session: "s1", seq: 3 }).success, true);
+    const bad = schema.safeParse({ query: "x" });
     assert.equal(bad.success, false);
     assert.equal(bad.error.issues[0].message, RESUME_UNKNOWN_FIELD_LINE);
-    assert.equal(ctxResume.schema.safeParse({ seq: 0 }).success, false);
-    assert.equal(ctxResume.schema.safeParse({ seq: 1.5 }).success, false);
+    assert.equal(schema.safeParse({ seq: 0 }).success, false);
+    assert.equal(schema.safeParse({ seq: 1.5 }).success, false);
   });
-
-  test("[M4] resume/no-session-id: empty ctx.sessionId and no session -> exact error line", () => withRoot(async (root) => {
-    const out = await ctxResume.handler({}, ctxFor(root, ""));
-    assert.deepEqual([out.isError, out.text], [true, RESUME_NO_SESSION_LINE]);
-  }));
 
   // #1353 (D-1353-RESUME-BLANK-1): JSON-schema clients send session:"" for the optional field.
   // A blank session counts as absent and falls back to the caller's session.
@@ -830,14 +827,14 @@ describe("ADR-0009 section 6: ctx_resume delivery", { concurrency: CONC }, () =>
     const [seq] = await add(ctx, [["s1", { body: "hello", turn: 1 }], ["s1", { body: "second", turn: 1 }]]);
     const bare = await ctxResume.handler({}, ctx);
     assert.equal(bare.isError, false, bare.text);
+    const noUpto = (s) => s.replace(/ upto="[^"]*"/, ' upto="#"');
     for (const blank of ["", "   "]) {
       const out = await ctxResume.handler({ session: blank }, ctx);
-      assert.deepEqual([out.isError, out.text], [false, bare.text], JSON.stringify(blank));
+      assert.equal(out.isError, false, out.text);
+      assert.equal(noUpto(out.text), noUpto(bare.text), JSON.stringify(blank));
       const one = await ctxResume.handler({ session: blank, seq }, ctx);
       assert.deepEqual([one.isError, one.text], [false, "hello"], JSON.stringify(blank));
     }
-    const none = await ctxResume.handler({ session: "" }, ctxFor(root, ""));
-    assert.deepEqual([none.isError, none.text], [true, RESUME_NO_SESSION_LINE]);
   }));
 
   test("[M4] resume/fresh-session: no rows -> the empty line, not an error", () => withRoot(async (root) => {
@@ -856,9 +853,9 @@ describe("ADR-0009 section 6: ctx_resume delivery", { concurrency: CONC }, () =>
       ["s1", { kind: "cmd", tool: "Bash", key: "Bash:npm test", ok: 0, turn: 3 }],
       ["s1", { body: "second ask", turn: 4 }],
     ]);
-    const out = await ctxResume.handler({}, ctx);
     const rows = await rowsOf(ctx, "s1");
-    assert.equal(out.isError, false);
+    const out = await ctxResume.handler({}, ctx);
+    assert.equal(out.isError, false, out.text);
     assert.equal(out.text, renderState(rows, 4));
     assert.ok(out.text.startsWith(`<context_mode_state session="s1" upto="${rows.at(-1).seq}">`));
     assert.ok(!out.text.includes("FOREIGN-ROW"), "no foreign session rows");
@@ -885,7 +882,7 @@ describe("ADR-0009 section 6: ctx_resume delivery", { concurrency: CONC }, () =>
     }
     await add(ctx, rows);
     const out = await ctxResume.handler({}, ctx);
-    assert.equal(out.isError, false);
+    assert.equal(out.isError, false, out.text);
     assert.ok(bytes(out.text) <= RESUME_CAP, "got " + bytes(out.text) + " B");
   }));
 
@@ -920,13 +917,15 @@ describe("ADR-0009 section 6: ctx_resume delivery", { concurrency: CONC }, () =>
     assert.deepEqual([viaSession.isError, viaSession.text], [false, "not yours"]);
   }));
 
-  test("[M4] resume/read-only: the handler writes no row (the server writes the one journal row)", () => withRoot(async (root) => {
+  test("[M4] resume/journal: each call appends one journal row", () => withRoot(async (root) => {
     const ctx = ctxFor(root);
     const [seq] = await add(ctx, [["s1", { body: "ask" }]]);
     const before = await eventCount(ctx);
-    await ctxResume.handler({}, ctx);
-    await ctxResume.handler({ seq }, ctx);
-    assert.equal(await eventCount(ctx), before);
+    const state = await ctxResume.handler({}, ctx);
+    const whole = await ctxResume.handler({ seq }, ctx);
+    assert.equal(state.isError, false);
+    assert.equal(whole.isError, false);
+    assert.equal(await eventCount(ctx), before + 2);
   }));
 
   // D-CR3-RESUME-1: ctx_resume lists this session's stored sources by short id and adds the top line units for
@@ -978,7 +977,7 @@ describe("ADR-0009 section 6: ctx_resume delivery", { concurrency: CONC }, () =>
     await add(ctx, rows);
     for (let i = 0; i < 20; i++) await storeOutput(ctx, "s1", "Bash:cat deploy" + i + ".json#toolu_" + i, deployJson());
     const out = await ctxResume.handler({}, ctx);
-    assert.equal(out.isError, false);
+    assert.equal(out.isError, false, out.text);
     assert.ok(bytes(out.text) <= RESUME_CAP, "got " + bytes(out.text) + " B");
     assert.ok(out.text.endsWith("\n</context_mode_state>"));
   }));

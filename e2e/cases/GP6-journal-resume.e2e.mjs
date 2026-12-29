@@ -1,6 +1,4 @@
 // GP6 — journal, compaction state, resume (ADR-0009 §§0-8, impl/00 §5.4, impl/09 §4.3-4.4).
-// Case source: TECH-SPEC §6.2 GP6 row + ADR-0009 "Golden cases" + §8.4. covers:
-// src/core/compaction/{candidates,score,render}.ts, src/core/tools/resume.ts, src/core/hooks/dispatch.ts.
 //
 // Black box only (ADR-0003, impl/14, GS4): every case drives the built release bundle —
 // release-out/server.mjs over MCP stdio and release-out/hook.mjs with host-shaped payloads — and reads
