@@ -38,7 +38,6 @@ function hookProgram(command) {
   const RELEASE_OUT = path.join(REPO_ROOT, "release-out");
   const SERVER_BUNDLE = path.join(RELEASE_OUT, "server.mjs");
   const HOOK_BUNDLE = path.join(RELEASE_OUT, "hook.mjs");
-  const RUN_BUNDLE = path.join(RELEASE_OUT, "run.mjs");
 
   // Fixed order of 9 tools (src/core/tools/registry.ts `TOOLS`, 00-architecture.md).
   const TOOL_ORDER = [
@@ -244,7 +243,7 @@ function hookProgram(command) {
   // #890 — built bundles must carry no `with { type: "json" }` / `assert { type: "json" }`
   // import attribute (some runtimes this plugin targets do not support them).
   test("[M0] GP1/bundle-no-import-attributes", () => {
-    const bundles = ["server.mjs", "hook.mjs", "helper.mjs", "run.mjs"].map((f) => path.join(RELEASE_OUT, f));
+    const bundles = ["server.mjs", "hook.mjs", "helper.mjs"].map((f) => path.join(RELEASE_OUT, f));
     let matchCount = 0;
     for (const bundlePath of bundles) {
       assert.ok(existsSync(bundlePath), `bundle not found: ${bundlePath} (run build/build.mjs first)`);
@@ -278,7 +277,6 @@ function hookProgram(command) {
 
   // GP9/windows-ci-no-hang (#995) is proven by .github/workflows/ci.yml timeout-minutes: 30 (D-M7-CI-2, D-CI-TIMEOUT-30-1)
   // (checked by e2e/checks/ci-config.mjs), not by a case here.
-  void RUN_BUNDLE;
 
   // --- M5: in-process plugin bundle cases (D-M5-arch-1: load release-out/{pi/index.js,opencode/plugin.js}) ---
   test("[M5] GP1/opencode-v2-plugin-api: the built OpenCode plugin's default export has an id and a setup function (#1199)", async () => {
@@ -566,9 +564,7 @@ function hookProgram(command) {
   const OUT = path.join(REPO_ROOT, "release-out");
   const MANIFESTS = [".claude-plugin/plugin.json", "gemini-extension.json", "qwen-extension.json", "copilot/plugin.json"];
   const PLUGIN_ROOT = "${CLAUDE_PLUGIN_ROOT}/";
-  // Files the bundles load next to themselves at run time (hook.mjs -> run.mjs/search.mjs wrappers,
-  // D5 fixture, in-process entries, command skills).
-  const SIDE_FILES = ["run.mjs", "search.mjs", "fixtures/hook-roundtrip.json", "pi/index.js", "opencode/plugin.js",
+  const SIDE_FILES = ["fixtures/hook-roundtrip.json", "pi/index.js", "opencode/plugin.js",
     "skills/ctx-stats/SKILL.md", "skills/ctx-doctor/SKILL.md", "skills/ctx-upgrade/SKILL.md"];
 
   const readJson = (rel) => JSON.parse(readFileSync(path.join(OUT, rel), "utf8"));
@@ -617,6 +613,10 @@ function hookProgram(command) {
       const digest = createHash("sha256").update(readFileSync(abs)).digest("hex");
       assert.equal(sums.get(f), digest, `${f} SHA256SUMS digest does not match the file`);
     }
+    for (const retired of ["run.mjs", "search.mjs"]) {
+      assert.equal(existsSync(path.join(OUT, retired)), false, `${retired} is retired and must not ship`);
+      assert.equal(sums.has(retired), false, `${retired} is retired and must not be in SHA256SUMS`);
+    }
   });
 
   test("[M6] GP1/plugin-json-unpinned-node: every manifest MCP command is the bare node (#1090)", () => {
@@ -639,7 +639,7 @@ function hookProgram(command) {
   // esbuild `__require` shim throws `Dynamic require of "node:..." is not supported` at run time under Node ESM.
   // A bare `require("node:...")` is allowed only inside a string literal (the detached-child CJS source), which
   // is spawned as its own CJS process and never loaded as part of the bundle.
-  const BUNDLES = ["hook.mjs", "helper.mjs", "run.mjs", "search.mjs", "server.mjs", "pi/index.js", "opencode/plugin.js"];
+  const BUNDLES = ["hook.mjs", "helper.mjs", "server.mjs", "pi/index.js", "opencode/plugin.js"];
   const jsFiles = (dir) => readdirSync(path.join(OUT, dir)).filter((f) => /\.(m?js)$/.test(f)).map((f) => (dir === "" ? f : dir + "/" + f));
 
   test("[M7] GP1/no-dynamic-require: no bundle holds an esbuild __require shim, and a bare require(\"node:...\") sits only inside a string literal (#511)", () => {

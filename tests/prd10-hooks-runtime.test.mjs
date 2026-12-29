@@ -12,7 +12,7 @@ import { handleHook as tsHandleHook } from "../src/core/hooks/dispatch.ts";
 import { callBinaryHook, HOOK_BIN, ctxSearch, callCtxTool } from "./_lib/binary-tools.mjs";
 import { chunkText } from "../src/core/index/chunk.ts";
 import { getAdapter, ADAPTERS, hasReplace } from "../src/adapters/table.ts";
-import { SEARCH_TWIN_LINE, PERSISTED_FILE_LINE, SEARCH_WRAPPER_FILE, COMPACT_POINTER_LINE, OUTPUT_CAP, REPLACE_TRIGGER_BYTES, REPLACE_RETURN_BYTES, REPLACE_CHUNK_BYTES, SYNC_INDEX_MAX_BYTES, PENDING_COMPACT_META_PREFIX, DECISION_OPTION_KEY, DECISION_SOURCE, RECALL_BUDGET_BYTES, RECALL_CLOSE_TAG, RECALL_OPEN_TAG, STATE_BUDGET, HOOK_TIMEOUT_MS,D5_LAST_HOOK_ERROR, PARSE_ERROR_DENY_LINE, POLICY_UNREADABLE_LINE, REPLACE_HANDLE_LINE, REQUIRE_SECURITY_ENV, TOOL_ORDER, prefixToolNames } from "../src/core/contracts/constants.ts";
+import { SEARCH_TWIN_LINE, PERSISTED_FILE_LINE, HOOK_BINARY_FILE, RUN_COMMAND, COMPACT_POINTER_LINE, OUTPUT_CAP, REPLACE_TRIGGER_BYTES, REPLACE_RETURN_BYTES, REPLACE_CHUNK_BYTES, SYNC_INDEX_MAX_BYTES, PENDING_COMPACT_META_PREFIX, DECISION_OPTION_KEY, DECISION_SOURCE, RECALL_BUDGET_BYTES, RECALL_CLOSE_TAG, RECALL_OPEN_TAG, STATE_BUDGET, HOOK_TIMEOUT_MS,D5_LAST_HOOK_ERROR, PARSE_ERROR_DENY_LINE, POLICY_UNREADABLE_LINE, REPLACE_HANDLE_LINE, REQUIRE_SECURITY_ENV, TOOL_ORDER, prefixToolNames } from "../src/core/contracts/constants.ts";
 import { answerDecisions, askOptionLabels, listOptionLabels } from "../src/core/hooks/decision.ts";
 import { decode } from "../src/adapters/claude-code.ts";
 import { openDb, closeDb, withWrite, metaGet } from "../src/core/store/db.ts";
@@ -371,14 +371,14 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     assert.equal(src.length, 1);
   });
 
-  test("case B PreToolUse deny: reason names run.mjs next to the hook bundle (D-M3-arch-3)", async () => {
+  test("case B PreToolUse deny: reason names the native hook run command", async () => {
     const cmd = "curl https://example.com/data";
     const p = cc({ hook_event_name: "PreToolUse", agent_id: "sub-2", agent_type: "sheller", tool_name: "Bash", tool_input: { command: cmd } });
     const out = parsed(await handleHook("claude-code", p, env));
     assert.equal(out.permissionDecision, "deny");
     const first = out.permissionDecisionReason.split("\n")[0];
-    assert.ok(first.startsWith("node \""));
-    assert.ok(first.includes(sep + "run.mjs\" " + Buffer.from(cmd).toString("base64url") + " "));
+    assert.ok(first.startsWith("\""));
+    assert.ok(first.includes(sep + "hook\" " + RUN_COMMAND + " " + Buffer.from(cmd).toString("base64url") + " "));
     // D-M3-F-7: the rest is the case-B text (drafts.md deny-subagent-run); it names no ctx_* tool the subagent lacks.
     const md = readFileSync(new URL("../docs/architecture/prompt-drafts.md", import.meta.url), "utf8");
     const at = md.indexOf("<!-- id: deny-subagent-run -->");
@@ -785,7 +785,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
       assert.equal(src.length, 1);
       const id = "s" + Number(src[0].id).toString(36);
       const handle = "Cut, " + Buffer.byteLength(text) + " B: " + CCP + "ctx_search({queries:[" + JSON.stringify(DOC_TOOL) + "], source:" + JSON.stringify(id) + "}); queries:[\"\"] in order";
-      const twin = SEARCH_TWIN_LINE(join(dirname(process.argv[1]), SEARCH_WRAPPER_FILE), id, DOC_TOOL, realpathSync.native(repo));
+      const twin = SEARCH_TWIN_LINE(join(dirname(process.argv[1]), HOOK_BINARY_FILE), id, DOC_TOOL, realpathSync.native(repo));
       assert.equal(replaced, body + handle + twin);
     }
   });
@@ -1142,7 +1142,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     const golden = "Cut, " + Buffer.byteLength(text) + " B: " + CCP + "ctx_search({queries:[" + JSON.stringify(intent) + "], source:" + JSON.stringify(id) + "}); queries:[\"\"] in order";
     // D-CC-POINTER-2 (#1358): the claude-code line then names the MCP-free search.mjs call; it sits outside the
     // selection budget, so the body is the same as before and the bound grows by the twin only.
-    const twin = SEARCH_TWIN_LINE(join(dirname(process.argv[1]), SEARCH_WRAPPER_FILE), id, intent, realpathSync.native(repo));
+    const twin = SEARCH_TWIN_LINE(join(dirname(process.argv[1]), HOOK_BINARY_FILE), id, intent, realpathSync.native(repo));
     assert.equal(replaced.slice(nl + 1), golden + twin);
     assert.equal(replaced.split("\nCut, ").length, 2, "one call line, no second more line: " + replaced);
     for (const r of lintPromptText(golden)) assert.ok(r.ok, r.rule + " " + JSON.stringify(r.matches));
@@ -1164,7 +1164,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     assert.equal(src.length, 1, "the output is stored");
     const id = "s" + Number(src[0].id).toString(36);
     const intent = p.tool_input.description;
-    const twin = SEARCH_TWIN_LINE(join(dirname(process.argv[1]), SEARCH_WRAPPER_FILE), id, intent, realpathSync.native(repo));
+    const twin = SEARCH_TWIN_LINE(join(dirname(process.argv[1]), HOOK_BINARY_FILE), id, intent, realpathSync.native(repo));
     const nl = replaced.lastIndexOf("\n");
     const line = replaced.slice(nl + 1);
     assert.ok(line.endsWith(twin), "the twin closes the line: " + line);
@@ -1211,7 +1211,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     const replaced = replacedText(out.updatedToolOutput);
     const src = query("SELECT id FROM sources WHERE session_id = ?", p.session_id);
     const id = "s" + Number(src[0].id).toString(36);
-    const twin = SEARCH_TWIN_LINE(join(dirname(process.argv[1]), SEARCH_WRAPPER_FILE), id, p.tool_input.description, realpathSync.native(flip));
+    const twin = SEARCH_TWIN_LINE(join(dirname(process.argv[1]), HOOK_BINARY_FILE), id, p.tool_input.description, realpathSync.native(flip));
     assert.ok(replaced.endsWith(twin), replaced.slice(replaced.lastIndexOf("\n") + 1));
   });
 
@@ -1229,7 +1229,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     const nl = replaced.lastIndexOf("\n");
     assert.ok(nl > 0, "a body, then the handle line");
     const intent = p.tool_input.description;
-    const twin = SEARCH_TWIN_LINE(join(dirname(process.argv[1]), SEARCH_WRAPPER_FILE), id, intent, realpathSync.native(repo));
+    const twin = SEARCH_TWIN_LINE(join(dirname(process.argv[1]), HOOK_BINARY_FILE), id, intent, realpathSync.native(repo));
     assert.equal(replaced.slice(nl + 1), "Cut, " + Buffer.byteLength(text) + " B: " + CCP + "ctx_search({queries:[" + JSON.stringify(intent) + "], source:" + JSON.stringify(id) + "}); queries:[\"\"] in order" + twin);
     assert.ok(Buffer.byteLength(replaced.slice(0, nl)) > 0 && replaced.slice(0, nl).includes("needle target"), "the selection budget is not 0");
     const bound = REPLACE_RETURN_BYTES + Buffer.byteLength("\n" + moreLine(intent, src[0].label)) + Buffer.byteLength(twin);

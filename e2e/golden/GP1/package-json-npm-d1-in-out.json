@@ -53,8 +53,6 @@
       "opencode",
       "pi",
       "qwen-extension.json",
-      "run.mjs",
-      "search.mjs",
       "server.mjs",
       "skills"
     ],

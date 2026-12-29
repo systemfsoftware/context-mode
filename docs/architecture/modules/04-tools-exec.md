@@ -118,9 +118,9 @@ export type BatchInput = z.infer<typeof BatchInput>;
 
 **E2E proof:** GP4 batch rows share the GP4 case file (`e2e/cases/GP4-*.e2e.mjs`); no separate GPn id exists for `ctx_batch` in TECH-SPEC §6.2 — it is covered under GP4's `ctx_execute` row set since the schema and kill/cap mechanics are shared (Assumption A17). ADR-0017 `covers`: `src/core/tools/batch.ts`.
 
-## 4. `src/core/tools/run-wrapper.ts` — subagent case-B wrapper body, bundled as `run.mjs`
+## 4. `blood/hook/src/run.blood` — subagent case-B `hook run` and `hook search` commands
 
-Implements ADR-0016 case B: a subagent with Bash but no ctx tools gets a deny whose reason carries `node <bundle>/run.mjs <base64>`. This file is that wrapper's logic; `build/build.mjs` bundles it to the release-root `run.mjs` (00 §1 Assumption A4).
+Implements ADR-0016 case B: a subagent with Bash but no ctx tools gets a deny whose reason carries `<bundle>/hook run <base64>`. The native hook binary serves this command and `<bundle>/hook search <source-id> <terms> [project-dir]`; no separate JavaScript wrapper ships.
 
 ### 4.1 Export
 
@@ -130,7 +130,7 @@ export function runWrapperMain(argv: string[], env: NodeJS.ProcessEnv): Promise<
 
 ### 4.2 Steps
 
-1. Read `argv[2]` as the base64 payload. Missing → print `"Usage: run.mjs <base64>"` to stderr, `process.exit(1)`.
+1. Read the base64 payload after `run`. Missing → print `"Usage: hook run <base64>"` to stderr and exit 1.
 2. Decode: `Buffer.from(argv[2], "base64").toString("utf8")` → the original command string.
 3. Re-run the full deny pipeline against the decoded command: `parseShell(decoded)` then `decide()` with the same `userDeny` rules the hook read at call time, passed through a second base64 field in `argv[3]` (the deny rules snapshot, itself base64 JSON) — the wrapper never re-reads host config; it only re-checks what the hook already loaded, so no new file I/O or fallback path is introduced (ADR-0016: "the wrapper decodes that payload and re-runs the full deny pipeline... against the decoded command; a command the user has blocked stays denied").
 4. If `decide()` returns `{ kind: "deny" }`: print the deny reason to stderr, `process.exit(1)` — never runs the command.
@@ -138,13 +138,13 @@ export function runWrapperMain(argv: string[], env: NodeJS.ProcessEnv): Promise<
 6. Run the decoded command exactly as `ctxExecute` would for `language: "shell"` (§2.3 steps 5–12), same cwd, same exit code, timeout `EXEC_TIMEOUT_MS`.
 7. `indexText(db, project, sessionId, "run.mjs:" + decoded.slice(0, 80), combinedOutput, "text")` → `sourceId`.
 8. `selectChunks(db, sourceId, originalIntentField ?? "", OUTPUT_CAP - summaryReserve)` — `originalIntentField` is the tool call's `description` field, passed through as `argv[4]` (ADR-0016: "the call's `description` field").
-9. Print to stdout: `summaryLine(exitCode, fullBytes) + "\n" + selected.text`, then one line: `` `more: node '<bundle>/search.mjs' <source-id> '<terms>'` `` (POSIX single-quoted words, D-CC-POINTER-5) where `<bundle>` is `resolvePluginRoot`'s directory and `<terms>` is the `description` field re-quoted (ADR-0016 exact template).
+9. Print to stdout: `summaryLine(exitCode, fullBytes) + "\n" + selected.text`, then one line: `` `more: '<binary>' search <source-id> '<terms>'` `` (POSIX single-quoted words, D-CC-POINTER-5) where `<binary>` is the running native hook binary and `<terms>` is the `description` field re-quoted (ADR-0016 exact template).
 10. `process.exit(exitCode ?? 0)` — the subagent's Bash tool sees the real exit code of the original command (ADR-0016: "same cwd, same exit code").
 11. If the decoded command itself times out: print `errorText("TIMEOUT", { ms: EXEC_TIMEOUT_MS })` to stdout as the sole content, `process.exit(124)` (the POSIX timeout convention, picked because no source names a wrapper-specific timeout exit code — Assumption A18).
 
-Indexing in steps 7–8 runs on a worker thread / child process per ADR-0016 ("so one subagent's large-output indexing never inflates the wall time of a second subagent's concurrent hook call") — `run-wrapper.ts` spawns the indexing via `node:worker_threads` rather than inline on the main thread that is also printing stdout (Assumption A19: ADR-0016 names the requirement, not the exact API; `worker_threads` is the only built-in matching "worker thread (or child process)" without adding a dependency).
+Indexing in steps 7–8 runs on a worker thread / child process per ADR-0016 ("so one subagent's large-output indexing never inflates the wall time of a second subagent's concurrent hook call"); the native `hook run` command is already its own process.
 
-**E2E proof:** ADR-0016's Golden cases (GP3) first two rows — "Subagent type with `tools: Bash` + `curl -s https://x.io/big.json` → rewritten to `run.mjs`, output ≤ budget, `more:` line present" and the deny-pipeline re-check row ("a user `permissions.deny` rule for `rm -rf /` ... wrapped into `run.mjs` → still blocked, never reaches exec"); live proof LV9. ADR-0017 `covers`: `src/core/tools/run-wrapper.ts`.
+**E2E proof:** ADR-0016's Golden cases (GP3) first two rows — "Subagent type with `tools: Bash` + `curl -s https://x.io/big.json` → rewritten to `hook run`, output ≤ budget, `more:` line present" and the deny-pipeline re-check row ("a user `permissions.deny` rule for `rm -rf /` ... wrapped into `hook run` → still blocked, never reaches exec"); live proof LV9. ADR-0017 `covers`: `blood/hook/src/run.blood`.
 
 ## 5. Constants this module reads (from `src/core/contracts/constants.ts`, 00 §3.2)
 
@@ -164,7 +164,7 @@ Indexing in steps 7–8 runs on a worker thread / child process per ADR-0016 ("s
 - A18: the wrapper's own timeout exit code is 124 (POSIX `timeout` convention); no source names one.
 - A19: step-7/8 indexing runs via `node:worker_threads`, the only built-in matching ADR-0016's "worker thread (or child process)" note without a new dependency.
 - A20: error key placement and priority. `00-architecture.md` §3.3 is the one canonical table for keys shared across modules; it already holds `ONE_OF_INPUT`, `INVALID_ARGS`, `SPAWN_FAILED` (DECISIONS-r9 M23). A key used by only one module (`PLUGIN_ROOT_MISSING`, `CONFIG_PARSE_FAILED`, both `tools-ops`-only) stays defined in that module's own file (`07-tools-ops.md` §2/§4, A-T2) and is not duplicated into 00 §3.3. Priority order when a handler could match more than one key: (1) schema/shape errors first (`UNKNOWN_FIELD`, `ONE_OF_INPUT`, `INVALID_ARGS` — zod or an explicit field check, before any I/O); (2) resource-resolution errors (`OUTSIDE_ROOT`, `PLUGIN_ROOT_MISSING`, `CONFIG_PARSE_FAILED`); (3) execution errors (`SPAWN_FAILED`, `NO_RUNTIME`, `TIMEOUT`). This module (`tools-exec`) only ever reaches keys already listed in §1 above; it does not add a new key.
-- A21 (intern M3 Q1, Q4-Q8): `run.mjs` runs only a routing deny; a user deny rule, `POLICY_UNREADABLE_LINE` and `PARSE_ERROR_DENY_LINE` still refuse (D-M3-X1-1). `run.mjs` and `search.mjs` are two output names of one entry `src/entries/run.ts`; `search.mjs <source-id> "<terms>"` (D-M3-X1-2). Agent is always `RUN_WRAPPER_AGENT` (`claude-code`); project dir is the wrapper cwd (D-M3-X1-3). `PLAIN_OUTPUT_ENV` lives only in `constants.ts` (D-M3-X1-4). No `worker_threads` indexer: `run.mjs` is already its own process (D-M3-X1-5, replaces A19). The `more:` line prints only when `selectChunks` left chunks out (D-M3-X1-6).
+- A21 (intern M3 Q1, Q4-Q8): `hook run` runs only a routing deny; a user deny rule, `POLICY_UNREADABLE_LINE` and `PARSE_ERROR_DENY_LINE` still refuse (D-M3-X1-1). The native hook binary serves `run` and `search`; `hook search <source-id> "<terms>" [project-dir]` (D-M3-X1-2). Agent is always `RUN_WRAPPER_AGENT` (`claude-code`); project dir is the wrapper cwd (D-M3-X1-3). `PLAIN_OUTPUT_ENV` lives only in `constants.ts` (D-M3-X1-4). No `worker_threads` indexer: `hook run` is already its own process (D-M3-X1-5, replaces A19). The `more:` line prints only when `selectChunks` left chunks out (D-M3-X1-6).
 
 ## Changes
 

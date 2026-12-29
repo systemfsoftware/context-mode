@@ -689,13 +689,16 @@ process.on("exit", () => {
     const out = JSON.stringify(JSON.parse(r.stdout).hookSpecificOutput.updatedToolOutput);
     assert.ok(out.length < 18892, "replaced, not the full output");
     assert.equal(out.includes("ctx_"), false, out);
-    assert.ok(out.includes("search.mjs"), "the subagent has Bash, so it gets the MCP-free search call: " + out);
+    assert.ok(out.includes("Or run: "), "the subagent has Bash, so it gets the MCP-free search call: " + out);
     // D-CC-POINTER-5: the printed line runs as is (POSIX single-quoted words) and returns a middle line.
     const text = JSON.parse(r.stdout).hookSpecificOutput.updatedToolOutput.stdout;
     const line = text.slice(text.lastIndexOf("\n") + 1);
-    const words = posixWords(line.slice(line.indexOf("node ") + "node ".length));
-    assert.equal(path.basename(words[0]), "search.mjs", line);
-    const s = spawnSync(process.execPath, [words[0], words[1], "2000", words[3]], { cwd: tmpdir(), env: { PATH: process.env.PATH, HOME: path.dirname(f.repo), USERPROFILE: path.dirname(f.repo) }, encoding: "utf8" });
+    assert.equal(line.includes("search.mjs"), false, line);
+    assert.equal(/\bnode\b/.test(line), false, line);
+    const words = posixWords(line.slice(line.indexOf("Or run: ") + "Or run: ".length));
+    assert.equal(path.basename(words[0]), "hook", line);
+    assert.equal(words[1], "search", line);
+    const s = spawnSync(words[0], [words[1], words[2], "2000", words[4]], { cwd: tmpdir(), env: { PATH: process.env.PATH, HOME: path.dirname(f.repo), USERPROFILE: path.dirname(f.repo) }, encoding: "utf8" });
     assert.equal(s.status, 0, s.stderr);
     assert.ok(s.stdout.split("\n").includes("2000"), s.stdout.slice(0, 300));
   });

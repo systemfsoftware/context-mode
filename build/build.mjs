@@ -9,10 +9,8 @@
 //   --generated-only writes src/prompt/_generated.ts (git-ignored), keeps it and exits, so plain
 //   `node --test tests/` resolves the src/ import (DEVIATIONS D-M2-arch-6).
 //
-// Rows land with their entry (DEVIATIONS D-M0-8): server, hook (M0); run and its
-// search.mjs twin (M3, impl/04 §4, D-M2-4, D-M3-X1-2); pi (M5, D-M5-arch-1). opencode.ts
-// adds its row with its own step (D-M5-P2-1). Step 4 (manifests, build/manifests.ts) runs from M3
-// (DEVIATIONS D-M3-arch-4). Step 5 copies the hook round-trip fixture (D-M5-arch-4).
+// Step 4 (manifests, build/manifests.ts) runs from M3 (DEVIATIONS D-M3-arch-4). Step 5 copies the
+// hook round-trip fixture (D-M5-arch-4).
 // Step 6 copies the 3 command skills; step 7 (`claude plugin validate`) runs in release.yml's build
 // job, not here (D-M6-arch-3); step 8 writes SHA256SUMS last (build/hash.mjs).
 //
@@ -57,13 +55,10 @@ const SKILL_FILE = "SKILL.md";
 const COMMAND_SKILLS = Object.freeze(["ctx-stats", "ctx-doctor", "ctx-upgrade"]);
 
 // impl/13 §2.2 step 2 table, rows whose entry exists (D-M0-8). Output paths are relative to outDir.
-// run.mjs and search.mjs are one entry; the file name picks the job (D-M3-X1-2).
 const BUNDLES = Object.freeze([
   { name: "server", entry: "src/entries/server.ts", out: "server.mjs" },
   // D-CI-PERF-3: the hook is spawned once per tool call, so its parse+compile time is on every call; minified.
   { name: "hook", entry: "src/entries/hook.ts", out: "hook.mjs", minify: true },
-  { name: "run", entry: "src/entries/run.ts", out: "run.mjs" },
-  { name: "search", entry: "src/entries/run.ts", out: "search.mjs" },
   { name: "pi", entry: "src/entries/pi.ts", out: "pi/index.js" }, // impl/13 §2.2 step 2 (D-M5-arch-1)
   { name: "opencode", entry: "src/entries/opencode.ts", out: "opencode/plugin.js" }, // impl/13 §2.2 step 2 (D-M5-P2-1)
   // ADR-0019 D1 (PO-NPM-2): the npm bin; the shebang lets the npm bin link run it.

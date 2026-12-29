@@ -1,0 +1,378 @@
+namespace context_mode_hook
+
+const RW_USAGE_RUN: str = "Usage: hook run <base64>"
+const RW_USAGE_SEARCH: str = "Usage: hook search <source-id> <terms> [project-dir]"
+const RW_FAIL_EXIT: u8 = 1u8
+const RW_TIMEOUT_EXIT: u8 = 124u8
+const RW_LABEL_PREFIX: str = "run.mjs:"
+const RW_MORE_PREFIX: str = "more: "
+const RW_SESSION_PREFIX: str = "mcp:"
+const RW_OUTPUT_CAP: u64 = 16384u64
+const RW_EXEC_TIMEOUT_MS: u64 = 600000u64
+const RW_LABEL_MAX: u64 = 80u64
+
+fn rw_stdout(s: str) -> () needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())? } catch { std.sys.IoError { .. } => () }
+}
+
+fn rw_stderr(s: str) -> () needs { std.sys.Stdio } {
+    if s.len() == 0u64 { return }
+    std.sys.Stdio.eprintln(s.clone())
+}
+
+fn rw_self_path() -> Option<str> needs { std.sys.Process } {
+    try {
+        .Some(std.sys.Process.self_path()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+
+
+
+
+fn rw_b64_val(c: u8) -> i32 {
+    if c >= 'A' && c <= 'Z' { return (c - 'A').to_i32() }
+    if c >= 'a' && c <= 'z' { return (c - 'a').to_i32() + 26i32 }
+    if c >= '0' && c <= '9' { return (c - '0').to_i32() + 52i32 }
+    if c == '-' || c == '+' { return 62i32 }
+    if c == '_' || c == '/' { return 63i32 }
+    -1i32
+}
+
+fn rw_b64_decode(s: str) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let mut_acc: u32 = 0u32
+    let mut_bits: u32 = 0u32
+    let mut_i: u64 = 0u64
+    while mut_i < s.len() {
+        let c = s.byte(mut_i)
+        if c == '=' { break }
+        let v = rw_b64_val(c)
+        if v < 0i32 { return .None }
+        mut_acc = (mut_acc << 6u32) | v.to_u32()
+        mut_bits = mut_bits + 6u32
+        if mut_bits >= 8u32 {
+            mut_bits = mut_bits - 8u32
+            let byte = ((mut_acc >> mut_bits) & 255u32).to_u8()
+            out.push_byte(byte)
+        }
+        mut_i = mut_i + 1u64
+    }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+fn rw_parse_rules(s: str) -> Option<Vec<str>> {
+    let bs = std.bytes.of_str(s)
+    let root = std.json.Cursor.new(bs.view_of())
+    if !pt_jc_is_arr(root) { return .None }
+    let out: Vec<str> = []
+    let ok = true
+    try {
+        let it = root
+        while (it.next_elem()?) is .Some(e) {
+            if !pt_jc_is_str(e) {
+                ok = false
+                break
+            }
+            let v = e.as_str()?
+            out.push(v.clone())
+        }
+    } catch {
+        std.json.Bad { .. } => { ok = false }
+    }
+    if ok { .Some(out) } else { .None }
+}
+
+fn rw_code_point_take(s: str, max: u64) -> str {
+    let mut_i: u64 = 0u64
+    let mut_n: u64 = 0u64
+    while mut_i < s.len() && mut_n < max {
+        let d = std.text.decode_char(s.clone(), mut_i)
+        mut_i = mut_i + d.len
+        mut_n = mut_n + 1u64
+    }
+    s[0u64..mut_i].clone()
+}
+
+fn rw_shell_word(s: str) -> str {
+    "'${std.text.replace(s.clone(), "'", "'\\''")}'"
+}
+
+fn rw_source_label(command: str) -> str {
+    let first = match pt_find_opt(command.clone(), "\n") {
+        .Some(nl) => command[0u64..nl].clone(),
+        .None => command.clone(),
+    }
+    rw_code_point_take("${RW_LABEL_PREFIX}${first}", RW_LABEL_MAX)
+}
+
+fn rw_more_line(search_path: str, source_id: i64, terms: str) -> str {
+    "${RW_MORE_PREFIX}${rw_shell_word(search_path)} search ${source_id} ${rw_shell_word(terms)}"
+}
+
+fn rw_project_of(cwd: str) -> Result<IdxProject, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let resolved = match resolve_project("codex".clone(), cwd.clone()) {
+        .Ok(p) => p,
+        .NoGitDir => return .Err("No git repository at ${cwd}. Fix: run context-mode inside a git repository."),
+        .NoProject => return .Err("Project source spawn-cwd is missing. Fix: run ctx_doctor."),
+        .Error => return .Err("Internal error. Fix: run ctx_doctor."),
+    }
+    let config_dir = match idx_config_dir() {
+        .Ok(v) => v,
+        .Err(e) => return .Err(idx_project_error_line(e)),
+    }
+    let common = match resolved.common_dir {
+        .Some(c) => c,
+        .None => resolved.worktree.clone(),
+    }
+    let key = idx_sha256_prefix16(common)
+    let project_dir = std.path.join(std.path.join(config_dir.clone(), "projects".clone()), key.clone())
+    let db_path = std.path.join(project_dir.clone(), "context.db")
+    .Ok(IdxProject {
+        worktree: resolved.worktree.clone(),
+        common_dir: resolved.common_dir,
+        project_key: key,
+        config_dir,
+        project_dir,
+        db_path,
+        containment_root: resolved.worktree,
+        agent: "claude-code".clone(),
+    })
+}
+
+fn rw_run_command(command: str, cwd: str) -> Result<ProcResult, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, ProcHost } {
+    let env = build_child_env(std.os.environ_bytes(), ["NO_COLOR=1".clone(), "FORCE_COLOR=0".clone()])
+    let looked = lookup_runtime("shell".clone(), env.clone())
+    let shell = match looked.found {
+        .Some(v) => v,
+        .None => return .Err(no_runtime_error("shell".clone())),
+    }
+    let argv: Vec<str> = []
+    argv.push(shell)
+    argv.push("-c".clone())
+    argv.push(command.clone())
+	let mut_run = start(argv, RunOptions { cwd: cwd.clone(), env, timeout_ms: RW_EXEC_TIMEOUT_MS })
+    let res = loop (current: Run = move mut_run) {
+        match current.poll() {
+            .Done(done) => break done,
+            .Running(next) => {
+                std.time.sleep(std.time.millis(5i64))
+                continue(next)
+            }
+        }
+    }
+    .Ok(res)
+}
+
+pub fn run_wrapper_main(argv: Vec<str>) -> Option<u8> needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
+    std.os.Libc, ShimSafe, Sqlite, ProcHost,
+} {
+    let self_path = match rw_self_path() {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    if argv.len() == 0u64 { return Option.None }
+    let command = argv[0].clone()
+    if command == "search" {
+        return Option.Some(search_wrapper_main(argv.slice(1u64, argv.len())))
+    }
+    if command == "run" {
+        return Option.Some(run_wrapper_main_inner(argv.slice(1u64, argv.len()), self_path))
+    }
+    Option.None
+}
+
+fn run_wrapper_main_inner(argv: Vec<str>, self_path: str) -> u8 needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
+    std.os.Libc, ShimSafe, Sqlite, ProcHost,
+} {
+    if argv.len() < 2u64 || argv[0].len() == 0u64 {
+        rw_stderr(RW_USAGE_RUN.clone())
+        return RW_FAIL_EXIT
+    }
+    let command = match rw_b64_decode(argv[0].clone()) {
+        .Some(v) => v,
+        .None => {
+            rw_stderr(RW_USAGE_RUN.clone())
+            return RW_FAIL_EXIT
+        },
+    }
+    let rules_text = match rw_b64_decode(argv[1].clone()) {
+        .Some(v) => v,
+        .None => {
+            rw_stderr(RW_USAGE_RUN.clone())
+            return RW_FAIL_EXIT
+        },
+    }
+    let rules = match rw_parse_rules(rules_text) {
+        .Some(v) => v,
+        .None => {
+            rw_stderr(RW_USAGE_RUN.clone())
+            return RW_FAIL_EXIT
+        },
+    }
+    let description = if argv.len() > 2u64 {
+        match rw_b64_decode(argv[2].clone()) {
+            .Some(v) => v,
+            .None => "".clone(),
+        }
+    } else {
+        "".clone()
+    }
+    let cwd = pt_cwd()
+    let project = match rw_project_of(cwd.clone()) {
+        .Ok(p) => p,
+        .Err(line) => {
+            rw_stderr(line)
+            return RW_FAIL_EXIT
+        },
+    }
+    let pproject = PProject { worktree: project.worktree.clone(), common_dir: project.common_dir.clone() }
+    let input_json = "{\"command\":${quote_json(command.clone())},\"description\":${quote_json(description.clone())}}"
+    let input_bytes = std.bytes.of_str(input_json)
+    let input_cursor = std.json.Cursor.new(input_bytes.view_of())
+    let input = pd_extract_from(input_cursor)
+    let user_rules = PUserRules { deny: rules, ask: Vec.new<str>() }
+    let decision = pd_decide("claude-code".clone(), cwd.clone(), "Bash".clone(), input, Option.Some(user_rules), pproject, .None)
+    if decision.kind is .Deny && pd_is_user_policy_deny(decision.reason.clone(), "claude-code".clone()) {
+        rw_stderr(decision.reason)
+        return RW_FAIL_EXIT
+    }
+    let session_id = "${RW_SESSION_PREFIX}${new_uuid()}"
+    let result = match rw_run_command(command.clone(), cwd.clone()) {
+        .Ok(r) => r,
+        .Err(line) => {
+            rw_stderr(line)
+            return RW_FAIL_EXIT
+        },
+    }
+    if result.killed is .Some(.Timeout) {
+        rw_stdout("Timed out after ${RW_EXEC_TIMEOUT_MS} ms. Fix: pass background: true.\n")
+        return RW_TIMEOUT_EXIT
+    }
+    let exit_code = match result.exit_code {
+        .Some(c) => c,
+        .None => {
+            rw_stderr("Failed to start the process: no exit code in ${cwd}. Fix: check the command and PATH.")
+            return RW_FAIL_EXIT
+        },
+    }
+    let stdout_text = result.stdout.into_str_lossy()
+    let stderr_text = result.stderr.into_str_lossy()
+    let mut_combined = std.bytes.Bytes.new()
+    mut_combined.push_str(stdout_text)
+    if exit_code != 0i64 { mut_combined.push_str(stderr_text) }
+    let combined = mut_combined.into_str_lossy()
+    let full_bytes = idx_utf8_len(combined.clone())
+    let head = "exit ${exit_code} · ${full_bytes} B"
+    let store = match open_store(project.db_path.clone()) {
+        .Ok(s) => s,
+        .Err(e) => {
+            rw_stderr(idx_store_error_line(e))
+            return RW_FAIL_EXIT
+        },
+    }
+    let stored = store_text(store, session_id, project.worktree.clone(), "claude-code".clone(), "content".clone(), rw_source_label(command.clone()), idx_now_ms(), combined, "text".clone())
+    let stored_id = match stored {
+        .Ok(v) => v.source_id,
+        .Err(e) => {
+            close_store(store)
+            rw_stderr(idx_store_error_line(e))
+            return RW_FAIL_EXIT
+        },
+    }
+    let more = rw_more_line(self_path, stored_id, description)
+    let budget: i64 = RW_OUTPUT_CAP.to_i64() - idx_utf8_len(head.clone()) - idx_utf8_len(more.clone()) - 2i64
+    let picked = match select_chunks(store, stored_id, description, budget) {
+        .Ok(v) => v,
+        .Err(e) => {
+            close_store(store)
+            rw_stderr(idx_store_error_line(e))
+            return RW_FAIL_EXIT
+        },
+    }
+    close_store(store)
+    let mut_text = std.bytes.Bytes.new()
+    mut_text.push_str(head)
+    mut_text.push_str("\n")
+    mut_text.push_str(picked.text.clone())
+    match picked.more.clone() {
+        .Some(_) => {
+            mut_text.push_str("\n")
+            mut_text.push_str(more)
+        },
+        .None => {},
+    }
+    let text = cap_bytes(mut_text.into_str_lossy(), RW_OUTPUT_CAP).text
+    rw_stdout("${text}\n")
+    exit_code.to_u8()
+}
+
+fn rw_parse_decimal_i64(s: str) -> Option<i64> {
+    if s.len() == 0u64 { return .None }
+    let mut_v: i64 = 0i64
+    let mut_i: u64 = 0u64
+    while mut_i < s.len() {
+        let c = s.byte(mut_i)
+        if c < '0' || c > '9' { return .None }
+        let d = (c - '0').to_i64()
+        if mut_v > (9007199254740991i64 - d) / 10i64 { return .None }
+        mut_v = mut_v * 10i64 + d
+        mut_i = mut_i + 1u64
+    }
+    .Some(mut_v)
+}
+
+fn search_wrapper_main(argv: Vec<str>) -> u8 needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock,
+    std.os.Libc, ShimSafe, Sqlite, ProcHost,
+} {
+    let raw = if argv.len() > 0u64 { argv[0].clone() } else { "".clone() }
+    let terms = if argv.len() > 1u64 { argv[1].clone() } else { "".clone() }
+    let dir = if argv.len() > 2u64 { argv[2].clone() } else { "".clone() }
+    let id: i64 = if raw.starts_with("s") {
+        match parse_source_handle(raw.clone()) {
+            .Some(v) => v,
+            .None => -1i64,
+        }
+    } else {
+        match rw_parse_decimal_i64(raw.clone()) {
+            .Some(v) => v,
+            .None => -1i64,
+        }
+    }
+    if raw == "" || id < 0i64 {
+        rw_stderr(RW_USAGE_SEARCH.clone())
+        return RW_FAIL_EXIT
+    }
+    let base = if dir != "" { dir.clone() } else { pt_cwd() }
+    let project = match rw_project_of(base) {
+        .Ok(p) => p,
+        .Err(line) => {
+            rw_stderr(line)
+            return RW_FAIL_EXIT
+        },
+    }
+    let store = match open_store(project.db_path.clone()) {
+        .Ok(s) => s,
+        .Err(e) => {
+            rw_stderr(idx_store_error_line(e))
+            return RW_FAIL_EXIT
+        },
+    }
+    let picked = match select_chunks(store, id, terms, RW_OUTPUT_CAP.to_i64()) {
+        .Ok(v) => v,
+        .Err(e) => {
+            close_store(store)
+            rw_stderr(idx_store_error_line(e))
+            return RW_FAIL_EXIT
+        },
+    }
+    close_store(store)
+    let text = cap_bytes(picked.text.clone(), RW_OUTPUT_CAP).text
+    rw_stdout("${text}\n")
+    0u8
+}
