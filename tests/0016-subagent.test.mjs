@@ -4,7 +4,7 @@ import { test, before, after, describe } from "node:test";
 import { CONC } from "./_lib/concurrency.mjs";
 import { rmTemp } from "./_lib/fs.mjs";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, readFileSync, readdirSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, readFileSync, readdirSync, copyFileSync, chmodSync } from "node:fs";
 import path, { basename, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
@@ -19,6 +19,7 @@ import { buildRegistry } from "../src/setup/index.ts";
 import { SETUP_NODE } from "../src/setup/registry.ts";
 import { decode } from "../src/adapters/vscode.ts";
 import { generateManifests } from "../build/manifests.ts";
+import { HOOK_BIN } from "./_lib/binary-tools.mjs";
 
 // The words a POSIX shell passes for a line of single-quoted, backslash-escaped and bare words (D-CC-POINTER-5).
 function posixWords(line) {
@@ -33,13 +34,6 @@ function posixWords(line) {
   }
   if (cur !== null) words.push(cur);
   return words;
-}
-// Runs a printed `node ...` line in a real shell with `node` as a function that prints its arguments, one per line.
-// A $( ), a backtick or a $VAR the shell runs or expands shows up as a file or as changed terms.
-function shellArgs(nodeLine, cwd) {
-  const sh = process.platform === "win32" ? "bash" : "sh";
-  const r = spawnSync(sh, ["-c", "node() { for a in \"$@\"; do printf '%s\\n' \"$a\"; done; }; " + nodeLine], { cwd, encoding: "utf8", env: { PATH: process.env.PATH, HOME: cwd } });
-  return { status: r.status, args: r.stdout.split("\n").slice(0, -1), stderr: r.stderr };
 }
 
 describe("ADR-0016: subagent policy cases", { concurrency: CONC }, () => {
@@ -330,8 +324,7 @@ describe("ADR-0016: Agent input is never changed (#1319)", { concurrency: CONC }
 // tool the caller can call. Serial: the store dir comes from process.env (D-M1-T3-5).
 describe("ADR-0016: replace pointer the caller can call (#1342, #1358)", () => {
   const CC = getAdapter("claude-code").toolNamePrefix;
-  const ENTRY = resolve(fileURLToPath(import.meta.url), "../../src/entries/run.ts");
-  let root, repo, data, env, oldData, shim;
+  let root, repo, data, env, oldData, shim, argv1;
 
   before(() => {
     root = mkdtempSync(join(tmpdir(), "cm-ptr-"));
@@ -341,15 +334,19 @@ describe("ADR-0016: replace pointer the caller can call (#1342, #1358)", () => {
     execFileSync("git", ["init", "-q", repo]);
     writeFileSync(join(repo, ".claude/agents/reader.md"), "---\nname: reader\ntools: Read, mcp__x__y\n---\nb\n");
     writeFileSync(join(repo, ".claude/agents/sheller.md"), "---\nname: sheller\ntools: Read, Bash\n---\nb\n");
-    shim = join(root, "bundle", C.SEARCH_WRAPPER_FILE);
+    shim = join(root, "bundle", C.HOOK_BINARY_FILE);
     mkdirSync(join(root, "bundle"));
-    writeFileSync(shim, `import ${JSON.stringify(pathToFileURL(ENTRY).href)};\n`);
+    copyFileSync(HOOK_BIN, shim);
+    chmodSync(shim, 0o755);
+    argv1 = process.argv[1];
+    process.argv[1] = shim;
     oldData = process.env[C.DATA_DIR_ENV];
     process.env[C.DATA_DIR_ENV] = data;
     env = { HOME: root, USERPROFILE: root, CLAUDE_PROJECT_DIR: repo, PATH: process.env.PATH, [C.DATA_DIR_ENV]: data };
   });
 
   after(() => {
+    process.argv[1] = argv1;
     if (oldData === undefined) delete process.env[C.DATA_DIR_ENV]; else process.env[C.DATA_DIR_ENV] = oldData;
     // D-CC-POINTER-7: on Windows the detached index write can still hold context.db here (EPERM, CI 43100308997).
     rmTemp(root);
@@ -369,14 +366,16 @@ describe("ADR-0016: replace pointer the caller can call (#1342, #1358)", () => {
     const db = new DatabaseSync(join(projects, readdirSync(projects)[0], "context.db"), { readOnly: true });
     try { return db.prepare("SELECT label FROM sources WHERE session_id = ? ORDER BY id").all(sessionId).map((r) => r.label); } finally { db.close(); }
   };
-  const argsOf = posixWords;
-  const runTwin = (line, terms) => {
-    const at = line.indexOf("node ");
+  const twinWords = (line) => {
+    const at = line.indexOf("Or run: ");
     assert.ok(at >= 0, line);
-    const args = argsOf(line.slice(at + "node ".length));
-    assert.equal(basename(args[0]), C.SEARCH_WRAPPER_FILE, line);
-    args[2] = terms;
-    return spawnSync(process.execPath, [shim, ...args.slice(1)], { cwd: tmpdir(), encoding: "utf8", env });
+    return posixWords(line.slice(at + "Or run: ".length));
+  };
+  const runTwin = (line, terms) => {
+    const args = twinWords(line);
+    assert.equal(args[0], shim, line);
+    assert.equal(args[1], C.SEARCH_COMMAND, line);
+    return spawnSync(shim, [C.SEARCH_COMMAND, args[2], terms, args[4]], { cwd: tmpdir(), encoding: "utf8", env });
   };
 
   test("#1342 case C subagent (tools: Read, mcp__x__y): a replace in budget that names no ctx tool", async () => {
@@ -387,7 +386,7 @@ describe("ADR-0016: replace pointer the caller can call (#1342, #1358)", () => {
     assert.ok(r.includes(String(Buffer.byteLength(text) - 1)) || r.includes(String(Buffer.byteLength(text))), "states the size: " + r);
   });
 
-  test("#1342 case B subagent (Bash, no ctx): names the search.mjs line and no ctx tool; the line works", async () => {
+  test("#1342 case B subagent (Bash, no ctx): names the native search command and no ctx tool; the line works", async () => {
     const p = post({ agent_id: "a1", agent_type: "sheller", tool_use_id: "tu-b", tool_name: "Bash", tool_input: { command: "seq-like" }, tool_response: { stdout: big(1200), stderr: "", interrupted: false } });
     const r = await replaced(p);
     assert.equal(r.includes("ctx_"), false, r);
@@ -428,28 +427,29 @@ describe("ADR-0016: replace pointer the caller can call (#1342, #1358)", () => {
     assert.notEqual(l[0], l[1], JSON.stringify(l));
   });
 
-  // D-CC-POINTER-5: the intent is the Bash command, Grep pattern, path or URL. The twin quotes it for the shell, so
-  // running the printed line never runs a $( ), a backtick or a $VAR in it, and search.mjs gets the terms unchanged.
-  test("#1358 the search.mjs line quotes $( ), a backtick and $HOME: the shell runs nothing and passes the terms whole", async () => {
+  // D-CC-POINTER-5: the intent is the Bash command, Grep pattern, path or URL. The twin quotes it for the shell.
+  test("#1358 the search line quotes $( ), a backtick and $HOME: the shell runs nothing and passes the terms whole", async () => {
     const box = mkdtempSync(join(tmpdir(), "cm-ptr-q-"));
     try {
       const pattern = "row-777 $(touch " + join(box, "PWNED") + ") `touch " + join(box, "PWNED2") + "` $HOME it's";
       const r = await replaced(post({ tool_use_id: "tu-q", tool_name: "Grep", tool_input: { pattern }, tool_response: big(1200) }));
       const line = r.slice(r.lastIndexOf("\n") + 1);
-      const s = shellArgs(line.slice(line.indexOf("node ")), box);
+      const words = twinWords(line);
+      const shellLine = line.slice(line.indexOf("Or run: ") + "Or run: ".length);
+      const s = spawnSync(process.platform === "win32" ? "bash" : "sh", ["-c", shellLine], { cwd: box, encoding: "utf8", env: { PATH: process.env.PATH, HOME: box } });
       assert.equal(s.status, 0, s.stderr);
       assert.equal(existsSync(join(box, "PWNED")), false, "the shell ran $( ): " + line);
       assert.equal(existsSync(join(box, "PWNED2")), false, "the shell ran a backtick: " + line);
-      assert.equal(basename(s.args[0]), C.SEARCH_WRAPPER_FILE, line);
-      assert.equal(s.args[2], pattern, "terms reach search.mjs unchanged: " + line);
-      assert.deepEqual(posixWords(line.slice(line.indexOf("node ") + "node ".length)), s.args);
+      assert.equal(words[0], shim, line);
+      assert.equal(words[1], C.SEARCH_COMMAND, line);
+      assert.equal(words[3], pattern, "terms reach search unchanged: " + line);
       const found = runTwin(line, "row-777");
       assert.equal(found.status, 0, found.stderr);
       assert.ok(found.stdout.includes("row-777 "), found.stdout.slice(0, 300));
     } finally { rmTemp(box); }
   });
 
-  test("#1358 main-session MCP result: query is never empty, and the search.mjs line returns a middle line from any cwd", async () => {
+  test("#1358 main-session MCP result: query is never empty, and the native search line returns a middle line from any cwd", async () => {
     const p = post({ tool_use_id: "tu-mcp", tool_name: "mcp__atlassian__getJiraIssue", tool_input: { issueIdOrKey: "X" }, tool_response: [{ type: "text", text: big(400, "JIRA") }] });
     const r = await replaced(p);
     // D-1439-ORDERED-HANDLE-1: the handle line now also names the ordered read (queries:[""] is in order); the main query
@@ -463,8 +463,6 @@ describe("ADR-0016: replace pointer the caller can call (#1342, #1358)", () => {
 });
 
 describe("ADR-0016: run wrapper", { concurrency: CONC }, () => {
-  // Each case runs the real entry as a child process in a temp git repo with a temp HOME.
-  const ENTRY = resolve(fileURLToPath(import.meta.url), "../../src/entries/run.ts");
   const b64 = (s) => Buffer.from(s, "utf8").toString("base64url");
 
   function fixture(t) {
@@ -474,18 +472,16 @@ describe("ADR-0016: run wrapper", { concurrency: CONC }, () => {
     const bundle = join(dir, "bundle");
     for (const d of [ws, bundle]) mkdirSync(d, { recursive: true });
     spawnSync("git", ["init", "-q"], { cwd: ws });
-    // Two shims named like the release files: the entry picks its job from argv[1]'s file name.
-    for (const f of ["run.mjs", C.SEARCH_WRAPPER_FILE]) writeFileSync(join(bundle, f), `import ${JSON.stringify(pathToFileURL(ENTRY).href)};\n`);
-    const run = (args) => spawnSync(process.execPath, [join(bundle, "run.mjs"), ...args], {
-      cwd: ws, encoding: "utf8", env: { PATH: process.env.PATH, HOME: dir, USERPROFILE: dir, TMPDIR: tmpdir() },
-    });
-    const search = (args) => spawnSync(process.execPath, [join(bundle, C.SEARCH_WRAPPER_FILE), ...args], {
-      cwd: ws, encoding: "utf8", env: { PATH: process.env.PATH, HOME: dir, USERPROFILE: dir, TMPDIR: tmpdir() },
-    });
-    return { ws, bundle, run, search };
+    const bin = join(bundle, C.HOOK_BINARY_FILE);
+    copyFileSync(HOOK_BIN, bin);
+    chmodSync(bin, 0o755);
+    const env = { PATH: process.env.PATH, HOME: dir, USERPROFILE: dir, TMPDIR: tmpdir() };
+    const run = (args) => spawnSync(bin, [C.RUN_COMMAND, ...args], { cwd: ws, encoding: "utf8", env });
+    const search = (args) => spawnSync(bin, [C.SEARCH_COMMAND, ...args], { cwd: ws, encoding: "utf8", env });
+    return { ws, bundle, bin, run, search };
   }
 
-  test("[M3] run.mjs: no payload -> usage line on stderr, exit 1", (t) => {
+  test("[M3] run command: no payload -> usage line on stderr, exit 1", (t) => {
     const { run } = fixture(t);
     const r = run([]);
     assert.equal(r.status, C.RUN_FAIL_EXIT);
@@ -493,21 +489,21 @@ describe("ADR-0016: run wrapper", { concurrency: CONC }, () => {
     assert.equal(r.stdout, "");
   });
 
-  test("[M3] run.mjs: a deny snapshot that is not a JSON string[] is a usage error", (t) => {
+  test("[M3] run command: a deny snapshot that is not a JSON string[] is a usage error", (t) => {
     const { run } = fixture(t);
     const r = run([b64("echo hi"), b64("{not json")]);
     assert.equal(r.status, C.RUN_FAIL_EXIT);
     assert.equal(r.stderr, C.RUN_USAGE_LINE + "\n");
   });
 
-  test("[M3] run.mjs: small output comes back whole after the summary line, exit 0", (t) => {
+  test("[M3] run command: small output comes back whole after the summary line, exit 0", (t) => {
     const { run } = fixture(t);
     const r = run([b64("echo hello"), b64("[]")]);
     assert.equal(r.status, 0, r.stderr);
     assert.equal(r.stdout, "exit 0 · 6 B\nhello\n");
   });
 
-  test("[M3] run.mjs: the subagent sees the command's own exit code", (t) => {
+  test("[M3] run command: the subagent sees the command's own exit code", (t) => {
     const { run } = fixture(t);
     const r = run([b64("echo out; echo err >&2; exit 3"), b64("[]")]);
     assert.equal(r.status, 3);
@@ -524,15 +520,15 @@ describe("ADR-0016: run wrapper", { concurrency: CONC }, () => {
     assert.equal(existsSync(join(ws, "marker")), false);
   });
 
-  test("[M3] run.mjs: a routing deny (the reason the hook sent it here) does not refuse the command", (t) => {
+  test("[M3] run command: a routing deny (the reason the hook sent it here) does not refuse the command", (t) => {
     const { run } = fixture(t);
     const r = run([b64("cat /dev/null; echo ran"), b64("[]")]);
     assert.equal(r.status, 0, r.stderr);
     assert.ok(r.stdout.endsWith("ran\n"), r.stdout);
   });
 
-  test("[M3] GP3/case-B large output: reply <= OUTPUT_CAP, matching chunk kept, more: line names search.mjs", (t) => {
-    const { bundle, run, search } = fixture(t);
+  test("[M3] GP3/case-B large output: reply <= OUTPUT_CAP, matching chunk kept, more: line names the search command", (t) => {
+    const { bin, run, search } = fixture(t);
     const r = run([b64("seq 1 40000"), b64("[]"), b64("39999")]);
     assert.equal(r.status, 0, r.stderr);
     const out = r.stdout.slice(0, -1);
@@ -543,17 +539,17 @@ describe("ADR-0016: run wrapper", { concurrency: CONC }, () => {
     const more = lines[lines.length - 1];
     assert.ok(more.startsWith(C.RUN_MORE_PREFIX), more);
     const words = posixWords(more.slice(C.RUN_MORE_PREFIX.length));
-    assert.equal(words[0], join(bundle, C.SEARCH_WRAPPER_FILE), more);
-    assert.equal(words[2], "39999", more);
-    // The more: line works: search.mjs <source-id> '<terms>' reads the same indexed output.
-    const id = words[1];
+    assert.equal(words[0], bin, more);
+    assert.equal(words[1], C.SEARCH_COMMAND, more);
+    assert.equal(words[3], "39999", more);
+    const id = words[2];
     const s = search([id, "12345"]);
     assert.equal(s.status, 0, s.stderr);
-    assert.ok(s.stdout.split("\n").includes("12345"), "search.mjs returns the matching chunk");
+    assert.ok(s.stdout.split("\n").includes("12345"), "search returns the matching chunk");
     assert.ok(Buffer.byteLength(s.stdout, "utf8") <= C.OUTPUT_CAP + 1);
   });
 
-  test("[M3] search.mjs: a missing or bad source id is a usage error", (t) => {
+  test("[M3] search command: a missing or bad source id is a usage error", (t) => {
     const { search } = fixture(t);
     for (const args of [[], ["x"], ["-1"]]) {
       const s = search(args);
@@ -565,7 +561,7 @@ describe("ADR-0016: run wrapper", { concurrency: CONC }, () => {
   test("[M3] case-B constants carry the impl/04 §4 values", () => {
     assert.equal(C.RUN_TIMEOUT_EXIT, 124);
     assert.equal(C.RUN_FAIL_EXIT, 1);
-    assert.equal(C.RUN_USAGE_LINE, "Usage: run.mjs <base64>");
+    assert.equal(C.RUN_USAGE_LINE, "Usage: hook run <base64>");
     assert.equal(C.RUN_LABEL_PREFIX, "run.mjs:");
   });
 });

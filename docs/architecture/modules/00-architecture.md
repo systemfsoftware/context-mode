@@ -41,7 +41,7 @@ Owner column = module id (§2).
 | `src/core/tools/registry.ts` | `TOOLS` array, fixed order of 9 | server |
 | `blood/hook/src/execute.blood` | `ctx_execute` | tools-exec |
 | `src/core/tools/batch.ts` | `ctx_batch` | tools-exec |
-| `src/core/tools/run-wrapper.ts` | subagent case-B wrapper body (`run.mjs`) | tools-exec |
+| `blood/hook/src/run.blood` | subagent case-B `hook run` and `hook search` commands | tools-exec |
 | `src/core/tools/index.ts` | `ctx_index` (path, content, url) | tools-index |
 | `src/core/tools/search.ts` | `ctx_search` | tools-index |
 | `src/core/index/chunk.ts` | Markdown/HTML/text chunker (~1 MB write batches) | tools-index |
@@ -121,7 +121,7 @@ server.mjs            src/entries/server.ts bundle (prompt inlined)
 hook.mjs              src/entries/hook.ts bundle (minified, D-CI-PERF-4)
 cli.mjs               src/entries/cli.ts bundle, npm bin (ADR-0019 D1)
 package.json          ADR-0019 D1 shape: name, version, bin, type, engines, files, pi
-run.mjs               subagent case-B wrapper
+hook                  native Blood binary (hooks, server, run and search subcommands)
 pi/index.js           Pi plugin
 opencode/plugin.js    OpenCode 2 plugin
 fixtures/hook-roundtrip.json   D5 fixture

@@ -30,16 +30,15 @@ async function main(outDir: string): Promise<void>;
 ### 2.2 Steps
 
 1. Import `esbuild` (devDependency only; never shipped — ADR-0002/GS7 as amended: no `node_modules` and no `dependencies` on `release`). Pin the exact version `esbuild@0.24.0` in the dev `package.json` (`"esbuild": "0.24.0"`, no `^`/`~` range) — see Assumption A14.
-2. Build the bundles listed in `build/build.mjs` `BUNDLES` (today 7: server, hook, run, search, pi, opencode, cli, plus the `omp/index.js` wrapper over pi, ADR-0026; the hook bundle is minified, D-CI-PERF-4) with esbuild, **static imports only** — no dynamic `import()` of anything the bundle itself must ship, so esbuild can tree-shake and inline everything into one file (the one documented exception is `import("node:sqlite")` inside `store/db.ts`, a Node built-in, never bundled, already dynamic for the degraded-start path of ADR-0014 §1 — esbuild leaves `node:*` specifiers untouched by default and that stays true here):
+2. Build the bundles listed in `build/build.mjs` `BUNDLES` (server, hook, pi, opencode, cli, plus the `omp/index.js` wrapper over pi, ADR-0026; the hook bundle is minified, D-CI-PERF-4, and the native `hook` binary also serves the `run` and `search` commands) with esbuild, **static imports only** — no dynamic `import()` of anything the bundle itself must ship, so esbuild can tree-shake and inline everything into one file (the one documented exception is `import("node:sqlite")` inside `store/db.ts`, a Node built-in, never bundled, already dynamic for the degraded-start path of ADR-0014 §1 — esbuild leaves `node:*` specifiers untouched by default and that stays true here):
    | Bundle | Entry | Output | Target |
    |---|---|---|---|
    | server | `src/entries/server.ts` | `<outDir>/server.mjs` | `node24`, format `esm`, platform `node`, bundle `true`, external `["node:*"]` |
    | hook | `src/entries/hook.ts` | `<outDir>/hook.mjs` | same |
-   | run wrapper | `src/core/tools/run-wrapper.ts` | `<outDir>/run.mjs` | same (A4: case-B wrapper ships as `run.mjs` in the release root) |
    | pi | `src/entries/pi.ts` | `<outDir>/pi/index.js` | same |
    | opencode | `src/entries/opencode.ts` | `<outDir>/opencode/plugin.js` | same, exports `{id, setup}` kept (esbuild `format: "esm"` preserves named exports) |
 
-   (5 esbuild calls produce the "4 bundles" named in 00 §1's `build.mjs` row plus the `run.mjs` wrapper that ADR-0016/A4 requires; the row's "4 bundles" count is server, hook, pi, opencode — `run.mjs` is the wrapper, counted separately per A4.)
+   (the `run` and `search` subcommands ship inside the native `hook` binary built by `build/blood.mjs`, not as esbuild bundles.)
 3. **Inline prompt md:** before the `server` build, read `src/prompt/instructions.md` and every `src/prompt/tools/<tool>.md` (9 files, one per `TOOL_ORDER` entry), and write a generated `src/prompt/_generated.ts` (deleted after build) exporting `INSTRUCTIONS` and a `TOOL_DESCRIPTIONS: Record<ToolName,string>` map, both as plain string literals — this is what "inline prompt md" means: the `.md` bytes become string constants so `server.mjs` never reads a file at runtime. Enforce `INSTRUCTIONS.length <= INSTRUCTIONS_CAP` and each tool description `<= DESCRIPTION_CAP`, and the combined descriptions+schemas size `<= SURFACE_CAP` (Q5, Q13); over cap → the error line above and exit 1, naming the offending file.
 4. Call `generateManifests(outDir)` (§3 below).
 5. Copy `e2e/fixtures/<agent>/<ver>/hook-roundtrip.json`'s canonical fixture (the one referenced by D5) to `<outDir>/fixtures/hook-roundtrip.json` verbatim (no transform) — ships for the D5 round-trip self-check some hosts run after install.

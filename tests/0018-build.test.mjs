@@ -44,7 +44,7 @@ describe("ADR-0018 build: release-out tree", () => {
 
   // No entry may read BUNDLE_SHA yet (tree-shaken away), so the proof compares a dev and a --sha
   // build: the sha lands exactly where the dev build kept the define key, and nowhere else.
-  const BUNDLE_FILES = ["server.mjs", "hook.mjs", "run.mjs", "search.mjs"];
+  const BUNDLE_FILES = ["server.mjs", "hook.mjs"];
 
   test("[M5] build/bundle-sha-define: --sha sets BUNDLE_SHA through the one define; without it nothing is set", (t) => {
     const dev = build(t);
@@ -515,7 +515,7 @@ describe("ADR-0018 build: manifests", () => {
   // no scripts, no private.
   const D1_FILES = [
     ".claude-plugin", ".codex-plugin", ".zcode-plugin", "LICENSE", "README.md", "SHA256SUMS", "cli.mjs", "codex", "copilot", "fixtures", "gemini-extension.json", "helper.mjs", "hook", "hook.mjs", "hooks",
-    "omp", "opencode", "pi", "qwen-extension.json", "run.mjs", "search.mjs", "server.mjs", "skills",
+    "omp", "opencode", "pi", "qwen-extension.json", "server.mjs", "skills",
   ];
   test("package.json is the D1 npm shape: name, version, bin, type, engines, files, pi (extensions, skills)", (t) => {
     const dir = scratch(t);
@@ -1316,7 +1316,8 @@ describe("ADR-0023 build: native host manifests", () => {
     assertServers(root, m.mcpServers, "claude-code-main");
     assertHooks(root, stripRoot(m.hooks), "claude-code-main");
     assertSkills(root, "./skills", "mcp__plugin_context-mode_context-mode__", "claude-code-main"); // D-R33-CC-SKILLS-1
-    for (const rel of ["run.mjs", "search.mjs", "SHA256SUMS"]) assert.ok(isFile(root, rel), "claude-code-main: " + rel);
+    for (const rel of ["hook", "SHA256SUMS"]) assert.ok(isFile(root, rel), "claude-code-main: " + rel);
+    for (const rel of ["run.mjs", "search.mjs"]) assert.equal(existsSync(path.join(root, rel)), false, "claude-code-main: retired " + rel);
     assert.ok(!existsSync(path.join(root, ".claude-plugin", "marketplace.json")), "no nested marketplace inside the plugin folder");
     // D-R33-CC-HOOKS-1 (claude-code-5): Claude Code always loads <plugin>/hooks/hooks.json; Gemini's copy sits at the repo root.
     assert.ok(!existsSync(path.join(root, "hooks", "hooks.json")), "no Gemini hooks.json in the Claude Code plugin folder");

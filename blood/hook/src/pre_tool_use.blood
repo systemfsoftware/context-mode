@@ -922,9 +922,9 @@ fn ptu_case_b(agent: str, ev: PEvent, d0: PDecision, rules: Option<PUserRules>) 
         .Some(v) => v,
         .None => return d0.clone(),
     }
-    let wrapper_path = match binary_sibling("run.mjs") {
-        .Some(p) => if is_file(p.clone()) { p } else { return pd_allow() },
-        .None => return pd_allow(),
+    let wrapper_path = match (try { std.sys.Process.self_path()? }) {
+        .Ok(p) => p,
+        .Err(_) => return pd_allow(),
     }
     let wrapper = std.text.concat("\"", std.text.concat(wrapper_path, "\""))
     let deny_json = match rules {
@@ -936,9 +936,8 @@ fn ptu_case_b(agent: str, ev: PEvent, d0: PDecision, rules: Option<PUserRules>) 
         .None => "",
     }
     let b = std.bytes.Bytes.new()
-    b.push_str("node ")
     b.push_str(wrapper)
-    b.push_byte(' ')
+    b.push_str(" run ")
     b.push_str(pt_b64url(command))
     b.push_byte(' ')
     b.push_str(pt_b64url(deny_json))

@@ -72,7 +72,7 @@ export function SUBAGENT_HANDLE_LINE(handle: string, bytes: number, read: boolea
 // row. search.mjs takes the short id and the project dir, so it works from any cwd and with no MCP server.
 // D-CC-POINTER-5: every word is a POSIX single-quoted word, so the shell runs no $( ), backtick or $VAR in it.
 export function SEARCH_TWIN_LINE(searchPath: string, handle: string, terms: string, projectDir: string): string {
-  return " Or run: node " + shellWord(searchPath) + " " + handle + " " + shellWord(terms) + " " + shellWord(projectDir);
+  return " Or run: " + shellWord(searchPath) + " search " + handle + " " + shellWord(terms) + " " + shellWord(projectDir);
 }
 // D-CC-POINTER-6 (#1406): Claude Code kept the whole output in this file (D-M2-SHAPE-2) and the replace drops the host's
 // persistedOutputPath field, so the pointer names the file. A Read with offset and limit passes whole
@@ -200,13 +200,14 @@ export const BACKGROUND_REPLY_PREFIX = "started in background, pid "; // impl/04
 export const PLAIN_OUTPUT_ENV: Readonly<Record<string, string>> = Object.freeze({ NO_COLOR: "1", FORCE_COLOR: "0" }); // impl/04 §2.3 step 6: plain child output (ctx_execute and run.mjs, D-M3-X1-4)
 
 // impl/04 §4, ADR-0016 case B: the run.mjs wrapper and its search.mjs follow-up (DEVIATIONS D-M3-X1-1..5).
-export const RUN_USAGE_LINE = "Usage: run.mjs <base64>"; // §4 step 1
-export const SEARCH_USAGE_LINE = "Usage: search.mjs <source-id> <terms> [project-dir]"; // D-M3-X1-2
+export const RUN_USAGE_LINE = "Usage: hook run <base64>"; // §4 step 1
+export const SEARCH_USAGE_LINE = "Usage: hook search <source-id> <terms> [project-dir]"; // D-M3-X1-2
 export const RUN_FAIL_EXIT = 1; // §4 steps 1, 4: usage error or deny, the command never runs
 export const RUN_TIMEOUT_EXIT = 124; // §4 step 11, A18: POSIX timeout convention
 export const RUN_LABEL_PREFIX = "run.mjs:"; // §4 step 7 source label, + first line of the command
-export const RUN_MORE_PREFIX = "more: node "; // §4 step 9, ADR-0016 template: + '<bundle>/search.mjs' <source-id> '<terms>' (D-CC-POINTER-5)
-export const SEARCH_WRAPPER_FILE = "search.mjs"; // ADR-0016 more: line target, next to run.mjs (D-M3-X1-2)
+export const RUN_MORE_PREFIX = "more: "; // §4 step 9, ADR-0016 template: + '<bundle>/hook search <source-id> '<terms>' (D-CC-POINTER-5)
+export const RUN_COMMAND = "run"; // case B wrapper subcommand of the native hook binary
+export const SEARCH_COMMAND = "search"; // ADR-0016 more: line subcommand of the native hook binary
 export const RUN_WRAPPER_AGENT = "claude-code"; // D-M3-X1-3: case B deny + rewrite is the Claude Code mechanism (ADR-0016 Q3)
 export const RUN_SESSION_PREFIX = "mcp:"; // §4 step 5, 00 A8: no MCP _meta, + a process-local id
 // D-CR2-SID-1: the env var a host sets in the MCP server process to the session id its hooks receive.
@@ -441,8 +442,6 @@ export const RECALL_KEY = "recall"; // (B) onceKey of the recall hint (the seen 
 // §4.3 step 3 text; {prefix} is row.toolNamePrefix so it names the platform tool (GP6/hint-names-platform-tool, D-M3-H2-2).
 export const RESUME_HINT = "This session may have run before. Call {prefix}ctx_resume for a summary of what happened.";
 export const SUBAGENT_SOURCE_PREFIX = "subagent:"; // §4.6 step 5 source label: + canonical name + ":" + turn
-export const RUN_WRAPPER_FILE = "run.mjs"; // §4.5 step 3 case B, D-M3-arch-3: next to hook.mjs
-export const RUN_WRAPPER_NODE = "node"; // case B wrapper command head
 // ADR-0016 case B deny reason (drafts.md deny-subagent-run, D-M3-F-7): the subagent has Bash and no ctx tools,
 // so the reason names only the run.mjs line the encoder puts above it, never a ctx_* tool.
 export const SUBAGENT_RUN_DENY = "context-mode: This command sends its body into the conversation.\nRun the command on the line above with Bash instead. It runs the same command in the same folder, indexes the full output and prints only the part that matches your intent, with the same exit code.";
