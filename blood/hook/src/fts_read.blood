@@ -201,7 +201,7 @@ fn fr_utf16_lt(a: str, b: str) -> bool {
     ua.len() < ub.len()
 }
 
-fn fr_js_lower(s: str) -> str {
+pub fn fr_js_lower(s: str) -> str {
     let fixed = std.text.replace(s, "İ", "i\u{0307}")
     std.text.lower(fixed)
 }

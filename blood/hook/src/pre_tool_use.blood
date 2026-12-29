@@ -26,7 +26,7 @@ fn ptu_has(c: std.json.Cursor, key: str) -> bool {
     pt_jc_has(c, key)
 }
 
-fn ptu_str_field(c: std.json.Cursor, key: str) -> Option<str> {
+pub fn ptu_str_field(c: std.json.Cursor, key: str) -> Option<str> {
     match pt_jc_field(c, key) {
         .Some(v) => if pt_jc_is_str(v) {
             match pt_jc_as_str(v) {
@@ -40,7 +40,7 @@ fn ptu_str_field(c: std.json.Cursor, key: str) -> Option<str> {
     }
 }
 
-fn ptu_str_array_field(c: std.json.Cursor, key: str) -> Option<Vec<str>> {
+pub fn ptu_str_array_field(c: std.json.Cursor, key: str) -> Option<Vec<str>> {
     let v = match pt_jc_field(c, key) {
         .Some(v) => v,
         .None => return Option.None,
@@ -127,14 +127,14 @@ fn ptu_js_string_depth(c: std.json.Cursor, depth: u64) -> str {
 }
 
 /// String(c[key] ?? ""): missing and null are "", everything else JS String.
-fn ptu_field_js(c: std.json.Cursor, key: str) -> str {
+pub fn ptu_field_js(c: std.json.Cursor, key: str) -> str {
     match pt_jc_field(c, key) {
         .None => "",
         .Some(v) => if pt_jc_is_null(v) { "" } else { ptu_js_string(v) },
     }
 }
 
-fn ptu_input_object(root: std.json.Cursor, key: str) -> PInput {
+pub fn ptu_input_object(root: std.json.Cursor, key: str) -> PInput {
     let b = std.bytes.of_str("{}")
     let c = std.json.Cursor.new(b.view_of())
     match pt_jc_field(root, key) {
@@ -143,7 +143,7 @@ fn ptu_input_object(root: std.json.Cursor, key: str) -> PInput {
     }
 }
 
-fn ptu_input_claude(root: std.json.Cursor, key: str) -> PInput {
+pub fn ptu_input_claude(root: std.json.Cursor, key: str) -> PInput {
     let b = std.bytes.of_str("{}")
     let c = std.json.Cursor.new(b.view_of())
     match pt_jc_field(root, key) {
@@ -152,7 +152,7 @@ fn ptu_input_claude(root: std.json.Cursor, key: str) -> PInput {
     }
 }
 
-fn ptu_json_object_bytes(s: str) -> Option<Vec<u8>> {
+pub fn ptu_json_object_bytes(s: str) -> Option<Vec<u8>> {
     let sb = std.bytes.of_str(s)
     let c = std.json.Cursor.new(sb.view_of())
     let ok = try {
@@ -165,7 +165,7 @@ fn ptu_json_object_bytes(s: str) -> Option<Vec<u8>> {
     if ok { Option.Some(move sb) } else { Option.None }
 }
 
-fn ptu_apply_view_range(input: std.json.Cursor, raw: PInput) -> PInput needs { std.sys.Fs } {
+pub fn ptu_apply_view_range(input: std.json.Cursor, raw: PInput) -> PInput needs { std.sys.Fs } {
     let out = raw.clone()
     match pt_jc_field(input, "view_range") {
         .Some(vr) => if pt_jc_is_arr(vr) {
@@ -193,7 +193,7 @@ fn ptu_apply_view_range(input: std.json.Cursor, raw: PInput) -> PInput needs { s
     out
 }
 
-fn ptu_copilot_event(root: std.json.Cursor) -> Option<str> {
+pub fn ptu_copilot_event(root: std.json.Cursor) -> Option<str> {
     if ptu_has(root, "hookEventName") {
         match ptu_str_field(root, "hookEventName") {
             .Some(v) => return Option.Some(v),
@@ -299,7 +299,7 @@ fn ptu_supported(agent: str) -> bool {
     false
 }
 
-fn ptu_canonical_claude(name: str, own_prefix: str) -> str {
+pub fn ptu_canonical_claude(name: str, own_prefix: str) -> str {
     if name.starts_with(own_prefix) {
         return pt_str_slice(name, own_prefix.len(), name.len())
     }
@@ -345,7 +345,7 @@ fn ptu_decode_claude_shape(agent: str, root: std.json.Cursor, own_prefix: str, i
     .Ok(PEvent { agent: agent.clone(), cwd, tool_name, canonical, input, agent_id, agent_type, agent_tools: Option.None })
 }
 
-fn ptu_gemini_canonical(name: str, root: std.json.Cursor) -> str needs { std.sys.Fs } {
+pub fn ptu_gemini_canonical(name: str, root: std.json.Cursor) -> str needs { std.sys.Fs } {
     if name.starts_with("mcp_context-mode_") {
         return pt_str_slice(name, "mcp_context-mode_".len(), name.len())
     }
@@ -407,7 +407,7 @@ fn ptu_ci_at(text: str, at: u64, needle: str) -> bool {
     }
     true
 }
-fn ptu_first_url(prompt: str) -> Option<str> {
+pub fn ptu_first_url(prompt: str) -> Option<str> {
     let words: Vec<str> = []
     let word = std.bytes.Bytes.new()
     let i: u64 = 0
@@ -454,7 +454,7 @@ fn ptu_first_url(prompt: str) -> Option<str> {
     Option.None
 }
 
-fn ptu_gemini_input(root: std.json.Cursor, name: str) -> PInput needs { std.sys.Fs } {
+pub fn ptu_gemini_input(root: std.json.Cursor, name: str) -> PInput needs { std.sys.Fs } {
     if name != "web_fetch" {
         return ptu_input_object(root, "tool_input")
     }
@@ -482,7 +482,7 @@ fn ptu_gemini_input(root: std.json.Cursor, name: str) -> PInput needs { std.sys.
     raw
 }
 
-fn ptu_read_args_with_view(root: std.json.Cursor, name: str, args_key: str, apply_view: bool) -> PInput needs { std.sys.Fs } {
+pub fn ptu_read_args_with_view(root: std.json.Cursor, name: str, args_key: str, apply_view: bool) -> PInput needs { std.sys.Fs } {
     let b = std.bytes.of_str("{}")
     let empty = std.json.Cursor.new(b.view_of())
     match pt_jc_field(root, args_key) {
@@ -510,7 +510,7 @@ fn ptu_read_args_with_view(root: std.json.Cursor, name: str, args_key: str, appl
     }
 }
 
-fn ptu_vscode_canonical(name: str) -> str {
+pub fn ptu_vscode_canonical(name: str) -> str {
     if name.starts_with("mcp_context-mode_") {
         return pt_str_slice(name, "mcp_context-mode_".len(), name.len())
     }
@@ -540,7 +540,7 @@ fn ptu_vscode_canonical(name: str) -> str {
     name.clone()
 }
 
-fn ptu_vscode_apply(input: std.json.Cursor, name: str, canonical: str, raw: PInput) -> PInput needs { std.sys.Fs } {
+pub fn ptu_vscode_apply(input: std.json.Cursor, name: str, canonical: str, raw: PInput) -> PInput needs { std.sys.Fs } {
     let out = raw.clone()
     if canonical == "Read" && (name == "read_file" || name == "view") {
         if name == "read_file" {
@@ -623,7 +623,7 @@ fn ptu_str_field_of(c: std.json.Cursor) -> Option<str> {
     }
 }
 
-fn ptu_vscode_args(root: std.json.Cursor, name: str, canonical: str, args_key: str) -> PInput needs { std.sys.Fs } {
+pub fn ptu_vscode_args(root: std.json.Cursor, name: str, canonical: str, args_key: str) -> PInput needs { std.sys.Fs } {
     let b = std.bytes.of_str("{}")
     let empty = std.json.Cursor.new(b.view_of())
     match pt_jc_field(root, args_key) {
@@ -651,7 +651,7 @@ fn ptu_vscode_args(root: std.json.Cursor, name: str, canonical: str, args_key: s
     }
 }
 
-fn ptu_kiro_canonical(name: str) -> str {
+pub fn ptu_kiro_canonical(name: str) -> str {
     if name.starts_with("mcp_context_mode_") {
         return pt_str_slice(name, "mcp_context_mode_".len(), name.len())
     }
@@ -678,7 +678,7 @@ fn ptu_kiro_canonical(name: str) -> str {
     name.clone()
 }
 
-fn ptu_canonical_pi_tool(name: str) -> str {
+pub fn ptu_canonical_pi_tool(name: str) -> str {
     if name == "bash" { return "Bash".clone() }
     if name == "read" { return "Read".clone() }
     if name == "edit" { return "Edit".clone() }
@@ -687,7 +687,7 @@ fn ptu_canonical_pi_tool(name: str) -> str {
     name.clone()
 }
 
-fn ptu_canonical_opencode_tool(name: str) -> str {
+pub fn ptu_canonical_opencode_tool(name: str) -> str {
     let own = "context-mode_"
     let base = if name.starts_with(own) {
         pt_str_slice(name.clone(), own.len(), name.len())
@@ -892,7 +892,7 @@ fn ptu_is_shell(agent: str, tool_name: str, canonical: str) -> bool {
     canonical == "Bash" || ptu_native_shell_has(agent, tool_name)
 }
 
-fn ptu_has_replace(agent: str) -> bool {
+pub fn ptu_has_replace(agent: str) -> bool {
     agent == "claude-code" || agent == "gemini" || agent == "copilot-cli" || agent == "pi" || agent == "opencode" || agent == "omp"
 }
 
