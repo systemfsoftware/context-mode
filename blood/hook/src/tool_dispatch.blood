@@ -4,7 +4,7 @@ namespace context_mode_hook
 // and one line in tool_dispatch_owns.
 
 pub fn tool_dispatch_owns(name: str) -> bool {
-    name == "ctx_index" || name == "ctx_search" || name == "ctx_stats" || name == "ctx_purge" || name == "ctx_execute" || name == "ctx_resume" || name == "ctx_batch"
+    name == "ctx_index" || name == "ctx_search" || name == "ctx_stats" || name == "ctx_purge" || name == "ctx_execute" || name == "ctx_resume" || name == "ctx_batch" || name == "ctx_doctor" || name == "ctx_upgrade"
 }
 
 pub fn tool_dispatch_async(name: str) -> bool {
@@ -85,7 +85,7 @@ pub fn tool_dispatch_run(
     session_id: str,
     node: str,
     store: u64
-) -> IndexReply needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ShimSafe } {
+) -> IndexReply needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.os.Libc, ShimSafe, ProcHost } {
     if tool_name == "ctx_index" {
         return idx_ctx_index_content(params_raw, agent, server_id, project_res, session_id, node, store)
     }
@@ -100,6 +100,46 @@ pub fn tool_dispatch_run(
     }
     if tool_name == "ctx_resume" {
         return ctx_resume_dispatch(params_raw, agent, project_res, session_id, store)
+    }
+    if tool_name == "ctx_doctor" || tool_name == "ctx_upgrade" {
+        let reply = setup_hosts_tool_run(tool_name.clone(), params_raw.clone(), agent, project_res.clone())
+        // Uninstall that stopped this server deletes its project data; no journal row may recreate it.
+        if tool_name == "ctx_upgrade" && reply.text.contains("stopped after this reply".clone()) {
+            return reply
+        }
+        if store != 0u64 && project_res.ok {
+            let project = project_res.project.clone()
+            let meta_raw = idx_meta_raw_of(params_raw.clone())
+            let turn = meta_turn(meta_raw.clone())
+            let call_id = meta_call_id(meta_raw, agent.clone())
+            let row = JournalRow {
+                session_id: session_id.clone(),
+                worktree: project.worktree.clone(),
+                agent: project.agent.clone(),
+                kind: if reply.is_error { "toolerr".clone() } else { "cmd".clone() },
+                tool: tool_name.clone(),
+                key: .None,
+                path: .None,
+                ok: if reply.is_error { 0i64 } else { 1i64 },
+                bytes: reply.sandbox_bytes,
+                body: reply.text.clone(),
+                turn,
+                sandbox_bytes: reply.sandbox_bytes,
+                returned_bytes: idx_utf8_len(reply.text.clone()),
+                created_ms: idx_now_ms(),
+                call_id,
+            }
+            match store_append_call(store, row) {
+                .Ok(_) => {}
+                .Err(e) => {
+                    if tool_name == "ctx_doctor" {
+                        return IndexReply { text: "${reply.text}\nJournal row for this call skipped: ${idx_store_error_line(e)}".clone(), is_error: false, sandbox_bytes: 0i64, outside_root: false }
+                    }
+                    return IndexReply { text: idx_store_error_line(e), is_error: true, sandbox_bytes: 0i64, outside_root: false }
+                },
+            }
+        }
+        return reply
     }
     IndexReply { text: "Unknown tool. Fix: run ctx_doctor.".clone(), is_error: true, sandbox_bytes: 0i64, outside_root: false }
 }

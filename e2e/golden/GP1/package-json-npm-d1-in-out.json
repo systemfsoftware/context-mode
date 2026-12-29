@@ -47,13 +47,11 @@
       "gemini-extension.json",
       "helper.mjs",
       "hook",
-      "hook.mjs",
       "hooks",
       "omp",
       "opencode",
       "pi",
       "qwen-extension.json",
-      "server.mjs",
       "skills"
     ],
     "homepage": "https://github.com/mksglu/context-mode#readme",

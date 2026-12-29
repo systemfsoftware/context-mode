@@ -67,25 +67,12 @@ pub fn forward(args: Args, bytes: [u8], raw: Option<std.json.Cursor>) -> u8
         },
         .None => {},
     }
-    let hook_path = match hook_beside_binary() {
-        .Some(p) => p,
-        .None => return fail_forward(args.agent, raw, "cannot locate hook.mjs beside the hook binary"),
-    }
-    if !is_file(hook_path) {
-        return fail_forward(args.agent, raw, "hook.mjs is missing at ${hook_path}")
-    }
-    let spec = std.bytes.Bytes.new()
-    spec.push_str(args.node)
-    spec.push_byte(0u8)
-    spec.push_str(hook_path)
-    spec.push_byte(0u8)
-    for arg in args.forward {
-        spec.push_str(arg)
-        spec.push_byte(0u8)
-    }
-    let rc = Shim.exec(spec.view_of(), bytes)
-    if rc < 0 {
-        return fail_forward(args.agent, raw, "cannot run ${args.node}: ${error_message(rc)}")
-    }
-    0u8
+    // Every hook event the product answers is handled in the binary. An event it does not know stays
+    // a silent allow, which is the old program's default for a non-tool event.
+    let _ = args
+    let _ = bytes
+    let ans = allow_answer()
+    let code = ans.exit_code
+    emit_answer(ans)
+    code
 }

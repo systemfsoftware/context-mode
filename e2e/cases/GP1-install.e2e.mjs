@@ -2,8 +2,8 @@
 // Merged from GP1-absolute-node-path, GP1-install-docs, GP1-install, GP1-opencode-clientinfo, GP1-release-tree and GP1-uninstall.
 // Plain blocks, not describe: e2e/cases/run.mjs counts every pass event, and a describe adds one. Names unchanged.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { readFileSync, readdirSync, existsSync, mkdtempSync, copyFileSync, rmSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { readFileSync, readdirSync, existsSync, mkdtempSync, copyFileSync, rmSync, mkdirSync, statSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -242,36 +242,58 @@ function hookProgram(command) {
 
   // #890 — built bundles must carry no `with { type: "json" }` / `assert { type: "json" }`
   // import attribute (some runtimes this plugin targets do not support them).
+  const allJsFiles = (dir) => readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const p = path.join(dir, entry.name);
+    return entry.isDirectory() ? allJsFiles(p) : /\.(m?js)$/.test(entry.name) ? [p] : [];
+  });
+  const assertNativeHook = () => {
+    assert.equal(existsSync(HOOK_BUNDLE), false, "hook.mjs is retired and must not ship");
+    assert.equal(existsSync(SERVER_BUNDLE), false, "server.mjs is retired and must not ship");
+    const bin = path.join(RELEASE_OUT, "hook");
+    assert.ok(existsSync(bin), "the native hook binary must ship");
+    const magic = readFileSync(bin).subarray(0, 4);
+    const elf = magic[0] === 0x7f && magic[1] === 0x45 && magic[2] === 0x4c && magic[3] === 0x46;
+    const mach = magic.readUInt32BE(0) === 0xfeedface || magic.readUInt32BE(0) === 0xfeedfacf || magic.readUInt32BE(0) === 0xcffaedfe;
+    assert.ok(elf || mach, "the hook binary must have a native header, not a #! line");
+  };
+
   test("[M0] GP1/bundle-no-import-attributes", () => {
-    const bundles = ["server.mjs", "hook.mjs", "helper.mjs"].map((f) => path.join(RELEASE_OUT, f));
+    assert.ok(existsSync(RELEASE_OUT), `release-out not found (run build/build.mjs first)`);
+    const bundles = allJsFiles(RELEASE_OUT);
+    assert.ok(bundles.length > 0, "no JavaScript bundles shipped");
     let matchCount = 0;
     for (const bundlePath of bundles) {
-      assert.ok(existsSync(bundlePath), `bundle not found: ${bundlePath} (run build/build.mjs first)`);
       const src = readFileSync(bundlePath, "utf8");
       const matches = src.match(/\bimport\s[^;]*\b(with|assert)\s*\{\s*type\s*:\s*["']json["']\s*\}/g);
       if (matches) matchCount += matches.length;
     }
+    assertNativeHook();
     assert.deepStrictEqual(normalize({ matchCount }), loadGolden("bundle-no-import-attributes"));
   });
 
-  // #1201 — copy hook.mjs alone to a bare temp dir, load it, expect no ERR_MODULE_NOT_FOUND:
-  // proves the adapter bundle resolves only via static imports esbuild already inlined.
-  test("[M0] GP1/adapter-bundle-static-imports", async () => {
-    assert.ok(existsSync(HOOK_BUNDLE), `bundle not found: ${HOOK_BUNDLE} (run build/build.mjs first)`);
+  // #1201 — when hook.mjs is retired, the native binary alone in an empty folder answers a real hook
+  // payload with LD_LIBRARY_PATH unset and links only base system libraries.
+  test("[M0] GP1/adapter-bundle-static-imports", () => {
+    const bin = path.join(RELEASE_OUT, "hook");
+    assert.ok(existsSync(bin), `binary not found: ${bin} (run build/build.mjs first)`);
     const tmpDir = mkdtempSync(path.join(tmpdir(), "cm-v2-hook-bundle-"));
-    const dest = path.join(tmpDir, "hook.mjs");
-    copyFileSync(HOOK_BUNDLE, dest);
-
-    let errorModuleNotFound = false;
-    try {
-      await import(pathToFileURL(dest).href);
-    } catch (err) {
-      if (err && err.code === "ERR_MODULE_NOT_FOUND") {
-        errorModuleNotFound = true;
-      } else {
-        throw err;
+    const dest = path.join(tmpDir, "hook");
+    copyFileSync(bin, dest);
+    chmodSync(dest, 0o755);
+    const env = { PATH: process.env.PATH, HOME: tmpDir, USERPROFILE: tmpDir, CLAUDE_PROJECT_DIR: tmpDir };
+    const payload = { session_id: "gp1-static", cwd: tmpDir, hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "ls" }, tool_use_id: "toolu_gp1_static" };
+    const r = spawnSync(dest, ["--agent", "claude-code"], { input: JSON.stringify(payload), cwd: tmpDir, env, encoding: "utf8", timeout: 20000 });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, "");
+    if (process.platform === "linux") {
+      const dynamic = execFileSync("readelf", ["-d", dest], { encoding: "utf8" });
+      const needed = dynamic.split("\n").filter((l) => l.includes("(NEEDED)")).map((l) => /\[([^\]]+)\]/.exec(l)?.[1] ?? l);
+      assert.ok(needed.length > 0, "binary needs at least the C library");
+      for (const lib of needed) {
+        assert.ok(["libm.so.6", "libc.so.6", "libgcc_s.so.1", "libdl.so.2", "libpthread.so.0", "librt.so.1"].includes(lib), `binary links a non-base library: ${lib}`);
       }
     }
+    const errorModuleNotFound = r.error?.code === "ENOENT";
     assert.deepStrictEqual(normalize({ errorModuleNotFound }), loadGolden("adapter-bundle-static-imports"));
   });
 
@@ -613,7 +635,7 @@ function hookProgram(command) {
       const digest = createHash("sha256").update(readFileSync(abs)).digest("hex");
       assert.equal(sums.get(f), digest, `${f} SHA256SUMS digest does not match the file`);
     }
-    for (const retired of ["run.mjs", "search.mjs"]) {
+    for (const retired of ["run.mjs", "search.mjs", "server.mjs", "hook.mjs"]) {
       assert.equal(existsSync(path.join(OUT, retired)), false, `${retired} is retired and must not ship`);
       assert.equal(sums.has(retired), false, `${retired} is retired and must not be in SHA256SUMS`);
     }
@@ -639,14 +661,27 @@ function hookProgram(command) {
   // esbuild `__require` shim throws `Dynamic require of "node:..." is not supported` at run time under Node ESM.
   // A bare `require("node:...")` is allowed only inside a string literal (the detached-child CJS source), which
   // is spawned as its own CJS process and never loaded as part of the bundle.
-  const BUNDLES = ["hook.mjs", "helper.mjs", "server.mjs", "pi/index.js", "opencode/plugin.js"];
-  const jsFiles = (dir) => readdirSync(path.join(OUT, dir)).filter((f) => /\.(m?js)$/.test(f)).map((f) => (dir === "" ? f : dir + "/" + f));
+  const allShippedJs = (dir) => readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const p = path.join(dir, entry.name);
+    return entry.isDirectory() ? allShippedJs(p) : /\.(m?js)$/.test(entry.name) ? [p] : [];
+  });
+  const assertNativeShip = () => {
+    for (const retired of ["server.mjs", "hook.mjs"]) assert.equal(existsSync(path.join(OUT, retired)), false, `${retired} is retired and must not ship`);
+    const bin = path.join(OUT, "hook");
+    assert.ok(existsSync(bin), "the native hook binary must ship");
+    const magic = readFileSync(bin).subarray(0, 4);
+    const elf = magic[0] === 0x7f && magic[1] === 0x45 && magic[2] === 0x4c && magic[3] === 0x46;
+    const mach = magic.readUInt32BE(0) === 0xfeedface || magic.readUInt32BE(0) === 0xfeedfacf || magic.readUInt32BE(0) === 0xcffaedfe;
+    assert.ok(elf || mach, "the hook binary must have a native header, not a #! line");
+  };
 
   test("[M7] GP1/no-dynamic-require: no bundle holds an esbuild __require shim, and a bare require(\"node:...\") sits only inside a string literal (#511)", () => {
     assert.ok(existsSync(path.join(OUT, "SHA256SUMS")), "release-out missing (run build/build.mjs first)");
-    const files = new Set([...BUNDLES, ...jsFiles("hooks"), ...jsFiles("pi"), ...jsFiles("opencode")]);
+    const files = allShippedJs(OUT);
+    assert.ok(files.length > 0, "no JavaScript files shipped");
+    assertNativeShip();
     for (const f of files) {
-      const src = readFileSync(path.join(OUT, f), "utf8");
+      const src = readFileSync(f, "utf8");
       assert.ok(!/\b__require\b/.test(src), `${f}: esbuild __require shim`);
       assert.ok(!src.includes("Dynamic require of"), `${f}: Dynamic require shim text`);
       for (const [i, line] of src.split("\n").entries()) {

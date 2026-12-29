@@ -414,7 +414,8 @@ fn sel_first_non_space(s: str) -> str {
     while i < s.len() {
         let c = s.byte(i)
         if c != ' ' && c != '\n' && c != '\r' && c != '\t' {
-            return s[i..i + 1u64].clone()
+            if c == '[' { return "[".clone() }
+            return "other".clone()
         }
         i += 1u64
     }

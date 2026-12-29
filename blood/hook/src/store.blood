@@ -829,7 +829,7 @@ fn owner_unlink(path: str) needs { ShimSafe } {
     let _ = ShimSafe.unlink(b.view_of())
 }
 
-fn store_list_live_owners(config_dir: str, project_key: str) -> Vec<str> needs { std.sys.Fs, ShimSafe } {
+pub fn store_list_live_owners(config_dir: str, project_key: str) -> Vec<str> needs { std.sys.Fs, ShimSafe } {
     let out: Vec<str> = []
     let dir = std.path.join(std.path.join(std.path.join(config_dir.clone(), "projects"), project_key.clone()), "owners")
     let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { std.sys.Fs.list(dir.clone())? }
