@@ -25,7 +25,6 @@ export interface RegisteredTool<I> {
 
 // impl/11 §1 steps 4-5.
 const READ_ONLY: ReadonlySet<ToolName> = new Set<ToolName>(["ctx_search", "ctx_resume"]);
-const ALWAYS_LOAD: ReadonlySet<ToolName> = new Set<ToolName>(["ctx_execute"]);
 
 type BuiltToolName = Exclude<ToolName, "ctx_index" | "ctx_search" | "ctx_stats" | "ctx_purge" | "ctx_execute">;
 interface BuiltTool {
@@ -46,7 +45,7 @@ function define(name: BuiltToolName): RegisteredTool<unknown> {
     description: TOOL_DESCRIPTIONS[name],
     schema: built.schema as z.ZodType<unknown>,
     readOnly: READ_ONLY.has(name),
-    alwaysLoad: ALWAYS_LOAD.has(name),
+    alwaysLoad: false,
     handler: built.handler as (i: unknown, c: ToolContext) => Promise<ToolReply>,
   };
 }
