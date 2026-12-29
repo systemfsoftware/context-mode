@@ -40,7 +40,7 @@ Owner column = module id (§2).
 | `src/core/sandbox/fetch.ts` | `safeFetch()` proxy + SSRF per hop | sandbox |
 | `src/core/tools/registry.ts` | `TOOLS` array, fixed order of 9 | server |
 | `blood/hook/src/execute.blood` | `ctx_execute` | tools-exec |
-| `src/core/tools/batch.ts` | `ctx_batch` | tools-exec |
+| `blood/hook/src/batch.blood` | `ctx_batch` | tools-exec |
 | `blood/hook/src/run.blood` | subagent case-B `hook run` and `hook search` commands | tools-exec |
 | `src/core/tools/index.ts` | `ctx_index` (path, content, url) | tools-index |
 | `src/core/tools/search.ts` | `ctx_search` | tools-index |

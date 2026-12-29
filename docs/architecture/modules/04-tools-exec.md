@@ -80,7 +80,7 @@ This text is frozen (ADR-0005, PR1–PR12 lint); do not fix the "default 120000"
 
 **E2E proof:** GP4 (`e2e/cases/GP4-*.e2e.mjs`), rows: exit class, output-cut code-point safety, process-tree kill (`#1182 #1093 #1121 #1176 #903 #925 #1117 #951 #1068 #1286 #1209 #1218 #1135`), plus `https://github.com/mksglu/context-mode/blob/274600e2ffab843e89c1dfa09b0d649e650c962f/tickets/spikes-r5/S-TIMEOUT.md` live timing. ADR-0017 `covers`: `blood/hook/src/execute.blood`.
 
-## 3. `src/core/tools/batch.ts` — `ctx_batch`
+## 3. `blood/hook/src/batch.blood` — `ctx_batch`
 
 ### 3.1 Schema
 
@@ -116,7 +116,7 @@ export type BatchInput = z.infer<typeof BatchInput>;
 10. Apply `capBytes(text, OUTPUT_CAP)` as the final cut. `sandboxBytes` = sum of every command's `fullBytes`.
 11. Any per-command `TIMEOUT`/error text is inlined into that command's block in place of its output, not surfaced as the whole call's `isError` — only a schema-validation failure (step 1) sets the call-level `isError: true`.
 
-**E2E proof:** GP4 batch rows share the GP4 case file (`e2e/cases/GP4-*.e2e.mjs`); no separate GPn id exists for `ctx_batch` in TECH-SPEC §6.2 — it is covered under GP4's `ctx_execute` row set since the schema and kill/cap mechanics are shared (Assumption A17). ADR-0017 `covers`: `src/core/tools/batch.ts`.
+**E2E proof:** GP4 batch rows share the GP4 case file (`e2e/cases/GP4-*.e2e.mjs`); no separate GPn id exists for `ctx_batch` in TECH-SPEC §6.2 — it is covered under GP4's `ctx_execute` row set since the schema and kill/cap mechanics are shared (Assumption A17). ADR-0017 `covers`: `blood/hook/src/batch.blood`.
 
 ## 4. `blood/hook/src/run.blood` — subagent case-B `hook run` and `hook search` commands
 
