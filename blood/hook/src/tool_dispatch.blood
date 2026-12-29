@@ -155,9 +155,8 @@ pub fn tool_dispatch_cancel_job(mut job: ToolJob) -> () needs { Sqlite, std.sys.
             tool_dispatch_abort_job(move placeholder)
         },
         .Batch(j) => {
-            let mut_bj = j
-            batch_cancel(mut mut_bj)
-            let placeholder = std.mem.replace(mut job, ToolJob.Batch(mut_bj))
+            let next_bj = batch_cancel(move j)
+            let placeholder = std.mem.replace(mut job, ToolJob.Batch(next_bj))
             tool_dispatch_abort_job(move placeholder)
         },
     }

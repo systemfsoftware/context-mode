@@ -495,8 +495,10 @@ pub fn batch_poll_moved(job: BatchJob) -> bool {
     job.poll_moved
 }
 
-pub fn batch_cancel(mut job: BatchJob) -> () {
-    job.cancel_requested = true
+pub fn batch_cancel(move job: BatchJob) -> BatchJob {
+    let mut_job = move job
+    mut_job.cancel_requested = true
+    mut_job
 }
 
 // ---------- indexing and reply ----------
@@ -524,27 +526,6 @@ fn batch_find_display(stored: Vec<BatchStored>, source_id: i64, ord: i64) -> Opt
 }
 
 fn batch_shown(chunks: Vec<IndexChunk>, heads: Vec<str>) -> Vec<str> {
-    let out: Vec<str> = []
-    let k: u64 = 0u64
-    let i: u64 = 0u64
-    while i < chunks.len() {
-        let c = chunks[i]
-        let mut_text = c.text.clone()
-        if k < heads.len() && mut_text.starts_with(heads[k].clone()) {
-            let hl = heads[k].len()
-            mut_text = mut_text[hl..mut_text.len()].clone()
-            out.push(mut_text)
-            // heads advance only once; k is local mutable per chunk sequence like the old matcher
-            // Old map uses index k in a loop; replicate with a mutable counter below.
-        } else {
-            out.push(mut_text)
-        }
-        i = i + 1u64
-    }
-    out
-}
-
-fn batch_shown2(chunks: Vec<IndexChunk>, heads: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
     let mut_k: u64 = 0u64
     let i: u64 = 0u64
@@ -650,7 +631,11 @@ fn batch_finish(move job: BatchJob) -> BatchPoll needs { Sqlite, std.sys.Fs, std
         mut_blocks.push(ran[i].block.clone())
         i = i + 1u64
     }
-    let last = ran[ran.len() - 1u64]
+    let last = if ran.len() > 0u64 {
+        ran[ran.len() - 1u64].clone()
+    } else {
+        BatchCmdOut { head: "".clone(), block: "".clone(), exit_code: .None, bytes: 0i64, has_error: false, error: "".clone() }
+    }
     let exit_line: Option<str> = match last.exit_code {
         .Some(code) => if code != 0i64 { .Some("exit ${code}") } else { .None },
         .None => .None,
@@ -664,7 +649,7 @@ fn batch_finish(move job: BatchJob) -> BatchPoll needs { Sqlite, std.sys.Fs, std
     }
     let combined = joined_blocks.into_str_lossy()
     let chunks = chunk_text(combined, "text".clone(), MAX_CHUNK_BYTES)
-    let shown = batch_shown2(chunks.clone(), mut_heads.clone())
+    let shown = batch_shown(chunks.clone(), mut_heads.clone())
     let total: i64 = 0i64
     let mut_total = total
     let ci: u64 = 0u64
