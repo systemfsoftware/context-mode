@@ -1,0 +1,349 @@
+namespace context_mode_hook
+
+// Port of src/core/tools/resume.ts (impl/06 §4, ADR-0009 §4). ctx_resume is read-only over the
+// store: one state block or one whole row by seq. The tool call appends its own journal row after
+// the reply is computed, as every own MCP call does.
+
+const RS_UNKNOWN_FIELD_LINE: str = "ctx_resume: unknown field — only session and seq are accepted."
+const RS_NO_SESSION_LINE: str = "ctx_resume: no session id — pass session or call from an active session."
+const RS_EMPTY_LINE: str = "ctx_resume: no journal rows for this session yet."
+const RS_CORRECT_CALL: str = "ctx_resume({})"
+const RS_MAX_SAFE: f64 = 9007199254740991.0f64
+const RS_CAP_UTF8: i64 = 2048i64
+const RS_MAX_CANDIDATES: i64 = 85i64
+const RS_RECALL_UNIT_CANDIDATES: i64 = 64i64
+const RS_MAX_SOURCE_ID: i64 = 9007199254740991i64
+
+struct RsIssue {
+    path: str
+    message: str
+}
+
+struct RsNumResult {
+    valid: bool
+    value: i64
+    msgs: Vec<str>
+}
+
+pub struct ResumeArgs {
+    session: Option<str>
+    seq: Option<i64>
+}
+
+pub struct ResumeArgsResult {
+    ok: bool
+    args: ResumeArgs
+    error_line: str
+}
+
+fn rs_value_type(v: std.json.Value) -> str {
+    sr_value_type(v)
+}
+
+fn rs_missing_args() -> ResumeArgs {
+    ResumeArgs { session: .None, seq: .None }
+}
+
+fn rs_num_check(v: std.json.Value) -> RsNumResult {
+    let msgs: Vec<str> = []
+    match v {
+        .Number { value: num } => {
+            let parsed: Result<f64, std.Malformed> = try { std.num.parse_f64(num.text.clone())? }
+            let x: f64 = match parsed {
+                .Ok(val) => val,
+                .Err(_) => {
+                    msgs.push("Invalid input: expected number, received number".clone())
+                    return RsNumResult { valid: false, value: 0i64, msgs }
+                }
+            }
+            if x != x || x > RS_MAX_SAFE || x < 0.0f64 - RS_MAX_SAFE {
+                if x > RS_MAX_SAFE {
+                    msgs.push("Too big: expected int to be <9007199254740991".clone())
+                } else if x < 0.0f64 - RS_MAX_SAFE {
+                    msgs.push("Too small: expected int to be >-9007199254740991".clone())
+                    msgs.push("Too small: expected number to be >0".clone())
+                } else {
+                    msgs.push("Invalid input: expected number, received number".clone())
+                }
+                return RsNumResult { valid: false, value: 0i64, msgs }
+            }
+            let xi = x.to_i64()
+            if xi.to_f64() != x {
+                msgs.push("Invalid input: expected int, received number".clone())
+                return RsNumResult { valid: false, value: 0i64, msgs }
+            }
+            if xi <= 0i64 {
+                msgs.push("Too small: expected number to be >0".clone())
+                return RsNumResult { valid: false, value: 0i64, msgs }
+            }
+            RsNumResult { valid: true, value: xi, msgs }
+        }
+        _ => {
+            msgs.push("Invalid input: expected number, received ${rs_value_type(v)}".clone())
+            RsNumResult { valid: false, value: 0i64, msgs }
+        },
+    }
+}
+
+fn rs_push_issue(mut items: Vec<RsIssue>, path: str, message: str) {
+    if items.len() < 3u64 {
+        items.push(RsIssue { path: path.clone(), message: message.clone() })
+    }
+}
+
+pub fn resume_check_arguments(args_json: str) -> ResumeArgsResult {
+    let parsed: Result<std.json.Value, std.json.Bad> = try { std.json.Value.parse(args_json.clone())? }
+    let value = match parsed {
+        .Ok(v) => v,
+        .Err(_) => {
+            return ResumeArgsResult {
+                ok: false,
+                args: rs_missing_args(),
+                error_line: "ctx_resume: arguments must be valid JSON. Correct call: ${RS_CORRECT_CALL}",
+            }
+        }
+    }
+    let is_obj = false
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    let key_pos = std.Map.new<str, i64>()
+    match value {
+        .Object { keys: k, values: v } => {
+            is_obj = true
+            let i: u64 = 0u64
+            while i < k.len() && i < v.len() {
+                let name = k[i].clone()
+                match key_pos.lookup(name.clone()) {
+                    .Some(at) => {
+                        values[at.to_u64()] = v[i].clone()
+                    },
+                    .None => {
+                        key_pos.insert(name.clone(), keys.len().to_i64())
+                        keys.push(name)
+                        values.push(v[i].clone())
+                    },
+                }
+                i += 1u64
+            }
+        }
+        _ => {}
+    }
+    if !is_obj {
+        return ResumeArgsResult {
+            ok: false,
+            args: rs_missing_args(),
+            error_line: "ctx_resume: Invalid input: expected object, received ${rs_value_type(value)}. Correct call: ${RS_CORRECT_CALL}",
+        }
+    }
+    let items: Vec<RsIssue> = []
+    let session_at: i64 = 0i64 - 1i64
+    let seq_at: i64 = 0i64 - 1i64
+    let first_unknown: Option<str> = .None
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let k = keys[ki]
+        if k == "session" { session_at = ki.to_i64() }
+        else if k == "seq" { seq_at = ki.to_i64() }
+        else if !(k == "session" || k == "seq") {
+            match first_unknown {
+                .Some(_) => {}
+                .None => first_unknown = .Some(k.clone()),
+            }
+        }
+        ki += 1u64
+    }
+    let session: Option<str> = .None
+    if session_at >= 0i64 {
+        match values[session_at.to_u64()] {
+            .Str { value } => { session = .Some(value.clone()) },
+            _ => {
+                rs_push_issue(mut items, "session", "Invalid input: expected string, received ${rs_value_type(values[session_at.to_u64()])}")
+            },
+        }
+    }
+    let seq: Option<i64> = .None
+    if seq_at >= 0i64 {
+        let chk = rs_num_check(values[seq_at.to_u64()])
+        if !chk.valid {
+            let mi: u64 = 0u64
+            while mi < chk.msgs.len() {
+                rs_push_issue(mut items, "seq", chk.msgs[mi])
+                mi += 1u64
+            }
+        } else {
+            seq = .Some(chk.value)
+        }
+    }
+    match first_unknown {
+        .Some(_) => {
+            rs_push_issue(mut items, "", RS_UNKNOWN_FIELD_LINE.clone())
+        },
+        .None => {}
+    }
+    if items.len() == 0u64 {
+        return ResumeArgsResult { ok: true, args: ResumeArgs { session, seq }, error_line: "" }
+    }
+    let parts: Vec<str> = []
+    let pi: u64 = 0u64
+    while pi < items.len() {
+        let it = items[pi]
+        let where = if it.path == "" { "".clone() } else { "${it.path}: " }
+        let nl = std.text.replace("${where}${it.message}", "\n", " ")
+        let one = idx_strip_trailing_periods(std.text.trim(nl))
+        parts.push(one)
+        pi += 1u64
+    }
+    let sep = "; "
+    let detail = if parts.len() == 0u64 { "Invalid arguments".clone() } else { std.text.join(parts, sep) }
+    ResumeArgsResult {
+        ok: false,
+        args: rs_missing_args(),
+        error_line: "ctx_resume: ${detail}. Correct call: ${RS_CORRECT_CALL}",
+    }
+}
+
+fn rs_args_raw(params_raw: str) -> str {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    match raw_field(pc, "arguments") {
+        .Some(v) => v,
+        .None => "{}".clone(),
+    }
+}
+
+fn rs_journal_reply(
+    store: u64,
+    project: IdxProject,
+    session_id: str,
+    turn: i64,
+    call_id: Option<str>,
+    move reply: IndexReply,
+    now_ms: i64
+) -> IndexReply needs { Sqlite } {
+    let row = JournalRow {
+        session_id: session_id.clone(),
+        worktree: project.worktree.clone(),
+        agent: project.agent.clone(),
+        kind: if reply.is_error { "toolerr".clone() } else { "cmd".clone() },
+        tool: "ctx_resume".clone(),
+        key: .None,
+        path: .None,
+        ok: if reply.is_error { 0i64 } else { 1i64 },
+        bytes: reply.sandbox_bytes,
+        body: reply.text.clone(),
+        turn,
+        sandbox_bytes: reply.sandbox_bytes,
+        returned_bytes: idx_utf8_len(reply.text.clone()),
+        created_ms: now_ms,
+        call_id: call_id.clone(),
+    }
+    match store_append_call(store, row) {
+        .Ok(_) => reply,
+        .Err(e) => rs_reply(idx_store_error_line(e), true),
+    }
+}
+
+fn rs_reply(text: str, is_error: bool) -> IndexReply {
+    IndexReply { text: text.clone(), is_error, sandbox_bytes: 0i64, outside_root: false }
+}
+
+fn rs_state_extras(store: u64, session_id: str) -> Result<StateExtras, StoreError> needs { Sqlite } {
+    let raw_sources = list_session_sources(store, session_id.clone(), RS_MAX_CANDIDATES)?
+    let sources: Vec<str> = []
+    let si: u64 = 0u64
+    while si < raw_sources.len() {
+        let s = raw_sources[si]
+        sources.push("source ${source_handle(s.id)}: ${s.label} (${s.bytes} B)")
+        si += 1u64
+    }
+    let last = read_last_prompt(store, session_id.clone())?
+    let q = recall_query_text(last)
+    let raw_units = query_units(store, session_id.clone(), q, RS_RECALL_UNIT_CANDIDATES, RS_MAX_SOURCE_ID)?
+    let units: Vec<UnitCandidate> = []
+    let ui: u64 = 0u64
+    while ui < raw_units.len() {
+        let u = raw_units[ui]
+        units.push(UnitCandidate {
+            source_id: u.source_id,
+            ord: u.ord,
+            label: source_handle(u.source_id),
+            body: u.body.clone(),
+            score: u.score,
+        })
+        ui += 1u64
+    }
+    .Ok(StateExtras { sources, units })
+}
+
+fn rs_compute(store: u64, args: ResumeArgs, context_session: str) -> Result<IndexReply, StoreError> needs { Sqlite } {
+    let session_opt = args.session.clone()
+    let given: Option<str> = match session_opt {
+        .Some(s) => if js_trim(s.clone()) != "" { .Some(s.clone()) } else { .None },
+        .None => .None,
+    }
+    let sid = match given {
+        .Some(s) => s.clone(),
+        .None => context_session.clone(),
+    }
+    if sid == "" {
+        return .Ok(rs_reply(RS_NO_SESSION_LINE.clone(), true))
+    }
+    match args.seq {
+        .Some(seq) => {
+            let row_opt = read_event_by_seq(store, seq)?
+            match row_opt {
+                .None => .Ok(rs_reply("ctx_resume: no row at seq ${seq} for this session.", true)),
+                .Some(row) => if row.session_id != sid {
+                    .Ok(rs_reply("ctx_resume: no row at seq ${seq} for this session.", true))
+                } else {
+                    .Ok(rs_reply(row.body, false))
+                },
+            }
+        },
+        .None => {
+            let rows = read_state_rows(store, sid.clone())?
+            if rows.len() == 0u64 {
+                return .Ok(rs_reply(RS_EMPTY_LINE.clone(), false))
+            }
+            let newest = rows[rows.len() - 1u64]
+            let extras = rs_state_extras(store, sid.clone())?
+            let block = render_state(rows, newest.turn, .Some(extras), "")
+            if idx_utf8_len(block.clone()) > RS_CAP_UTF8 {
+                return .Ok(rs_reply("Internal error. Fix: run ctx_doctor.".clone(), true))
+            }
+            .Ok(rs_reply(block, false))
+        },
+    }
+}
+
+pub fn ctx_resume_dispatch(
+    params_raw: str,
+    agent: str,
+    project_res: IdxProjectResult,
+    session_id: str,
+    store: u64
+) -> IndexReply needs { Sqlite, std.sys.Clock, std.sys.Fs, ShimSafe } {
+    if !project_res.ok {
+        return rs_reply(project_res.error_line.clone(), true)
+    }
+    let project = project_res.project.clone()
+    let args_raw = rs_args_raw(params_raw.clone())
+    let checked = resume_check_arguments(args_raw)
+    let meta_raw = idx_meta_raw_of(params_raw.clone())
+    let turn = meta_turn(meta_raw.clone())
+    let call_id = meta_call_id(meta_raw, agent)
+    let now_ms = idx_now_ms()
+    let reply = if !checked.ok {
+        rs_reply(checked.error_line.clone(), true)
+    } else {
+        if project.db_path != "" && !pt_exists(project.db_path.clone()) {
+            rs_reply(idx_err_db_gone(), true)
+        } else {
+            match rs_compute(store, checked.args, session_id.clone()) {
+                .Ok(r) => r,
+                .Err(e) => rs_reply(idx_store_error_line(e), true),
+            }
+        }
+    }
+    rs_journal_reply(store, project, session_id, turn, call_id, move reply, now_ms)
+}

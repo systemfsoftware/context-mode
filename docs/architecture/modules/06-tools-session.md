@@ -7,7 +7,7 @@ Write code in this order, because each file is a direct dependency of the next:
 1. `src/core/compaction/candidates.ts`
 2. `src/core/compaction/score.ts`
 3. `src/core/compaction/render.ts`
-4. `src/core/tools/resume.ts`
+4. `blood/hook/src/resume.blood`
 5. `src/core/tools/stats.ts`
 6. `src/core/tools/purge.ts`
 
@@ -121,7 +121,7 @@ An array of `Candidate`, unsorted across sections, each section internally in `s
 10. Return the array.
 
 ### Errors
-This function never throws on a well-formed `db` handle. A DB-open failure is the caller's (`resume.ts`) problem, not this function's — it receives an already-open `db`.
+This function never throws on a well-formed `db` handle. A DB-open failure is the caller's (`resume.blood`) problem, not this function's — it receives an already-open `db`.
 
 ### Constants used
 `MAX_CANDIDATES`, `MAX_CANDIDATES_TOTAL`.
@@ -207,9 +207,9 @@ None — this is a pure function over already-validated input.
 
 ---
 
-## 4. `src/core/tools/resume.ts`
+## 4. `blood/hook/src/resume.blood`
 
-PRD §8 "ctx_resume", §11; ADR-0009 §0, §4. E2E: GP6 row ("`ctx_resume(seq: N)` resumes from a given pointer"); live case `covers: ["src/core/tools/resume.ts"]`.
+PRD §8 "ctx_resume", §11; ADR-0009 §0, §4. E2E: GP6 row ("`ctx_resume(seq: N)` resumes from a given pointer"); live case `covers: ["blood/hook/src/resume.blood"]`.
 
 ### Export
 
@@ -277,7 +277,7 @@ reduction_pct  = saved / max(1, bytesProduced) * 100   // bytesReturned counted 
 ### Steps
 
 1. Open `db = openDb(project)` read-only.
-2. Resolve the current `sessionId` from request `_meta` (same resolver as `resume.ts`). No session id at all (a non-MCP session, Assumption A8) uses `"mcp:" + serverId` as the session scope key, never an empty string.
+2. Resolve the current `sessionId` from request `_meta` (same resolver as `resume.blood`). No session id at all (a non-MCP session, Assumption A8) uses `"mcp:" + serverId` as the session scope key, never an empty string.
 3. Compute three scopes, each a `SUM(bytes)` / `SUM(returnedBytes)` pair read from `cost`-kind rows:
    - `session`: `WHERE session_id = :sessionId`
    - `project`: `WHERE worktree IN (every worktree of this project)` — every sibling session DB for other worktrees of the same git-common-dir project is opened **read-only** and its `mtime` must be unchanged after the read (TECH-SPEC: "Every sibling session DB it opens is opened read-only; its `mtime` is unchanged after a stats run.").
@@ -366,7 +366,7 @@ None beyond the DB layer's own timeout constant (owned by `store`, not redefined
   - Q5 `repeatCount`: a count built in `candidates.ts` (1 or more), never read from the DB. `max(1, n)` is part of the formula, not a guard.
   - Q6 section order: A-intern-M4 Q1; the GP6 goldens assert it.
   - Q7 no rows: `ctx_resume` returns `RESUME_EMPTY_LINE` before it calls `renderState`. A compact delivery with no rows renders the wrapper with `session="" upto="0"`, no item line and an empty `more:` line. This is the defined "nothing yet" block; it names no search.
-  - Q8 `RESUME_CAP` and `STATE_BUDGET`: both 2048 (V21). `tests/contracts` asserts both values and `resume.ts` throws on a block over `RESUME_CAP`. A change to one is a change to both.
+  - Q8 `RESUME_CAP` and `STATE_BUDGET`: both 2048 (V21). `tests/contracts` asserts both values and `resume.blood` throws on a block over `RESUME_CAP`. A change to one is a change to both.
   - Q9 tie-break: a journal row has one kind, so it feeds at most one section; `seq` is unique among candidates and the `seq` tie-break is total. Concatenation order does not change the result.
   - Q10 `ctx_stats` errors: the tool has no input fields. An MCP call always sends an object, so `unrecognized_keys` is the only issue that can occur; it maps to `STATS_UNKNOWN_FIELD_LINE`.
 

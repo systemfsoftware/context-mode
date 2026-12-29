@@ -228,3 +228,12 @@ export const ctxSearch = {
     return callCtxTool("ctx_search", input, ctx, opts);
   },
 };
+
+export const ctxResume = {
+  name: "ctx_resume",
+  readOnly: true,
+  alwaysLoad: false,
+  handler(input, ctx, opts) {
+    return callCtxTool("ctx_resume", input, ctx, opts);
+  },
+};

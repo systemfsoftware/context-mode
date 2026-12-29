@@ -25,6 +25,7 @@ import { removeOwnerPid, writeOwnerPid } from "../core/store/owners.ts";
 import { z } from "zod/v4";
 import { TOOLS, checkCall, type RegisteredTool } from "../core/tools/registry.ts";
 import { handleHook } from "../core/hooks/dispatch.ts";
+import { settleDetachedWrites } from "../core/hooks/spool.ts";
 import { INSTRUCTIONS } from "../prompt/_generated.ts";
 import { isEntry } from "./is-entry.ts";
 
@@ -450,6 +451,10 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
       const agent = resolveAgent(argv, env);
       if (agent === undefined) return { stdout: "", exitCode: 0 };
       return handleHook(agent, params, env);
+    });
+    server.server.setRequestHandler("hooks/settle", { params: z.unknown(), result: z.object({}) }, async () => {
+      await settleDetachedWrites();
+      return {};
     });
     return server;
   }

@@ -47,7 +47,7 @@ Owner column = module id (§2).
 | `src/core/index/chunk.ts` | Markdown/HTML/text chunker (~1 MB write batches) | tools-index |
 | `src/core/index/walk.ts` | dir walk, nested `.gitignore`, `**` glob | tools-index |
 | `src/core/index/select.ts` | `selectChunks()` budgeted greedy, BM25 vs intent | tools-index |
-| `src/core/tools/resume.ts` | `ctx_resume` | tools-session |
+| `blood/hook/src/resume.blood` | `ctx_resume` | tools-session |
 | `src/core/tools/purge.ts` | `ctx_purge` | tools-session |
 | `src/core/tools/stats.ts` | `ctx_stats` | tools-session |
 | `src/core/compaction/candidates.ts` | candidate sections, ≤ 85 each | tools-session |

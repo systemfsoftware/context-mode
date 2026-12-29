@@ -770,6 +770,7 @@ pub fn render_state(rows: [JournalEventRow], turn: i64, extras: Option<StateExtr
     } }
     let queries: Vec<str> = []
     let seen_q = std.Set.new<str>()
+    let mut_qbytes: i64 = 0i64
     let sq: u64 = 0u64
     while sq < skip_order.len() {
         let c = mut_remaining[skipped[skip_order[sq]]]
@@ -778,7 +779,8 @@ pub fn render_state(rows: [JournalEventRow], turn: i64, extras: Option<StateExtr
                 if !seen_q.contains(q) {
                     let qbytes = quote_json(q).len().to_i64()
                     let delta = if queries.len() == 0u64 { qbytes } else { qbytes + 1i64 }
-                    if delta > budget - mut_used { break }
+                    if mut_qbytes + delta > budget - mut_used { break }
+                    mut_qbytes += delta
                     queries.push(q.clone())
                     let _ = seen_q.insert(q.clone())
                 }
