@@ -2,7 +2,7 @@
   "id": "T-CAP",
   "kind": "agent",
   "covers": [
-    "src/core/tools/execute.ts",
+    "blood/hook/src/execute.blood",
     "src/core/sandbox/",
     "src/core/index/select.ts"
   ],

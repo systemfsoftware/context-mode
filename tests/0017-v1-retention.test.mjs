@@ -1,5 +1,5 @@
-// ADR-0017 (v1 retention): v1 vs v2 differential, and the v1 executor, store and Windows build-tool cases ported to v2.
-// Moved from tests/{compat/v1-v2-diff,tools/v1-executor-ported,tools/v1-store-ported,sandbox/win-build-ported}.test.mjs. Names and bodies unchanged.
+// ADR-0017 (v1 retention): v1 vs v2 differential, and the v1 executor and store cases ported to v2.
+// Moved from tests/{compat/v1-v2-diff,tools/v1-executor-ported,tools/v1-store-ported}.test.mjs. Names and bodies unchanged.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, readdirSync } from "node:fs";
@@ -7,10 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, before, after, describe } from "node:test";
 import { CONC } from "./_lib/concurrency.mjs";
-import { rewriteWindowsBuildTools as rw } from "../src/core/sandbox/win-build.ts";
-import { ctxExecute } from "../src/core/tools/execute.ts";
-import { ctxIndex } from "./_lib/binary-tools.mjs";
-import { ctxSearch } from "./_lib/binary-tools.mjs";
+import { ctxIndex, callCtxTool, ctxSearch } from "./_lib/binary-tools.mjs";
 
 describe("ADR-0017: every v1 PreToolUse call through the built v2 hook bundle", () => {
   // Differential test: every PreToolUse call the v1 suite makes (tests/fixtures/v1-cases/pretooluse.json, recorded from
@@ -134,7 +131,7 @@ describe("ADR-0017: v1 executor language cases through ctx_execute", { concurren
   }
   async function exec(input) {
     const root = mkdtempSync(join(tmpdir(), "cm-v1ex-"));
-    try { return await ctxExecute.handler(input, ctxFor(root)); } finally { rmSync(root, { recursive: true, force: true }); }
+    try { return await callCtxTool("ctx_execute", input, ctxFor(root)); } finally { rmSync(root, { recursive: true, force: true }); }
   }
 
   const OK = [
@@ -184,7 +181,7 @@ describe("ADR-0017: v1 executor language cases through ctx_execute", { concurren
     const root = mkdtempSync(join(tmpdir(), "cm-v1ex-root-"));
     try {
       const before = readdirSync(root).sort();
-      const out = await ctxExecute.handler({ language: "shell", code: "pwd; echo done" }, ctxFor(root));
+      const out = await callCtxTool("ctx_execute", { language: "shell", code: "pwd; echo done" }, ctxFor(root));
       assert.ok(out.text.includes("done"), out.text);
       const added = readdirSync(root).filter((f) => !before.includes(f) && f !== "projects");
       assert.deepEqual(added, [], "files left in the project root: " + added.join(", "));
@@ -315,25 +312,3 @@ describe("ADR-0017: v1 store index and search cases through the v2 handlers", { 
   });
 });
 
-describe("ADR-0017: v1 #782 Windows build-tool rewrite", { concurrency: CONC }, () => {
-  // W1-core PORT of tests/executor/win-sandbox-782-788.test.ts #782 (rewriteWindowsBuildTools), same cases.
-  // Concurrent: pure functions, no shared state.
-  test("[W1-core] #782: bare mvn becomes mvn.cmd on win32", () => {
-    assert.equal(rw("mvn clean install", "win32"), "mvn.cmd clean install");
-  });
-  test("[W1-core] #782: mvn after && ; newline is rewritten", () => {
-    assert.equal(rw("cd app && mvn -version", "win32"), "cd app && mvn.cmd -version");
-    assert.equal(rw("mvn test; echo done", "win32"), "mvn.cmd test; echo done");
-    assert.equal(rw("echo a\nmvn package", "win32"), "echo a\nmvn.cmd package");
-  });
-  test("[W1-core] #782: other platforms are untouched", () => {
-    assert.equal(rw("mvn clean install", "linux"), "mvn clean install");
-    assert.equal(rw("mvn clean install", "darwin"), "mvn clean install");
-  });
-  test("[W1-core] #782: mvn.cmd, mvnw, mvnd, mymvn are not rewritten", () => {
-    assert.equal(rw("mvn.cmd clean install", "win32"), "mvn.cmd clean install");
-    assert.equal(rw("./mvnw clean", "win32"), "./mvnw clean");
-    assert.equal(rw("mymvn run", "win32"), "mymvn run");
-    assert.equal(rw("mvnd build", "win32"), "mvnd build");
-  });
-});

@@ -79,7 +79,7 @@ function projectOf(argv: string[], cwd: string): ProjectContext {
   return resolveProject(RUN_WRAPPER_AGENT, { env: { CLAUDE_PROJECT_DIR: cwd }, argv, cwd });
 }
 
-// §4 step 7: "run.mjs:" + the command's first line, at most SOURCE_LABEL_MAX_CHARS code points (as execute.ts).
+// §4 step 7: "run.mjs:" + the command's first line, at most SOURCE_LABEL_MAX_CHARS code points (as execute.blood).
 function sourceLabel(command: string): string {
   const nl = command.indexOf("\n");
   const first = nl < 0 ? command : command.slice(0, nl);

@@ -16,7 +16,7 @@ All from 00 §3.3, verbatim, no new text:
 | `FETCH_FAILED` | `Fetch failed: <code>. Fix: check the URL or proxy.` |
 | `OUTSIDE_ROOT` | `Path <p> is outside the project and the folders added to this session. Fix: use a path inside <root>, or add its folder to the session (Claude Code /add-dir, Codex --add-dir).` (D-1398-HOST-ROOTS-1) |
 
-## 2. `src/core/tools/execute.ts` — `ctx_execute`
+## 2. `blood/hook/src/execute.blood` — `ctx_execute`
 
 ### 2.1 Schema (zod)
 
@@ -78,7 +78,7 @@ This text is frozen (ADR-0005, PR1–PR12 lint); do not fix the "default 120000"
 
 **`summaryLine(exitCode, fullBytes)`:** `` `exit ${exitCode} · ${fullBytes} B` `` — first line of every reply (TECH-SPEC §8 common contract: "First line of every result is a one-line summary"). Code echo is never added unless `input.summary === true`, in which case `echoBlock(code)` = the original `code` fenced as ` ```<language>\n<code>\n``` ` (Q19: "Code echo removed, `summary` added").
 
-**E2E proof:** GP4 (`e2e/cases/GP4-*.e2e.mjs`), rows: exit class, output-cut code-point safety, process-tree kill (`#1182 #1093 #1121 #1176 #903 #925 #1117 #951 #1068 #1286 #1209 #1218 #1135`), plus `https://github.com/mksglu/context-mode/blob/274600e2ffab843e89c1dfa09b0d649e650c962f/tickets/spikes-r5/S-TIMEOUT.md` live timing. ADR-0017 `covers`: `src/core/tools/execute.ts`.
+**E2E proof:** GP4 (`e2e/cases/GP4-*.e2e.mjs`), rows: exit class, output-cut code-point safety, process-tree kill (`#1182 #1093 #1121 #1176 #903 #925 #1117 #951 #1068 #1286 #1209 #1218 #1135`), plus `https://github.com/mksglu/context-mode/blob/274600e2ffab843e89c1dfa09b0d649e650c962f/tickets/spikes-r5/S-TIMEOUT.md` live timing. ADR-0017 `covers`: `blood/hook/src/execute.blood`.
 
 ## 3. `src/core/tools/batch.ts` — `ctx_batch`
 

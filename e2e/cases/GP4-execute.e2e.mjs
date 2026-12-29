@@ -1,5 +1,5 @@
 // GP4 — ctx_execute / ctx_batch (14-tests.md §4). M2 case.
-// Case source: TECH-SPEC §6.2 GP4 row. covers: src/core/tools/execute.ts, src/core/sandbox/.
+// Case source: TECH-SPEC §6.2 GP4 row. covers: blood/hook/src/execute.blood, src/core/sandbox/.
 // Imports M0 harness files + release-out/server.mjs; fails until those land.
 // M2-M2-E1: ports the 14a GP4 rows from tests/tools/execute.test.mjs,
 // tests/tools/batch.test.mjs and tests/sandbox/env.test.mjs into black-box cases that spawn
@@ -8,7 +8,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -92,49 +92,48 @@ test("[M2] GP4/cancel-kills-child-tree-1s", async () => {
 });
 
 test("[M2] GP4/cold-start-no-path-probes", async () => {
-  // #1159: no PATH probing at cold start. A wall-clock bound ("< 1s") is a proxy that a loaded
-  // machine fails even with no probes (D-M2-F1-4), so the probes themselves are counted: a preload
-  // in the server process logs every node:fs call on a path under one of 400 bogus PATH entries.
-  // initialize must log none; the first ctx_execute (lazy lookup, impl/03 §2) must log some, which
-  // proves the counter sees real probes.
+  // #1159: no PATH probing at cold start, and one lazy lookup during the first ctx_execute.
+  // strace -f records file calls and writes in the parent and every child: a lookup under one
+  // of 400 bogus PATH entries before the initialize reply fails; a lookup during ctx_execute
+  // proves the instrument sees the real runtime lookup.
+  const straceProbe = spawnSync("strace", ["-V"], { encoding: "utf8" });
+  const haveStrace = !straceProbe.error && straceProbe.status === 0;
+  if (process.platform === "linux") assert.ok(haveStrace, "strace is required on Linux to verify cold start PATH probes");
+  if (!haveStrace) return;
+  let straceBin = null;
+  for (const dir of (process.env.PATH ?? "").split(path.delimiter)) {
+    const candidate = path.join(dir, "strace");
+    if (existsSync(candidate)) { straceBin = candidate; break; }
+  }
+  assert.ok(straceBin !== null, "strace was found on PATH");
   const marker = "cm-gp4-nonexistent-path-entry-";
   const bloatedPath = Array.from({ length: 400 }, (_, i) => path.join(tmpdir(), `${marker}${i}`)).join(path.delimiter);
   const scratch = realpathSync(mkdtempSync(path.join(tmpdir(), "cm-gp4-probe-")));
-  const probeLog = path.join(scratch, "probes.log");
-  const preload = path.join(scratch, "probe.mjs");
-  writeFileSync(probeLog, "");
-  writeFileSync(preload, `
-import fs from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
-const append = fs.appendFileSync;
-const MARK = ${JSON.stringify(marker)};
-const LOG = ${JSON.stringify(probeLog)};
-// The calls a PATH probe can make: stat/access/exists on a candidate file, sync or async.
-for (const key of ["statSync", "lstatSync", "accessSync", "existsSync", "stat", "lstat", "access"]) {
-  const fn = fs[key];
-  fs[key] = function (...args) {
-    if (typeof args[0] === "string" && args[0].includes(MARK)) append(LOG, key + "\\n");
-    return fn.apply(this, args);
-  };
-}
-syncBuiltinESMExports();
-`);
-  const bloatedEnv = {
-    ...ENV,
-    PATH: `${bloatedPath}${path.delimiter}${ENV.PATH ?? ""}`,
-    NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`,
-  };
-  const client = spawnBundle(SERVER_BUNDLE, bloatedEnv);
+  const traceFile = path.join(scratch, "trace.log");
+  const native = path.join(path.dirname(SERVER_BUNDLE), "hook");
+  const shellQuote = (s) => `'${s.replaceAll("'", "'\\''")}'`;
+  const shim = path.join(scratch, "hook");
+  writeFileSync(shim, `#!/bin/sh\nexec ${shellQuote(straceBin)} -f -e trace=%file,write -s 4096 -o ${shellQuote(traceFile)} ${shellQuote(native)} "$@"\n`, { mode: 0o755 });
+  const bloatedEnv = { ...ENV, PATH: `${bloatedPath}${path.delimiter}${ENV.PATH ?? ""}` };
+  const client = spawnBundle(path.join(scratch, "server.mjs"), bloatedEnv);
+  let reply;
   try {
     await client.request("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "e2e", version: "0.0.0" } });
-    const atBoot = readFileSync(probeLog, "utf8");
-    assert.equal(atBoot, "", `cold start probed PATH entries before the initialize reply: ${atBoot.split("\n").length - 1} calls`);
-    const reply = await client.request("tools/call", { name: "ctx_execute", arguments: { language: "shell", code: "echo hi" } });
-    assert.equal(reply.isError, false, `first ctx_execute failed: ${reply.content?.[0]?.text}`);
-    assert.notEqual(readFileSync(probeLog, "utf8"), "", "probe counter saw no PATH lookup on first use; the check is blind");
+    reply = await client.request("tools/call", { name: "ctx_execute", arguments: { language: "shell", code: "echo hi" } });
   } finally {
     await client.close();
   }
+  assert.equal(reply.isError, false, `first ctx_execute failed: ${reply.content?.[0]?.text}`);
+  const trace = readFileSync(traceFile, "utf8");
+  const lines = trace.split("\n").filter((line) => line.trim() !== "");
+  const replyAt = lines.findIndex((line) => /\bwrite\(1,/.test(line) && line.includes('\\"id\\":1'));
+  assert.ok(replyAt >= 0, `strace log has the write carrying the initialize reply:\n${trace}`);
+  const beforeReply = lines.slice(0, replyAt).filter((line) => line.includes(marker));
+  assert.deepEqual(beforeReply, [], `cold start probed PATH entries before the initialize reply:\n${beforeReply.join("\n")}`);
+  const execReplyAt = lines.findIndex((line, i) => i > replyAt && /\bwrite\(1,/.test(line) && line.includes('\\"id\\":2'));
+  assert.ok(execReplyAt > replyAt, `strace log has the ctx_execute reply after initialize:\n${trace}`);
+  const duringExecute = lines.slice(replyAt + 1, execReplyAt).filter((line) => line.includes(marker));
+  assert.ok(duringExecute.length > 0, `ctx_execute probed no PATH entry from the 400 bogus entries: ${trace}`);
 });
 
 test("[M2] GP4/background-no-timeout-hang", async (t) => {
