@@ -1,0 +1,1167 @@
+namespace context_mode_hook
+
+// ctx_batch in the native binary.
+// A call becomes a BatchJob: start() validates and prepares it, poll() runs the commands one at a
+// time and answers the queries after indexing their combined output. No helper blocks the server loop.
+
+const BATCH_OUTPUT_CAP: i64 = 16384i64
+const BATCH_TIMEOUT_MS: u64 = 600000u64
+const BATCH_INDEX_WRITE_CHUNK: i64 = 1048576i64
+const BATCH_RETENTION_BUDGET: i64 = 524288000i64
+const BATCH_SEARCH_PAGE_SIZE: i64 = 20i64
+const BATCH_ECHO_MAX_BYTES: i64 = 256i64
+const BATCH_CORRECTED_CAP: u64 = 300u64
+const BATCH_LABEL_PREFIX: str = "ctx_batch:"
+const BATCH_CANCELLED_LINE: str = "Cancelled."
+const BATCH_SHELL_INLINE_FLAG: str = "-c"
+const BATCH_EXAMPLE: str = "ctx_batch({commands:[\"git log --oneline -5\"],queries:[\"recent changes\"]})"
+
+// ---------- input shape ----------
+
+pub struct BatchInput {
+    pub commands: Vec<str>
+    pub queries: Vec<str>
+}
+
+fn batch_default_input() -> BatchInput {
+    BatchInput { commands: Vec.new<str>(), queries: Vec.new<str>() }
+}
+
+struct BatchIssue {
+    field: Option<str>
+    message: str
+    missing: bool
+}
+
+struct BatchValid {
+    ok: bool
+    line: str
+    input: BatchInput
+}
+
+fn batch_kind_word(c: std.json.Cursor) -> str {
+    match pt_jc_kind(c) {
+        .Some(k) => match k {
+            .Null => "null".clone(),
+            .Bool => "boolean".clone(),
+            .Number => "number".clone(),
+            .Str => "string".clone(),
+            .Array => "array".clone(),
+            .Object => "object".clone(),
+        },
+        .None => "undefined".clone(),
+    }
+}
+
+fn batch_known_key(k: str) -> bool {
+    k == "commands" || k == "queries"
+}
+
+fn batch_array_valid(v: std.json.Cursor) -> Option<Vec<str>> {
+    if !pt_jc_is_arr(v) {
+        return .None
+    }
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    loop {
+        match pt_jc_at(v, i) {
+            .None => break,
+            .Some(item) => match pt_jc_as_str(item) {
+                .Some(s) => if s.len() == 0u64 { return .None } else { out.push(s) },
+                .None => return .None,
+            },
+        }
+        i = i + 1u64
+    }
+    if out.len() == 0u64 { return .None }
+    .Some(out)
+}
+
+fn batch_validate_args(ac: std.json.Cursor) -> BatchValid {
+    let input = batch_default_input()
+    if !pt_jc_is_obj(ac) {
+        let line = "ctx_batch: Invalid input: expected object, received ${batch_kind_word(ac)}. Correct call: ${BATCH_EXAMPLE}"
+        return BatchValid { ok: false, line, input }
+    }
+    let issues: Vec<BatchIssue> = []
+    let commands: Vec<str> = []
+    let queries: Vec<str> = []
+
+    match pt_jc_field(ac, "commands") {
+        .None => issues.push(BatchIssue { field: .Some("commands".clone()), message: "Invalid input".clone(), missing: true }),
+        .Some(v) => {
+            if !pt_jc_is_arr(v) {
+                issues.push(BatchIssue { field: .Some("commands".clone()), message: "Invalid input: expected array, received ${batch_kind_word(v)}".clone(), missing: false })
+            } else {
+                let i: u64 = 0u64
+                loop {
+                    match pt_jc_at(v, i) {
+                        .None => break,
+                        .Some(item) => match pt_jc_as_str(item) {
+                            .Some(s) => {
+                                if s.len() == 0u64 {
+                                    issues.push(BatchIssue { field: .Some("commands.${i}".clone()), message: "Too small: expected string to have >=1 characters".clone(), missing: false })
+                                } else {
+                                    commands.push(s)
+                                }
+                            },
+                            .None => issues.push(BatchIssue { field: .Some("commands.${i}".clone()), message: "Invalid input: expected string, received ${batch_kind_word(item)}".clone(), missing: false }),
+                        },
+                    }
+                    i = i + 1u64
+                }
+                if i == 0u64 {
+                    issues.push(BatchIssue { field: .Some("commands".clone()), message: "Too small: expected array to have >=1 items".clone(), missing: false })
+                }
+            }
+        },
+    }
+
+    match pt_jc_field(ac, "queries") {
+        .None => issues.push(BatchIssue { field: .Some("queries".clone()), message: "Invalid input".clone(), missing: true }),
+        .Some(v) => {
+            if !pt_jc_is_arr(v) {
+                issues.push(BatchIssue { field: .Some("queries".clone()), message: "Invalid input: expected array, received ${batch_kind_word(v)}".clone(), missing: false })
+            } else {
+                let i: u64 = 0u64
+                loop {
+                    match pt_jc_at(v, i) {
+                        .None => break,
+                        .Some(item) => match pt_jc_as_str(item) {
+                            .Some(s) => {
+                                if s.len() == 0u64 {
+                                    issues.push(BatchIssue { field: .Some("queries.${i}".clone()), message: "Too small: expected string to have >=1 characters".clone(), missing: false })
+                                } else {
+                                    queries.push(s)
+                                }
+                            },
+                            .None => issues.push(BatchIssue { field: .Some("queries.${i}".clone()), message: "Invalid input: expected string, received ${batch_kind_word(item)}".clone(), missing: false }),
+                        },
+                    }
+                    i = i + 1u64
+                }
+                if i == 0u64 {
+                    issues.push(BatchIssue { field: .Some("queries".clone()), message: "Too small: expected array to have >=1 items".clone(), missing: false })
+                }
+            }
+        },
+    }
+
+    let keys = pt_jc_keys(ac)
+    let mut_i: u64 = 0u64
+    let mut_have_unknown = false
+    let mut_unknown = "".clone()
+    while mut_i < keys.len() {
+        let k = keys[mut_i].clone()
+        if !batch_known_key(k.clone()) && !mut_have_unknown {
+            mut_unknown = k
+            mut_have_unknown = true
+        }
+        mut_i = mut_i + 1u64
+    }
+    if mut_have_unknown {
+        issues.push(BatchIssue { field: .None, message: "Unknown field \"${mut_unknown}\". Fix: use \"queries\".".clone(), missing: false })
+    }
+
+    if issues.len() == 0u64 {
+        let ok_input = BatchInput { commands, queries }
+        return BatchValid { ok: true, line: "".clone(), input: ok_input }
+    }
+    let bad_input = BatchInput { commands, queries }
+    let line = batch_invalid_call_line(ac, issues)
+    BatchValid { ok: false, line, input: bad_input }
+}
+
+fn batch_strip_dots(s: str) -> str {
+    let mut_s = s.clone()
+    while mut_s.len() > 0u64 && mut_s.byte(mut_s.len() - 1u64) == 46u8 {
+        mut_s = mut_s[0u64..mut_s.len() - 1u64].clone()
+    }
+    mut_s
+}
+
+fn batch_unique_keys(ac: std.json.Cursor) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    let keys = pt_jc_keys(ac)
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k = keys[i].clone()
+        if !seen.contains(k.clone()) {
+            let _ = seen.insert(k.clone())
+            out.push(k)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+fn batch_json_array(items: Vec<str>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(91u8)
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str(quote_json(items[i].clone()))
+        i = i + 1u64
+    }
+    b.push_byte(93u8)
+    b.into_str_lossy()
+}
+
+fn batch_corrected_call(ac: std.json.Cursor) -> str {
+    let commands: Vec<str> = ["git log --oneline -5".clone()]
+    let queries: Vec<str> = ["recent changes".clone()]
+    let mut_commands = commands
+    let mut_queries = queries
+    let keys = batch_unique_keys(ac)
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k = keys[i].clone()
+        match pt_jc_field(ac, k.clone()) {
+            .Some(v) => {
+                if k == "commands" {
+                    match batch_array_valid(v) {
+                        .Some(vs) => mut_commands = vs,
+                        .None => {}
+                    }
+                } else if k == "queries" {
+                    match batch_array_valid(v) {
+                        .Some(vs) => mut_queries = vs,
+                        .None => {}
+                    }
+                }
+            },
+            .None => {}
+        }
+        i = i + 1u64
+    }
+    let call = "ctx_batch({commands:${batch_json_array(mut_commands)},queries:${batch_json_array(mut_queries)}})"
+    if idx_utf8_len(call.clone()).to_u64() <= BATCH_CORRECTED_CAP { call } else { BATCH_EXAMPLE.clone() }
+}
+
+fn batch_invalid_call_line(ac: std.json.Cursor, issues: Vec<BatchIssue>) -> str {
+    let mut_only = issues.len() > 0u64 && pt_jc_is_obj(ac)
+    let i: u64 = 0u64
+    while i < issues.len() {
+        if !issues[i].missing { mut_only = false }
+        i = i + 1u64
+    }
+    let b = std.bytes.Bytes.new()
+    let count = if issues.len() < 3u64 { issues.len() } else { 3u64 }
+    let k: u64 = 0u64
+    while k < count {
+        if k > 0u64 { b.push_str("; ") }
+        let where = match issues[k].field.clone() { .Some(f) => "${f}: ", .None => "" }
+        let msg = if mut_only { "missing".clone() } else { issues[k].message.clone() }
+        let spaced = std.text.replace("${where}${msg}", "\n", " ")
+        b.push_str(batch_strip_dots(spaced.trim()))
+        k = k + 1u64
+    }
+    let detail = if count == 0u64 { "Invalid arguments".clone() } else { b.into_str_lossy() }
+    let corrected = if mut_only { batch_corrected_call(ac) } else { BATCH_EXAMPLE.clone() }
+    "ctx_batch: ${detail}. Correct call: ${corrected}"
+}
+
+pub fn batch_arguments_type_error(params_raw: str) -> Option<str> {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    match pt_jc_field(pc, "arguments") {
+        .None => .None,
+        .Some(v) => if pt_jc_is_obj(v) {
+            .None
+        } else {
+            let kind = batch_kind_word(v)
+            .Some("Invalid tools/call request: [\n  {\n    \"expected\": \"record\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"params\",\n      \"arguments\"\n    ],\n    \"message\": \"Invalid input: expected record, received ${kind}\"\n  }\n]")
+        },
+    }
+}
+
+fn batch_parse_args(params_raw: str) -> str {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    match raw_field(pc, "arguments") {
+        .Some(v) => if v == "null" { "{}".clone() } else { v },
+        .None => "{}".clone(),
+    }
+}
+
+fn batch_parse_meta(params_raw: str) -> str {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    match raw_field(pc, "_meta") {
+        .Some(v) => if v == "null" { "{}".clone() } else { v },
+        .None => "{}".clone(),
+    }
+}
+
+// ---------- command outputs ----------
+
+struct BatchCmdOut {
+    head: str
+    block: str
+    exit_code: Option<i64>
+    bytes: i64
+    has_error: bool
+    error: str
+}
+
+fn batch_head(cmd: str) -> str {
+    "$ ${cmd}\n"
+}
+
+fn batch_stopped(cmd: str, error: str) -> BatchCmdOut {
+    let head = batch_head(cmd.clone())
+    BatchCmdOut {
+        head: head.clone(),
+        block: "${head}${error}",
+        exit_code: .None,
+        bytes: 0i64,
+        has_error: true,
+        error: error.clone(),
+    }
+}
+
+fn batch_timeout_line() -> str {
+    "Timed out after ${BATCH_TIMEOUT_MS} ms. Fix: pass background: true."
+}
+
+fn batch_spawn_failed(shell: str) -> str {
+    "Failed to start the process: ${shell}. Fix: check the command and PATH."
+}
+
+// ---------- job ----------
+
+pub struct BatchJob {
+    commands: Vec<str>
+    queries: Vec<str>
+    ran: Vec<BatchCmdOut>
+    next_cmd: u64
+    run: Option<Run>
+    shell: str
+    has_shell: bool
+    cwd: str
+    env: Vec<str>
+    session_id: str
+    worktree: str
+    agent: str
+    db_path: str
+    turn: i64
+    call_id: Option<str>
+    store: u64
+    can_journal: bool
+    deadline_ns: u64
+    immediate: Option<IndexReply>
+    poll_moved: bool
+    cancel_requested: bool
+    cancel_sent: bool
+    cancelled: bool
+}
+
+pub enum BatchPoll {
+    Running(BatchJob),
+    Done(IndexReply),
+}
+
+fn batch_empty_job() -> BatchJob {
+    BatchJob {
+        commands: Vec.new<str>(),
+        queries: Vec.new<str>(),
+        ran: Vec.new<BatchCmdOut>(),
+        next_cmd: 0u64,
+        run: .None,
+        shell: "".clone(),
+        has_shell: false,
+        cwd: "".clone(),
+        env: Vec.new<str>(),
+        session_id: "".clone(),
+        worktree: "".clone(),
+        agent: "".clone(),
+        db_path: "".clone(),
+        turn: 0i64,
+        call_id: .None,
+        store: 0u64,
+        can_journal: false,
+        deadline_ns: 0u64,
+        immediate: .None,
+        poll_moved: false,
+        cancel_requested: false,
+        cancel_sent: false,
+        cancelled: false,
+    }
+}
+
+fn batch_error_reply(text: str) -> IndexReply {
+    IndexReply { text: text.clone(), is_error: true, sandbox_bytes: 0i64, outside_root: false }
+}
+
+fn batch_start_error(
+    text: str,
+    project_res: IdxProjectResult,
+    session_id: str,
+    turn: i64,
+    call_id: Option<str>,
+    store: u64
+) -> BatchJob {
+    let worktree = if project_res.ok { project_res.project.worktree.clone() } else { "".clone() }
+    let agent = if project_res.ok { project_res.project.agent.clone() } else { "".clone() }
+    let db_path = if project_res.ok { project_res.project.db_path.clone() } else { "".clone() }
+    BatchJob {
+        commands: Vec.new<str>(),
+        queries: Vec.new<str>(),
+        ran: Vec.new<BatchCmdOut>(),
+        next_cmd: 0u64,
+        run: .None,
+        shell: "".clone(),
+        has_shell: false,
+        cwd: "".clone(),
+        env: Vec.new<str>(),
+        session_id: session_id.clone(),
+        worktree,
+        agent,
+        db_path,
+        turn,
+        call_id: call_id.clone(),
+        store,
+        can_journal: project_res.ok,
+        deadline_ns: 0u64,
+        immediate: .Some(batch_error_reply(text)),
+        poll_moved: false,
+        cancel_requested: false,
+        cancel_sent: false,
+        cancelled: false,
+    }
+}
+
+pub fn batch_start(
+    params_raw: str,
+    agent: str,
+    server_id: str,
+    project_res: IdxProjectResult,
+    session_id: str,
+    store: u64
+) -> BatchJob needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, ShimSafe } {
+    let _ = server_id
+    let args_raw = batch_parse_args(params_raw.clone())
+    let ab = std.bytes.of_str(args_raw)
+    let ac = std.json.Cursor.new(ab.view_of())
+    let meta_raw = batch_parse_meta(params_raw.clone())
+    let turn = meta_turn(meta_raw.clone())
+    let call_id = meta_call_id(meta_raw, agent.clone())
+    let valid = batch_validate_args(ac)
+    if !valid.ok {
+        return batch_start_error(valid.line, project_res, session_id, turn, call_id, store)
+    }
+    if !project_res.ok {
+        return batch_start_error(project_res.error_line.clone(), project_res, session_id, turn, call_id, store)
+    }
+    let project = project_res.project.clone()
+    let env = child_env([])
+    let looked = lookup_runtime("shell", env.clone())
+    let shell = match looked.found {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    let has_shell = shell.len() > 0u64
+    let deadline_ns = std.perf.now_ns() + BATCH_TIMEOUT_MS * 1_000_000u64
+    BatchJob {
+        commands: valid.input.commands,
+        queries: valid.input.queries,
+        ran: Vec.new<BatchCmdOut>(),
+        next_cmd: 0u64,
+        run: .None,
+        shell,
+        has_shell,
+        cwd: project.worktree.clone(),
+        env,
+        session_id: session_id.clone(),
+        worktree: project.worktree.clone(),
+        agent: project.agent.clone(),
+        db_path: project.db_path.clone(),
+        turn,
+        call_id,
+        store,
+        can_journal: true,
+        deadline_ns,
+        immediate: .None,
+        poll_moved: false,
+        cancel_requested: false,
+        cancel_sent: false,
+        cancelled: false,
+    }
+}
+
+pub fn batch_poll_moved(job: BatchJob) -> bool {
+    job.poll_moved
+}
+
+pub fn batch_cancel(mut job: BatchJob) -> () {
+    job.cancel_requested = true
+}
+
+// ---------- indexing and reply ----------
+
+struct BatchStored {
+    source_id: i64
+    ord: i64
+    display: str
+    raw: str
+}
+
+fn batch_key(source_id: i64, ord: i64) -> str {
+    "${source_id}:${ord}"
+}
+
+fn batch_find_display(stored: Vec<BatchStored>, source_id: i64, ord: i64) -> Option<str> {
+    let i: u64 = 0u64
+    while i < stored.len() {
+        if stored[i].source_id == source_id && stored[i].ord == ord {
+            return .Some(stored[i].display.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn batch_shown(chunks: Vec<IndexChunk>, heads: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let k: u64 = 0u64
+    let i: u64 = 0u64
+    while i < chunks.len() {
+        let c = chunks[i]
+        let mut_text = c.text.clone()
+        if k < heads.len() && mut_text.starts_with(heads[k].clone()) {
+            let hl = heads[k].len()
+            mut_text = mut_text[hl..mut_text.len()].clone()
+            out.push(mut_text)
+            // heads advance only once; k is local mutable per chunk sequence like the old matcher
+            // Old map uses index k in a loop; replicate with a mutable counter below.
+        } else {
+            out.push(mut_text)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+fn batch_shown2(chunks: Vec<IndexChunk>, heads: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let mut_k: u64 = 0u64
+    let i: u64 = 0u64
+    while i < chunks.len() {
+        let c = chunks[i]
+        let mut_text = c.text.clone()
+        if mut_k < heads.len() && mut_text.starts_with(heads[mut_k].clone()) {
+            let hl = heads[mut_k].len()
+            mut_text = mut_text[hl..mut_text.len()].clone()
+            mut_k = mut_k + 1u64
+        }
+        out.push(mut_text)
+        i = i + 1u64
+    }
+    out
+}
+
+fn batch_canonical_key(commands: Vec<str>) -> str {
+    let joined = std.bytes.Bytes.new()
+    let ci: u64 = 0u64
+    while ci < commands.len() {
+        if ci > 0u64 { joined.push_byte(10u8) }
+        joined.push_str(commands[ci].clone())
+        ci = ci + 1u64
+    }
+    let code = joined.into_str_lossy()
+    let out = std.bytes.Bytes.new()
+    let quote: u32 = 0u32
+    let mut_escaped = false
+    let mut_gap = false
+    let i: u64 = 0u64
+    while i < code.len() {
+        let d = std.text.decode_char(code.clone(), i)
+        let cp: u32 = d.c
+        if quote == 0u32 && !mut_escaped && (cp == 32u32 || (cp >= 9u32 && cp <= 13u32) || cp == 0xA0u32 || cp == 0x2028u32 || cp == 0x2029u32 || cp == 0xFEFFu32) {
+            mut_gap = out.len() > 0u64
+            i = i + d.len
+            continue
+        }
+        if mut_gap {
+            out.push_byte(32u8)
+            mut_gap = false
+        }
+        out.push_scalar(cp)
+        if mut_escaped {
+            mut_escaped = false
+        } else if cp == 92u32 && quote != 39u32 {
+            mut_escaped = true
+        } else if quote == 0u32 && (cp == 39u32 || cp == 34u32) {
+            quote = cp
+        } else if cp == quote {
+            quote = 0u32
+        }
+        i = i + d.len
+    }
+    "ctx_batch:${out.into_str_lossy()}"
+}
+
+fn batch_done_with(move job: BatchJob, reply: IndexReply) -> BatchPoll needs { std.sys.Process, std.sys.Clock, ProcHost } {
+    let BatchJob { run, .. } = move job
+    match run {
+        .Some(r) => drop_batch_run(move r),
+        .None => {}
+    }
+    BatchPoll.Done(reply.clone())
+}
+
+fn batch_finish(move job: BatchJob) -> BatchPoll needs { Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Process, ProcHost } {
+    if job.immediate is .Some(reply) {
+        let r = match job.immediate.clone() { .Some(v) => v, .None => batch_error_reply("context.db is gone and its WAL file is still in place. Fix: run ctx_doctor once; it keeps the WAL file in a dated folder and starts a new index.".clone()) }
+        if job.can_journal && job.db_path != "" && pt_exists(job.db_path.clone()) {
+            let row = JournalRow {
+                session_id: job.session_id.clone(),
+                worktree: job.worktree.clone(),
+                agent: job.agent.clone(),
+                kind: "toolerr".clone(),
+                tool: "ctx_batch".clone(),
+                key: .None,
+                path: .None,
+                ok: 0i64,
+                bytes: 0i64,
+                body: r.text.clone(),
+                turn: job.turn,
+                sandbox_bytes: 0i64,
+                returned_bytes: idx_utf8_len(r.text.clone()),
+                created_ms: idx_now_ms(),
+                call_id: job.call_id.clone(),
+                exit_code: .None,
+            }
+            let _ = store_append_call(job.store, row)
+        }
+        return batch_done_with(move job, r.clone())
+    }
+
+    let ran = job.ran.clone()
+    let heads: Vec<str> = []
+    let blocks: Vec<str> = []
+    let mut_heads = heads
+    let mut_blocks = blocks
+    let i: u64 = 0u64
+    while i < ran.len() {
+        mut_heads.push(ran[i].head.clone())
+        mut_blocks.push(ran[i].block.clone())
+        i = i + 1u64
+    }
+    let last = ran[ran.len() - 1u64]
+    let exit_line: Option<str> = match last.exit_code {
+        .Some(code) => if code != 0i64 { .Some("exit ${code}") } else { .None },
+        .None => .None,
+    }
+    let joined_blocks = std.bytes.Bytes.new()
+    let bi: u64 = 0u64
+    while bi < mut_blocks.len() {
+        if bi > 0u64 { joined_blocks.push_byte(10u8); joined_blocks.push_byte(10u8) }
+        joined_blocks.push_str(mut_blocks[bi].clone())
+        bi = bi + 1u64
+    }
+    let combined = joined_blocks.into_str_lossy()
+    let chunks = chunk_text(combined, "text".clone(), MAX_CHUNK_BYTES)
+    let shown = batch_shown2(chunks.clone(), mut_heads.clone())
+    let total: i64 = 0i64
+    let mut_total = total
+    let ci: u64 = 0u64
+    while ci < chunks.len() {
+        mut_total = mut_total + chunks[ci].bytes
+        ci = ci + 1u64
+    }
+
+    let turn_prefix = "${BATCH_LABEL_PREFIX}${job.turn}:"
+    let serial = match next_label_serial(job.store, job.session_id.clone(), turn_prefix.clone()) {
+        .Ok(v) => v,
+        .Err(e) => {
+            let r = batch_error_reply(idx_store_error_line(e))
+            let row = JournalRow {
+                session_id: job.session_id.clone(), worktree: job.worktree.clone(), agent: job.agent.clone(),
+                kind: "toolerr".clone(), tool: "ctx_batch".clone(), key: .None, path: .None, ok: 0i64, bytes: 0i64,
+                body: r.text.clone(), turn: job.turn, sandbox_bytes: 0i64, returned_bytes: idx_utf8_len(r.text.clone()),
+                created_ms: idx_now_ms(), call_id: job.call_id.clone(), exit_code: .None,
+            }
+            if job.can_journal && job.db_path != "" && pt_exists(job.db_path.clone()) {
+                let _ = store_append_call(job.store, row)
+            }
+            return batch_done_with(move job, r.clone())
+        },
+    }
+    let label = "${turn_prefix}${serial}"
+
+    let ids: Vec<i64> = []
+    let stored: Vec<BatchStored> = []
+    let mut_ids = ids
+    let mut_stored = stored
+    let indexed: i64 = 0i64
+    let mut_indexed = indexed
+    let queued: i64 = 0i64
+    let mut_queued = queued
+    let mut_group: Vec<IndexChunk> = []
+    let mut_group_bytes: i64 = 0i64
+    let mut_stop: i64 = 0i64 // 0 none, 1 deadline, 2 budget
+    let created_ms = idx_now_ms()
+
+    // Groups are written as chunks are visited. Each written group is one source row.
+    let gi: u64 = 0u64
+    let mut_abort = false
+    while gi < chunks.len() {
+        let c = chunks[gi].clone()
+        if mut_queued + c.bytes > BATCH_RETENTION_BUDGET {
+            // flush pending group first
+            if mut_group.len() > 0u64 {
+                if job.cancelled || (mut_indexed > 0i64 && std.perf.now_ns() >= job.deadline_ns) {
+                    mut_abort = true
+                } else {
+                    let sc: Vec<StoreChunk> = []
+                    let mut_sc = sc
+                    let sj: u64 = 0u64
+                    while sj < mut_group.len() {
+                        mut_sc.push(StoreChunk { ord: mut_group[sj].ord, body: mut_group[sj].text.clone(), title: mut_group[sj].title.clone() })
+                        sj = sj + 1u64
+                    }
+                    match store_index_text(job.store, job.session_id.clone(), job.worktree.clone(), job.agent.clone(), "content".clone(), label.clone(), created_ms, mut_sc) {
+                        .Ok(id) => {
+                            mut_ids.push(id)
+                            let k: u64 = 0u64
+                            while k < mut_group.len() {
+                                let oi = mut_group[k].ord.to_u64()
+                                mut_stored.push(BatchStored { source_id: id, ord: mut_group[k].ord, display: if oi < shown.len() { shown[oi].clone() } else { mut_group[k].text.clone() }, raw: mut_group[k].text.clone() })
+                                k = k + 1u64
+                            }
+                            mut_indexed = mut_indexed + mut_group_bytes
+                        },
+                        .Err(e) => {
+                            let r = batch_error_reply(idx_store_error_line(e))
+                            let row = JournalRow {
+                                session_id: job.session_id.clone(), worktree: job.worktree.clone(), agent: job.agent.clone(),
+                                kind: "toolerr".clone(), tool: "ctx_batch".clone(), key: .None, path: .None, ok: 0i64,
+                                bytes: 0i64, body: r.text.clone(), turn: job.turn, sandbox_bytes: 0i64,
+                                returned_bytes: idx_utf8_len(r.text.clone()), created_ms: idx_now_ms(), call_id: job.call_id.clone(), exit_code: .None,
+                            }
+                            if job.can_journal && job.db_path != "" && pt_exists(job.db_path.clone()) { let _ = store_append_call(job.store, row) }
+                            return batch_done_with(move job, r.clone())
+                        },
+                    }
+                    mut_group = Vec.new<IndexChunk>()
+                    mut_group_bytes = 0i64
+                }
+            }
+            mut_stop = if mut_abort { 1i64 } else { 2i64 }
+            break
+        }
+        if mut_group.len() > 0u64 && mut_group_bytes + c.bytes > BATCH_INDEX_WRITE_CHUNK {
+            if job.cancelled || (mut_indexed > 0i64 && std.perf.now_ns() >= job.deadline_ns) {
+                mut_stop = 1i64
+                break
+            }
+            let sc: Vec<StoreChunk> = []
+            let mut_sc = sc
+            let sj: u64 = 0u64
+            while sj < mut_group.len() {
+                mut_sc.push(StoreChunk { ord: mut_group[sj].ord, body: mut_group[sj].text.clone(), title: mut_group[sj].title.clone() })
+                sj = sj + 1u64
+            }
+            match store_index_text(job.store, job.session_id.clone(), job.worktree.clone(), job.agent.clone(), "content".clone(), label.clone(), created_ms, mut_sc) {
+                .Ok(id) => {
+                    mut_ids.push(id)
+                    let k: u64 = 0u64
+                    while k < mut_group.len() {
+                        let oi = mut_group[k].ord.to_u64()
+                        mut_stored.push(BatchStored { source_id: id, ord: mut_group[k].ord, display: if oi < shown.len() { shown[oi].clone() } else { mut_group[k].text.clone() }, raw: mut_group[k].text.clone() })
+                        k = k + 1u64
+                    }
+                    mut_indexed = mut_indexed + mut_group_bytes
+                },
+                .Err(e) => {
+                    let r = batch_error_reply(idx_store_error_line(e))
+                    let row = JournalRow {
+                        session_id: job.session_id.clone(), worktree: job.worktree.clone(), agent: job.agent.clone(),
+                        kind: "toolerr".clone(), tool: "ctx_batch".clone(), key: .None, path: .None, ok: 0i64,
+                        bytes: 0i64, body: r.text.clone(), turn: job.turn, sandbox_bytes: 0i64,
+                        returned_bytes: idx_utf8_len(r.text.clone()), created_ms: idx_now_ms(), call_id: job.call_id.clone(), exit_code: .None,
+                    }
+                    if job.can_journal && job.db_path != "" && pt_exists(job.db_path.clone()) { let _ = store_append_call(job.store, row) }
+                    return batch_done_with(move job, r.clone())
+                },
+            }
+            mut_group = Vec.new<IndexChunk>()
+            mut_group_bytes = 0i64
+        }
+        mut_group_bytes = mut_group_bytes + c.bytes
+        mut_queued = mut_queued + c.bytes
+        mut_group.push(c)
+        gi = gi + 1u64
+    }
+    if mut_abort {
+        mut_stop = 1i64
+    } else if mut_stop == 0i64 && mut_group.len() > 0u64 {
+        if job.cancelled || (mut_indexed > 0i64 && std.perf.now_ns() >= job.deadline_ns) {
+            mut_stop = 1i64
+        } else {
+            let sc: Vec<StoreChunk> = []
+            let mut_sc = sc
+            let sj: u64 = 0u64
+            while sj < mut_group.len() {
+                mut_sc.push(StoreChunk { ord: mut_group[sj].ord, body: mut_group[sj].text.clone(), title: mut_group[sj].title.clone() })
+                sj = sj + 1u64
+            }
+            match store_index_text(job.store, job.session_id.clone(), job.worktree.clone(), job.agent.clone(), "content".clone(), label.clone(), created_ms, mut_sc) {
+                .Ok(id) => {
+                    mut_ids.push(id)
+                    let k: u64 = 0u64
+                    while k < mut_group.len() {
+                        let oi = mut_group[k].ord.to_u64()
+                        mut_stored.push(BatchStored { source_id: id, ord: mut_group[k].ord, display: if oi < shown.len() { shown[oi].clone() } else { mut_group[k].text.clone() }, raw: mut_group[k].text.clone() })
+                        k = k + 1u64
+                    }
+                    mut_indexed = mut_indexed + mut_group_bytes
+                },
+                .Err(e) => {
+                    let r = batch_error_reply(idx_store_error_line(e))
+                    let row = JournalRow {
+                        session_id: job.session_id.clone(), worktree: job.worktree.clone(), agent: job.agent.clone(),
+                        kind: "toolerr".clone(), tool: "ctx_batch".clone(), key: .None, path: .None, ok: 0i64,
+                        bytes: 0i64, body: r.text.clone(), turn: job.turn, sandbox_bytes: 0i64,
+                        returned_bytes: idx_utf8_len(r.text.clone()), created_ms: idx_now_ms(), call_id: job.call_id.clone(), exit_code: .None,
+                    }
+                    if job.can_journal && job.db_path != "" && pt_exists(job.db_path.clone()) { let _ = store_append_call(job.store, row) }
+                    return batch_done_with(move job, r.clone())
+                },
+            }
+        }
+    }
+
+    let cut: Option<str> = if mut_indexed < mut_total { .Some("Indexed ${mut_indexed} of ${mut_total} B.") } else { .None }
+    let stop_error: Option<str> = if last.has_error { .Some(last.error.clone()) } else { .None }
+    let timeout_text = batch_timeout_line()
+    let cause: Option<str> = match stop_error.clone() {
+        .Some(v) => .Some(v),
+        .None => if job.cancelled { .Some(BATCH_CANCELLED_LINE.clone()) } else if mut_stop == 1i64 { .Some(timeout_text.clone()) } else { .None },
+    }
+    let notice: Option<str> = match cut.clone() {
+        .None => stop_error,
+        .Some(cut_text) => match cause {
+            .None => .Some(cut_text),
+            .Some(v) => .Some("${v} ${cut_text}"),
+        },
+    }
+
+    let footer = "more: ctx_search({queries:[...], source:${quote_json(label.clone())}})"
+    let fixed_base: i64 = (match exit_line.clone() { .Some(v) => idx_utf8_len(v) + 1i64, .None => 0i64 })
+        + (match notice.clone() { .Some(v) => idx_utf8_len(v) + 1i64, .None => 0i64 })
+        + idx_utf8_len(footer.clone())
+    let qn: i64 = job.queries.len().to_i64()
+    let share: i64 = if qn <= 0i64 { 0i64 } else { (BATCH_OUTPUT_CAP - fixed_base) / qn }
+
+    let seen = Set.new<str>()
+    let lines: Vec<str> = []
+    let mut_lines = lines
+    let qidx: u64 = 0u64
+    while qidx < job.queries.len() {
+        if job.cancelled { break }
+        let q = job.queries[qidx].clone()
+        let mut_hits: Vec<Hit> = []
+        if mut_ids.len() > 0u64 {
+            match fts_query(job.store, q.clone(), .Session, job.worktree.clone(), job.session_id.clone(), BATCH_SEARCH_PAGE_SIZE, 0i64, .None, .Some(mut_ids.clone())) {
+                .Ok(v) => mut_hits = v,
+                .Err(e) => {
+                    let r = batch_error_reply(idx_store_error_line(e))
+                    let row = JournalRow {
+                        session_id: job.session_id.clone(), worktree: job.worktree.clone(), agent: job.agent.clone(),
+                        kind: "toolerr".clone(), tool: "ctx_batch".clone(), key: .None, path: .None, ok: 0i64,
+                        bytes: last.bytes, body: r.text.clone(), turn: job.turn,
+                        sandbox_bytes: job.ran.clone().len().to_i64() * 0i64, returned_bytes: idx_utf8_len(r.text.clone()),
+                        created_ms: idx_now_ms(), call_id: job.call_id.clone(), exit_code: .None,
+                    }
+                    if job.can_journal && job.db_path != "" && pt_exists(job.db_path.clone()) { let _ = store_append_call(job.store, row) }
+                    return batch_done_with(move job, r.clone())
+                },
+            }
+        }
+        if mut_hits.len() == 0u64 {
+            match fts_query(job.store, q.clone(), .Session, job.worktree.clone(), job.session_id.clone(), BATCH_SEARCH_PAGE_SIZE, 0i64, .None, .None) {
+                .Ok(v) => mut_hits = v,
+                .Err(e) => {
+                    let r = batch_error_reply(idx_store_error_line(e))
+                    let row = JournalRow {
+                        session_id: job.session_id.clone(), worktree: job.worktree.clone(), agent: job.agent.clone(),
+                        kind: "toolerr".clone(), tool: "ctx_batch".clone(), key: .None, path: .None, ok: 0i64,
+                        bytes: 0i64, body: r.text.clone(), turn: job.turn, sandbox_bytes: 0i64,
+                        returned_bytes: idx_utf8_len(r.text.clone()), created_ms: idx_now_ms(), call_id: job.call_id.clone(), exit_code: .None,
+                    }
+                    if job.can_journal && job.db_path != "" && pt_exists(job.db_path.clone()) { let _ = store_append_call(job.store, row) }
+                    return batch_done_with(move job, r.clone())
+                },
+            }
+        }
+        let head = if idx_utf8_len(q.clone()) > BATCH_ECHO_MAX_BYTES { "## query ${qidx + 1u64}" } else { "## ${q}" }
+        let mut_used: i64 = idx_utf8_len(head.clone()) + 1i64
+        let body: Vec<str> = []
+        let mut_body = body
+        let hi: u64 = 0u64
+        while hi < mut_hits.len() {
+            let h = mut_hits[hi]
+            let key = batch_key(h.source_id, h.ord)
+            if !seen.contains(key.clone()) {
+                let text = match batch_find_display(mut_stored.clone(), h.source_id, h.ord) {
+                    .Some(v) => v,
+                    .None => h.snippet.clone(),
+                }
+                if text == "" {
+                    let _ = seen.insert(key)
+                } else {
+                    let cost = idx_utf8_len(text.clone()) + 1i64
+                    if mut_used + cost <= share {
+                        let _ = seen.insert(key)
+                        mut_body.push(text)
+                        mut_used = mut_used + cost
+                    }
+                }
+            }
+            hi = hi + 1u64
+        }
+        if mut_hits.len() == 0u64 {
+            mut_body.push("No hits.".clone())
+        } else if mut_body.len() == 0u64 {
+            mut_body.push("No new section.".clone())
+        }
+        mut_lines.push(head)
+        let bj: u64 = 0u64
+        while bj < mut_body.len() {
+            mut_lines.push(mut_body[bj].clone())
+            bj = bj + 1u64
+        }
+        qidx = qidx + 1u64
+    }
+
+    let unseen: Vec<str> = []
+    let mut_unseen = unseen
+    let mut_unseen_bytes: i64 = 0i64
+    let si: u64 = 0u64
+    while si < mut_stored.len() {
+        let st = mut_stored[si]
+        let key = batch_key(st.source_id, st.ord)
+        if st.display != "" && !seen.contains(key) {
+            mut_unseen_bytes = mut_unseen_bytes + idx_utf8_len(st.raw.clone()) + 1i64
+            mut_unseen.push(st.raw.clone())
+        }
+        si = si + 1u64
+    }
+    let mut_show_more = true
+    if mut_unseen.len() == 0u64 && cut is .None {
+        mut_show_more = false
+    } else if cut is .None && mut_unseen_bytes <= idx_utf8_len(footer.clone()) + 1i64 {
+        mut_show_more = false
+        let ui: u64 = 0u64
+        while ui < mut_unseen.len() {
+            let raw = mut_unseen[ui].clone()
+            if raw.ends_with("\n") { mut_lines.push(raw[0u64..raw.len() - 1u64].clone()) } else { mut_lines.push(raw) }
+            ui = ui + 1u64
+        }
+    }
+
+    let all_lines: Vec<str> = []
+    let mut_all = all_lines
+    match exit_line.clone() { .Some(v) => mut_all.push(v), .None => {} }
+    match notice.clone() { .Some(v) => mut_all.push(v), .None => {} }
+    let li: u64 = 0u64
+    while li < mut_lines.len() {
+        mut_all.push(mut_lines[li].clone())
+        li = li + 1u64
+    }
+    if mut_show_more { mut_all.push(footer.clone()) }
+    let outb = std.bytes.Bytes.new()
+    let ai: u64 = 0u64
+    while ai < mut_all.len() {
+        if ai > 0u64 { outb.push_byte(10u8) }
+        outb.push_str(mut_all[ai].clone())
+        ai = ai + 1u64
+    }
+    let text = cap_bytes(outb.into_str_lossy(), BATCH_OUTPUT_CAP.to_u64()).text
+    let sandbox_bytes: i64 = 0i64
+    let mut_sandbox = sandbox_bytes
+    let ri: u64 = 0u64
+    while ri < job.ran.len() {
+        mut_sandbox = mut_sandbox + job.ran[ri].bytes
+        ri = ri + 1u64
+    }
+    let reply = IndexReply { text: text.clone(), is_error: false, sandbox_bytes: mut_sandbox, outside_root: false }
+    let key_opt: Option<str> = .Some(batch_canonical_key(job.commands.clone()))
+    let row = JournalRow {
+        session_id: job.session_id.clone(), worktree: job.worktree.clone(), agent: job.agent.clone(),
+        kind: "cmd".clone(), tool: "ctx_batch".clone(), key: key_opt, path: .None, ok: 1i64,
+        bytes: mut_sandbox, body: reply.text.clone(), turn: job.turn, sandbox_bytes: mut_sandbox,
+        returned_bytes: idx_utf8_len(reply.text.clone()), created_ms: idx_now_ms(), call_id: job.call_id.clone(),
+        exit_code: last.exit_code,
+    }
+    if job.can_journal && job.db_path != "" && pt_exists(job.db_path.clone()) {
+        let _ = store_append_call(job.store, row)
+    }
+    batch_done_with(move job, reply)
+}
+
+pub fn batch_poll(move job: BatchJob) -> BatchPoll needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, ProcHost } {
+    let mut_job = job
+    mut_job.poll_moved = false
+    if mut_job.immediate is .Some(_) {
+        return batch_finish(move mut_job)
+    }
+
+    // A running command takes priority.
+    let run_slot: Option<Run> = std.mem.replace(mut mut_job.run, .None)
+    match run_slot {
+        .Some(mut_run) => {
+            if mut_job.cancel_requested && !mut_job.cancel_sent {
+                mut_job.cancel_sent = true
+                mut_run.stop(KillReason.Cancel)
+            }
+            match mut_run.poll() {
+                .Running(rr) => {
+                    mut_job.poll_moved = rr.moved
+                    let old: Option<Run> = std.mem.replace(mut mut_job.run, .Some(rr))
+                    match old { .Some(o) => drop_batch_run(move o), .None => {} }
+                    return BatchPoll.Running(move mut_job)
+                },
+                .Done(res) => {
+                    let idx = mut_job.next_cmd
+                    let cmd = mut_job.commands[idx].clone()
+                    mut_job.next_cmd = idx + 1u64
+                    let stdout_len = res.stdout.len().to_i64()
+                    let stderr_len = res.stderr.len().to_i64()
+                    let stdout = res.stdout.into_str_lossy()
+                    let stderr = res.stderr.into_str_lossy()
+                    let killed = res.killed
+                    let exit_code = res.exit_code
+                    let mut_stop_all = false
+                    match killed {
+                        .Some(.Timeout) => {
+                            let out = batch_stopped(cmd, batch_timeout_line())
+                            mut_job.ran.push(out)
+                            mut_stop_all = true
+                        },
+                        .Some(.Cancel) => {
+                            let out = batch_stopped(cmd, BATCH_CANCELLED_LINE.clone())
+                            mut_job.ran.push(out)
+                            mut_job.cancelled = true
+                            mut_stop_all = true
+                        },
+                        .None => match exit_code {
+                            .None => {
+                                if stdout.len() == 0u64 && stderr.len() == 0u64 {
+                                    let out = batch_stopped(cmd, batch_spawn_failed(mut_job.shell.clone()))
+                                    mut_job.ran.push(out)
+                                    mut_stop_all = true
+                                } else {
+                                    let with_err = true
+                                    let head = batch_head(cmd)
+                                    let mut_block = "${head}${stdout}"
+                                    if with_err { mut_block = "${mut_block}${stderr}" }
+                                    mut_job.ran.push(BatchCmdOut {
+                                        head, block: mut_block, exit_code: .None,
+                                        bytes: stdout_len + if with_err { stderr_len } else { 0i64 },
+                                        has_error: false, error: "".clone(),
+                                    })
+                                }
+                            },
+                            .Some(code) => {
+                                let with_err = code != 0i64
+                                let head = batch_head(cmd)
+                                let mut_block = "${head}${stdout}"
+                                if with_err { mut_block = "${mut_block}${stderr}" }
+                                mut_job.ran.push(BatchCmdOut {
+                                    head, block: mut_block, exit_code: .Some(code),
+                                    bytes: stdout_len + if with_err { stderr_len } else { 0i64 },
+                                    has_error: false, error: "".clone(),
+                                })
+                            },
+                        },
+                    }
+                    if mut_stop_all {
+                        mut_job.next_cmd = mut_job.commands.len()
+                        return batch_finish(move mut_job)
+                    }
+                    if mut_job.next_cmd >= mut_job.commands.len() {
+                        return batch_finish(move mut_job)
+                    }
+                    return BatchPoll.Running(move mut_job)
+                },
+            }
+        },
+        .None => {}
+    }
+
+    // No command is running; start the next one or finish.
+    if mut_job.next_cmd >= mut_job.commands.len() {
+        return batch_finish(move mut_job)
+    }
+    let cmd = mut_job.commands[mut_job.next_cmd].clone()
+    if !mut_job.has_shell {
+        let out = batch_stopped(cmd, no_runtime_error("shell".clone()))
+        mut_job.ran.push(out)
+        mut_job.next_cmd = mut_job.commands.len()
+        return batch_finish(move mut_job)
+    }
+    let now = std.perf.now_ns()
+    if now >= mut_job.deadline_ns {
+        let out = batch_stopped(cmd, batch_timeout_line())
+        mut_job.ran.push(out)
+        mut_job.next_cmd = mut_job.commands.len()
+        return batch_finish(move mut_job)
+    }
+    if mut_job.cancel_requested {
+        let out = batch_stopped(cmd, BATCH_CANCELLED_LINE.clone())
+        mut_job.ran.push(out)
+        mut_job.cancelled = true
+        mut_job.next_cmd = mut_job.commands.len()
+        return batch_finish(move mut_job)
+    }
+    let left_ns = mut_job.deadline_ns - now
+    let left_ms = left_ns / 1_000_000u64
+    let timeout_ms = if left_ms < 1u64 { 1u64 } else { left_ms }
+    let argv: Vec<str> = [mut_job.shell.clone(), BATCH_SHELL_INLINE_FLAG.clone(), cmd]
+    let mut_run = start(argv, RunOptions { cwd: mut_job.cwd.clone(), env: mut_job.env.clone(), timeout_ms, stdin: .None })
+    let old_run: Option<Run> = std.mem.replace(mut mut_job.run, .Some(mut_run))
+    match old_run {
+        .Some(r) => drop_batch_run(move r),
+        .None => {}
+    }
+    mut_job.poll_moved = true
+    BatchPoll.Running(move mut_job)
+}
+
+fn drop_batch_run(move run: Run) needs { std.sys.Process, ProcHost, std.sys.Clock } {
+    loop (current: Run = run) {
+        match current.poll() {
+            .Running(r) => {
+                let rr = r
+                rr.stop(KillReason.Cancel)
+                std.time.sleep(std.time.millis(10i64))
+                continue(rr)
+            },
+            .Done(_) => { return }
+        }
+    }
+}
+
+pub fn batch_abort(move job: BatchJob) -> () needs { std.sys.Process, std.sys.Fs, std.sys.Clock, ProcHost } {
+    let BatchJob { run, .. } = move job
+    match run {
+        .Some(c) => {
+            let c2 = c
+            c2.stop(KillReason.Cancel)
+            match c2.poll() {
+                .Running(r) => drop_batch_run(move r),
+                .Done(_) => {}
+            }
+        },
+        .None => {}
+    }
+}
+
+pub fn batch_reset_job() -> BatchJob {
+    batch_empty_job()
+}
