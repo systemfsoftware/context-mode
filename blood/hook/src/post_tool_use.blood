@@ -1028,6 +1028,8 @@ fn pc_claude_replace_shape(ev: PcEvent, output: str) -> str {
                     },
                     .None => {},
                 }
+                // Match TypeScript's every((f) => typeof f === "string"): the end of the array is a normal stop,
+                // and only a non-string element prevents replacing filenames.
                 match pt_jc_field(shape, "filenames") {
                     .Some(f) => if pt_jc_is_arr(f) {
                         let mut_all_strings = true
