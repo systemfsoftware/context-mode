@@ -2141,14 +2141,10 @@ priv fn idx_worker_run(rx: std.sync.Receiver<str>, lock: Shared<Mutex<u64>>, ctl
     let shutdown_sent: Vec<bool> = [false]
     let chunk = std.bytes.Bytes.with_capacity(65536)
     let running = true
-    let mut_draining = false
     while running {
         let processed = false
         refresh_busy_stores(mut busy, jobs)
         loop {
-            if mut_draining {
-                break
-            }
             match rx.try_recv() {
                 .Ok(msg) => {
                     processed = true
@@ -2158,28 +2154,23 @@ priv fn idx_worker_run(rx: std.sync.Receiver<str>, lock: Shared<Mutex<u64>>, ctl
                     refresh_busy_stores(mut busy, jobs)
                     if !cont {
                         abort_all_slots(move slots)
-                        slots = Vec.new_linear<FetchSlot>()
-                        mut_draining = true
-                        break
+                        abort_all_tool_slots(move jobs)
+                        send_ctl_shutdown(ctl, mut shutdown_sent)
+                        close_all_stores(stores)
+                        return
                     }
                 },
                 .Err(.Empty) => break,
                 .Err(.Closed) => {
                     abort_all_slots(move slots)
+                    abort_all_tool_slots(move jobs)
                     send_ctl_shutdown(ctl, mut shutdown_sent)
-                    refresh_busy_stores(mut busy, jobs)
-                    if jobs.len() == 0u64 {
-                        abort_all_tool_slots(move jobs)
-                        close_all_stores(stores)
-                        return
-                    }
-                    slots = Vec.new_linear<FetchSlot>()
-                    mut_draining = true
-                    break
+                    close_all_stores(stores)
+                    return
                 },
             }
         }
-        if slots.len() == 0u64 && jobs.len() == 0u64 && !processed && !mut_draining {
+        if slots.len() == 0u64 && jobs.len() == 0u64 && !processed {
             let msg = match (try { rx.recv()? }) {
                 .Ok(m) => m,
                 .Err(_) => {
@@ -2196,14 +2187,10 @@ priv fn idx_worker_run(rx: std.sync.Receiver<str>, lock: Shared<Mutex<u64>>, ctl
             refresh_busy_stores(mut busy, jobs)
             if !cont {
                 abort_all_slots(move slots)
+                abort_all_tool_slots(move jobs)
                 send_ctl_shutdown(ctl, mut shutdown_sent)
-                if jobs.len() == 0u64 {
-                    abort_all_tool_slots(move jobs)
-                    close_all_stores(stores)
-                    return
-                }
-                slots = Vec.new_linear<FetchSlot>()
-                mut_draining = true
+                close_all_stores(stores)
+                return
             }
         }
         if slots.len() > 0u64 {
@@ -2322,7 +2309,7 @@ priv fn idx_worker_run(rx: std.sync.Receiver<str>, lock: Shared<Mutex<u64>>, ctl
                 refresh_busy_stores(mut busy, jobs)
                 remaining = remaining - 1u64
             }
-            if !processed && !mut_draining && !moved {
+            if !processed && !moved {
                 match rx.recv_timeout(2_000_000u64) {
                     .Ok(msg) => {
                         let hs = ctl.share()
@@ -2331,16 +2318,19 @@ priv fn idx_worker_run(rx: std.sync.Receiver<str>, lock: Shared<Mutex<u64>>, ctl
                         refresh_busy_stores(mut busy, jobs)
                         if !cont {
                             abort_all_slots(move slots)
-                            slots = Vec.new_linear<FetchSlot>()
-                            mut_draining = true
+                            abort_all_tool_slots(move jobs)
+                            send_ctl_shutdown(ctl, mut shutdown_sent)
+                            close_all_stores(stores)
+                            return
                         }
                     },
                     .Err(.Timeout) => {}
                     .Err(.Closed) => {
                         abort_all_slots(move slots)
-                        slots = Vec.new_linear<FetchSlot>()
+                        abort_all_tool_slots(move jobs)
                         send_ctl_shutdown(ctl, mut shutdown_sent)
-                        mut_draining = true
+                        close_all_stores(stores)
+                        return
                     },
                 }
             }
@@ -2349,15 +2339,6 @@ priv fn idx_worker_run(rx: std.sync.Receiver<str>, lock: Shared<Mutex<u64>>, ctl
         let cont = drain_pending_calls(mut pending, mut busy, mut slots, mut jobs, mut stores, ctl, lock, agent.clone(), server_id.clone(), node.clone(), config_dir.clone(), mut silent, mut shutdown_sent)
         refresh_busy_stores(mut busy, jobs)
         if !cont {
-            abort_all_slots(move slots)
-            slots = Vec.new_linear<FetchSlot>()
-            send_ctl_shutdown(ctl, mut shutdown_sent)
-            mut_draining = true
-        }
-        if mut_draining && (jobs.len() > 0u64 || pending.has_items()) && !processed {
-            std.time.sleep(std.time.millis(1i64))
-        }
-        if mut_draining && jobs.len() == 0u64 && !pending.has_items() {
             abort_all_slots(move slots)
             abort_all_tool_slots(move jobs)
             send_ctl_shutdown(ctl, mut shutdown_sent)

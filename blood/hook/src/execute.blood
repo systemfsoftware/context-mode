@@ -1377,29 +1377,15 @@ fn exe_self_path() -> Option<str> needs { std.sys.Process } {
     }
 }
 
-fn exe_read_stdout_to(move child: std.sys.IoChild, mut buf: std.bytes.Bytes) -> std.sys.IoChild needs { std.sys.Process } {
+fn exe_read_stdout_to(move child: std.sys.IoChild, mut buf: std.bytes.Bytes) -> Option<std.sys.IoChild> needs { std.sys.Process } {
     let c: std.sys.IoChild = move child
     let r: Result<u64, std.sys.IoError> = try { c.read_stdout_within(mut buf, 2_000_000_000u64)? }
-    let _ = r
-    c
-}
-
-fn exe_child_pid_of(pid: u32) -> Option<u64> needs { std.sys.Fs } {
-    let path = "/proc/self/task/${pid}/children"
-    let b: std.bytes.Bytes = match (try { std.sys.Fs.read_regular_bounded(path.clone(), 256u64)? }) {
-        .Ok(v) => v,
-        .Err(_) => return .None,
-    }
-    let text = b.into_str_lossy()
-    let t = exe_js_trim(text)
-    if t == "" { return .None }
-    let first = match exe_find_opt(t.clone(), " ") {
-        .Some(p) => t[0u64..p].clone(),
-        .None => t,
-    }
-    match exe_parse_positive_decimal(first) {
-        .Some(v) => .Some(v),
-        .None => .None,
+    match r {
+        .Ok(_) => .Some(c),
+        .Err(_) => {
+            detach_ignore(move c)
+            .None
+        },
     }
 }
 
@@ -1449,7 +1435,10 @@ fn exe_bg_start(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.s
         .Err(_) => return 1u8,
     }
     let out = std.bytes.Bytes.new()
-    let child2 = exe_read_stdout_to(move child, mut out)
+    let child2 = match exe_read_stdout_to(move child, mut out) {
+        .Some(c) => c,
+        .None => return 1u8,
+    }
     let pid_text = out.into_str_lossy()
     let pid = exe_js_trim(pid_text)
     if exe_parse_positive_decimal(pid.clone()).is_none() {
@@ -1491,13 +1480,11 @@ fn exe_bg_run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.E
     }
     let env = child_env(Vec.new<str>())
     let run = start(mut_prog, RunOptions { cwd: cwd.clone(), env: env, timeout_ms: u64.MAX })
-    let code_pid = match exe_child_pid_of(std.sys.Process.pid()) {
-        .Some(v) => v,
-        .None => std.sys.Process.pid().to_u64(),
-    }
+    let code_pid = if run.pgid > 0i64 { run.pgid.to_u64() } else { std.sys.Process.pid().to_u64() }
     let reply = "${code_pid}"
     let wr: Result<(), std.sys.IoError> = try { std.sys.Stdio.write_out(std.bytes.of_str(reply).view_of())? }
-    match wr { .Ok(_) => {}, .Err(_) => {} }
+    let mut_reply_ok = true
+    match wr { .Ok(_) => {}, .Err(_) => { mut_reply_ok = false } }
     loop (current: Run = run) {
         match current.poll() {
             .Running(r) => {
@@ -1512,11 +1499,12 @@ fn exe_bg_run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.E
             },
         }
     }
+    let mut_cleanup_ok = true
     if tmp_dir != "" {
         let r: Result<(), std.sys.IoError> = try { std.sys.Fs.remove_tree(tmp_dir.clone())? }
-        match r { .Ok(_) => {}, .Err(_) => {} }
+        match r { .Ok(_) => {}, .Err(_) => { mut_cleanup_ok = false } }
     }
-    0u8
+    if mut_reply_ok && mut_cleanup_ok { 0u8 } else { 1u8 }
 }
 
 
