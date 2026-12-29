@@ -15,12 +15,12 @@ import { checkGolden } from "../harness/golden.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
 const RELEASE_OUT = path.join(REPO_ROOT, "release-out");
-const SERVER_BUNDLE = path.join(RELEASE_OUT, "server.mjs");
+const SERVER_BIN = path.join(RELEASE_OUT, "hook");
 
 // Each spawned server is SIGKILLed after its test even when an assert throws first: a leaked
 // child keeps its stdio pipes open and the node:test file process never ends (DEVIATIONS D-M1-F1-1).
 function spawnServer(t, extraEnv, opts = {}) {
-  const child = spawn(process.execPath, [SERVER_BUNDLE], {
+  const child = spawn(SERVER_BIN, ["server"], {
     stdio: ["pipe", "pipe", "pipe"],
     env: { ...process.env, ...extraEnv },
     ...opts,

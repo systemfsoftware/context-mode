@@ -525,48 +525,23 @@ process.stdout.write(JSON.stringify({ loaded, out }));
 
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
   const REPO_ROOT = path.resolve(__dirname, "..", "..");
-  const HOOK_BUNDLE = path.join(REPO_ROOT, "release-out", "hook.mjs");
   const HOOK_BIN = path.join(REPO_ROOT, "release-out", "hook");
 
   const HOOK_CPU_OVER_NODE_MS = 20; // GS6, DECISIONS-r9 V14
   const RUNS = 15;
-
-  const SPY = `
-const fs = require("node:fs");
-const cp = require("node:child_process");
-const out = process.env.GP3_SPY_OUT;
-const calls = [];
-for (const name of ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"]) {
-  const orig = cp[name];
-  cp[name] = function (...args) { calls.push(name + " " + String(args[0])); return orig.apply(this, args); };
-}
-require("node:module").syncBuiltinESMExports();
-process.on("exit", () => {
-  const u = process.cpuUsage();
-  fs.writeFileSync(out, JSON.stringify({ cpuMs: (u.user + u.system) / 1000, calls }));
-});
-`;
 
   function fixture(t) {
     const root = mkdtempSync(path.join(tmpdir(), "cm-gp3-perf-"));
     t.after(() => rmSync(root, { recursive: true, force: true }));
     const repo = path.join(root, "repo");
     execFileSync("git", ["init", "-q", repo]);
-    const spy = path.join(root, "spy.cjs");
-    writeFileSync(spy, SPY);
-    const bare = path.join(root, "bare.mjs");
-    writeFileSync(bare, "");
-    const spyOut = path.join(root, "spy.json");
-    const env = { PATH: process.env.PATH, HOME: root, USERPROFILE: root, CLAUDE_PROJECT_DIR: repo, NODE_OPTIONS: `--require ${spy}`, GP3_SPY_OUT: spyOut };
-    const run = (script, args, payload) => {
-      const r = spawnSync(process.execPath, [script, ...args], { input: payload === undefined ? "" : JSON.stringify(payload), cwd: repo, env, encoding: "utf8" });
-      const spyData = JSON.parse(readFileSync(spyOut, "utf8"));
-      return { status: r.status, stdout: r.stdout, stderr: r.stderr, ...spyData };
+    const env = { PATH: process.env.PATH, HOME: root, USERPROFILE: root, CLAUDE_PROJECT_DIR: repo };
+    const hook = (payload) => {
+      const r = spawnSync(HOOK_BIN, ["--agent", "claude-code"], { input: payload === undefined ? "" : JSON.stringify(payload), cwd: repo, env, encoding: "utf8" });
+      return { status: r.status, stdout: r.stdout, stderr: r.stderr };
     };
-    const hook = (payload) => run(HOOK_BUNDLE, ["--agent", "claude-code"], payload);
-    const bareRun = () => run(bare, []);
     const projectsDir = path.join(root, ".context-mode", "projects");
-    return { repo, hook, bareRun, projectsDir };
+    return { repo, root, env, hook, projectsDir };
   }
 
   const p95 = (xs) => [...xs].sort((a, b) => a - b)[Math.ceil(xs.length * 0.95) - 1];
@@ -631,11 +606,27 @@ process.on("exit", () => {
 
   test("[M7] GP3/hook-perf-posttool-async: PostToolUse answers at once, spawns nothing, and its journal write is append-only (#1261)", (t) => {
     const f = fixture(t);
-    const post = (n) => lsCall(f.repo, "perf-post", "PostToolUse", { tool_response: { stdout: "out-" + n, stderr: "", interrupted: false, isImage: false, noOutputExpected: false } });
+    const post = (n, sid = "perf-post") => lsCall(f.repo, sid, "PostToolUse", { tool_response: { stdout: "out-" + n, stderr: "", interrupted: false, isImage: false, noOutputExpected: false } });
+    const straceProbe = spawnSync("strace", ["-V"], { encoding: "utf8" });
+    const haveStrace = !straceProbe.error && straceProbe.status === 0;
+    if (process.platform === "linux") assert.ok(haveStrace, "strace is required on Linux to verify the hook starts no child process");
+    if (haveStrace) {
+      const traceFile = path.join(f.root, "trace-post.log");
+      const r = spawnSync("strace", ["-f", "-e", "trace=clone,clone3,fork,vfork,execve,execveat", "-o", traceFile, HOOK_BIN, "--agent", "claude-code"], { input: JSON.stringify(post(1, "perf-post-strace")), cwd: f.repo, env: f.env, encoding: "utf8" });
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stdout, "");
+      const trace = readFileSync(traceFile, "utf8");
+      const lines = trace.split("\n").filter((line) => line.trim() !== "");
+      const execs = lines.filter((line) => /\bexecve(at)?\(/.test(line));
+      assert.equal(execs.length, 1, "the hook binary must not exec a second program:\n" + trace);
+      for (const line of lines) {
+        if (/\b(fork|vfork)\(/.test(line)) assert.fail("PostToolUse started a child process: " + line);
+        if (/\bclone3?\(/.test(line) && !line.includes("CLONE_THREAD")) assert.fail("PostToolUse started a child process: " + line);
+      }
+    }
     const r1 = f.hook(post(1));
     assert.equal(r1.status, 0, r1.stderr);
     assert.equal(r1.stdout, "");
-    assert.deepEqual(r1.calls, [], "PostToolUse starts no child process");
     const dbPath = path.join(f.projectsDir, readdirSync(f.projectsDir)[0], "context.db");
     const rows = () => {
       const h = new DatabaseSync(dbPath, { readOnly: true });
@@ -655,6 +646,16 @@ process.on("exit", () => {
     assert.equal(second.length, 2, "a second call appends one row");
     assert.deepEqual(second[0], first[0], "the earlier row is never rewritten");
     assert.ok(second[1].seq > second[0].seq);
+    const hookCpu = [];
+    for (let i = 0; i < RUNS; i++) {
+      const timeFile = path.join(f.root, `time-post-${i}.txt`);
+      const r = spawnSync("bash", ["-c", "TIMEFORMAT='%U %S'; { time \"$@\"; } 2>\"$GP3_TIME_FILE\"", "gp3", HOOK_BIN, "--agent", "claude-code"], { input: JSON.stringify(post(3, "perf-post-cpu")), cwd: f.repo, env: { ...f.env, GP3_TIME_FILE: timeFile }, encoding: "utf8" });
+      assert.equal(r.status, 0, r.stderr);
+      const timing = readFileSync(timeFile, "utf8").trim().split(/\s+/);
+      hookCpu.push((Number(timing[0]) + Number(timing[1])) * 1000);
+    }
+    const cpu = p95(hookCpu);
+    assert.ok(cpu <= HOOK_CPU_OVER_NODE_MS, `PostToolUse CPU p95 ${cpu.toFixed(1)} ms exceeds the ${HOOK_CPU_OVER_NODE_MS} ms absolute budget`);
   });
 
   // GP3/subagent-pointer-callable (#1342, ADR-0016 lines 11 and 16, D-CC-POINTER-1): a large subagent output gets the

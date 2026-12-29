@@ -12,8 +12,6 @@ import { ownMcpValue } from "../core/ops/host-config.ts";
 import { ompImportFiles } from "../core/ops/omp-import.ts";
 import { HOOK_SHAPES, type JsonObject } from "./hook-shapes.ts";
 
-export const SERVER_BUNDLE = "server.mjs";
-export const HOOK_BUNDLE = "hook.mjs";
 export const AGENT_FLAG = "--agent";
 export const STATE_DIR = ".context-mode";
 export const LOCK_FILE = "setup.lock";

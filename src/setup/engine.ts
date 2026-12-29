@@ -29,7 +29,7 @@ import { hookProgramPath, isAnyOwnHookCommand } from "../core/ops/hook-command.t
 import { bloodPreflightError } from "../core/ops/blood-runtime.ts";
 import { OMP_DISABLED_SERVERS_KEY, ompImportFiles, ompImportsUs } from "../core/ops/omp-import.ts";
 import { hostLayout, hostText, withLayout } from "../core/ops/host-text.ts";
-import { AGENT_FLAG, BACKUP_DIR, COMMAND_SKILLS, SERVER_BUNDLE, LOCK_FILE, SKILL_FILE, assertWritable, buildRegistry, configEdits, hookCommandString, renderSkill } from "./registry.ts";
+import { AGENT_FLAG, BACKUP_DIR, COMMAND_SKILLS, LOCK_FILE, SKILL_FILE, assertWritable, buildRegistry, configEdits, hookCommandString, renderSkill } from "./registry.ts";
 import type { CheckRow, HookFile, HookInstall, NativePlugin, SetupContext } from "./registry.ts";
 import { envValue, pathEntries, spawnForm, spawnShim, whichBin, winCmdLine } from "./spawn-bin.ts";
 export { spawnForm, spawnShim, whichBin, winCmdLine };
@@ -1386,9 +1386,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
   const blocked = bloodPreflightError(ctx.pkgDir, ctx.platform ?? process.platform, ctx.arch ?? process.arch);
   if (blocked !== null) return { exitCode: 1, agents: [], error: blocked, preflight: true };
   const reg = buildRegistry(ctx);
-  for (const f of ["server.mjs", "hook.mjs"]) {
-    if (!existsSync(path.join(ctx.pkgDir, f))) return { exitCode: 1, agents: [], error: `preflight: ${path.join(ctx.pkgDir, f)} is missing` };
-  }
+  if (!existsSync(path.join(ctx.pkgDir, HOOK_BINARY_FILE))) return { exitCode: 1, agents: [], error: `preflight: ${path.join(ctx.pkgDir, HOOK_BINARY_FILE)} is missing` };
   const ids = opts.agents ?? detectAgents(reg, ctx);
   const root = dataRootOf(ctx.env, ctx.home); // #1318 D-DATA-DIR-ENV-1
   if (!opts.dryRun) {
@@ -1501,9 +1499,7 @@ export async function runDoctor(opts: SetupOptions): Promise<SetupResult> {
   const blocked = bloodPreflightError(ctx.pkgDir, ctx.platform ?? process.platform, ctx.arch ?? process.arch);
   if (blocked !== null) return { exitCode: 1, agents: [], error: blocked, preflight: true };
   const reg = buildRegistry(ctx);
-  for (const f of ["server.mjs", "hook.mjs"]) {
-    if (!existsSync(path.join(ctx.pkgDir, f))) return { exitCode: 1, agents: [], error: `preflight: ${path.join(ctx.pkgDir, f)} is missing` };
-  }
+  if (!existsSync(path.join(ctx.pkgDir, HOOK_BINARY_FILE))) return { exitCode: 1, agents: [], error: `preflight: ${path.join(ctx.pkgDir, HOOK_BINARY_FILE)} is missing` };
   const ids = opts.agents ?? detectAgents(reg, ctx);
   const run = new Run(dataRootOf(ctx.env, ctx.home), "doctor"); // dry run: never records or writes
   const agents: AgentResult[] = [];

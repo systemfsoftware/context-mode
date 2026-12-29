@@ -623,18 +623,7 @@ fn handle_tools_call(
         dispatch_owned_call(lock, idx_sink, id_raw, params_raw, name, agent, server_id, forward, state)
         return
     }
-    let sid = session_id_of(meta_raw.clone(), agent.clone(), server_id.clone())
-    let params_with_session = inject_session_id(params_raw, sid)
-    let modern = state[5] == "modern"
-    let init_mode = if modern { "modern".clone() } else { "legacy".clone() }
-    let env_raw = if state[6] == "" { "{}".clone() } else { state[6].clone() }
-    let init_params = if modern { "{\"_meta\":${env_raw}}" } else { state[2].clone() }
-    let msg = "{\"kind\":\"mcp\",\"hostIdRaw\":$id_raw,\"method\":\"tools/call\",\"params\":$params_with_session,\"initMode\":${quote_json(init_mode)},\"initParams\":$init_params}"
-    let job = "{\"kind\":\"ctl\",\"msg\":$msg}"
-    match idx_sink.send(job) {
-        .Ok(_) => {}
-        .Err(_) => emit_error(lock, id_raw, -32603i64, "server.mjs child unavailable"),
-    }
+    emit_error(lock, id_raw, -32602i64, "Unknown tool. Fix: run ctx_doctor.")
 }
 
 fn maybe_stop_for_marker(server_id: str, config_dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ShimSafe, Sqlite } {
@@ -681,12 +670,8 @@ fn handle_hook_request(lock: Shared<Mutex<u64>>, idx_sink: std.sync.Sink<str>, i
         },
         .None => {}
     }
-    // Events the binary does not own go to the server.mjs child, whose hidden hook method runs handleHook.
-    let msg = "{\"kind\":\"hook\",\"hostIdRaw\":$id_raw,\"params\":$params_raw}"
-    match ctl.send(msg) {
-        .Ok(_) => {}
-        .Err(_) => emit_error(lock, id_raw, -32603i64, "server.mjs child unavailable"),
-    }
+    let result = "{\"stdout\":\"\",\"exitCode\":0}"
+    write_json_line(lock, "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result}")
 }
 
 fn handle_cancel(idx_sink: std.sync.Sink<str>, params_raw: str) -> () {
@@ -911,12 +896,7 @@ priv fn handle_request(lock: Shared<Mutex<u64>>, ctl: std.sync.Sink<str>, idx_si
     }
     if msg.method == "hooks/settle" {
         if msg.has_id {
-            let id_raw = msg.id_raw
-            let text = "{\"kind\":\"mcp\",\"hostIdRaw\":$id_raw,\"method\":\"hooks/settle\",\"params\":{}}"
-            match ctl.send(text) {
-                .Ok(_) => {}
-                .Err(_) => emit_error(lock, msg.id_raw, -32603, "server.mjs child unavailable")
-            }
+            write_json_line(lock, "{\"jsonrpc\":\"2.0\",\"id\":${msg.id_raw},\"result\":{}}")
         }
         return
     }
@@ -2469,5 +2449,6 @@ pub fn server_main(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
     ctl.release()
     ctl_sink.release()
     Shared.release_mutex(move out_lock)
+    let _: () = try { std.sys.Process.kill(std.sys.Process.pid().to_u64(), std.os.SIGTERM)? } catch { std.os.Errno { .. } => () }
     0u8
 }

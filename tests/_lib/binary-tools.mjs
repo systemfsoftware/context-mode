@@ -1,20 +1,53 @@
 // Test helper: call native binary tools through JSON-RPC, using the same project/store a test's ctx names.
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { resolveProject } from "../../src/core/project/resolve.ts";
 
 const REPO = resolve(import.meta.dirname, "../..");
 export const HOOK_BIN = join(REPO, "release-out", "hook");
 
+function realDir(dir) {
+  let d = resolve(dir);
+  for (;;) {
+    try { return realpathSync.native(d); } catch {
+      const up = dirname(d);
+      if (up === d) return d;
+      d = up;
+    }
+  }
+}
+function gitDirsOf(dir) {
+  let cur = realDir(dir);
+  const start = cur;
+  for (;;) {
+    const dotGit = join(cur, ".git");
+    try {
+      let gitDir = null;
+      if (statSync(dotGit).isDirectory()) gitDir = dotGit;
+      else {
+        const text = readFileSync(dotGit, "utf8").split("\n")[0].trim();
+        if (text.startsWith("gitdir: ")) gitDir = resolve(dirname(dotGit), text.slice(8));
+      }
+      if (gitDir !== null && existsSync(join(gitDir, "HEAD"))) {
+        const common = join(gitDir, "commondir");
+        const commonDir = existsSync(common) ? realpathSync.native(resolve(gitDir, readFileSync(common, "utf8").split("\n")[0].trim())) : realpathSync.native(gitDir);
+        return { commonDir, worktree: cur };
+      }
+    } catch {}
+    const up = dirname(cur);
+    if (up === cur) return { commonDir: null, worktree: start };
+    cur = up;
+  }
+}
 export function binaryProject(root, { agent = "claude-code", worktree = root, configDir = root } = {}) {
-  const env = { ...process.env, CONTEXT_MODE_DATA_DIR: configDir, CLAUDE_PROJECT_DIR: worktree };
-  const p = resolveProject(agent, { env, argv: [], cwd: worktree, piCwd: worktree });
-  const projectKey = p.projectKey;
+  const repo = gitDirsOf(worktree);
+  const commonDir = repo.commonDir ?? repo.worktree;
+  const projectKey = createHash("sha256").update(commonDir).digest("hex").slice(0, 16);
   const projectDir = join(configDir, "projects", projectKey);
-  return { projectKey, projectDir, dbPath: join(projectDir, "context.db"), worktree: p.worktree, agent, source: p.source };
+  return { projectKey, projectDir, dbPath: join(projectDir, "context.db"), worktree: repo.worktree, agent, source: "env:CLAUDE_PROJECT_DIR" };
 }
 
 export function callBinaryHook(agent, raw, { env = process.env, cwd, timeoutMs = 10000 } = {}) {

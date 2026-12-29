@@ -484,7 +484,7 @@ fn psa_grants(entry: str, name: str) -> bool {
     }
     let wild = "__*"
     let end = if entry.ends_with(wild) { entry.len() - 3 } else { entry.len() }
-    let server = pt_str_slice(entry, 3, end)
+    let server = pt_str_slice(entry, 5, end)
     if server == "" || server.contains("*") || server.contains("__") {
         return false
     }
@@ -499,7 +499,7 @@ fn psa_denies(rule: str, name: str) -> bool {
         return true
     }
     if rule.starts_with("mcp__") {
-        let server = pt_str_slice(rule, 3, rule.len())
+        let server = pt_str_slice(rule, 5, rule.len())
         if server != "" && !server.contains("__") {
             return name.starts_with(std.text.concat(rule.clone(), "__"))
         }

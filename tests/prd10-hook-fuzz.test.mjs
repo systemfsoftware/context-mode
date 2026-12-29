@@ -41,11 +41,11 @@ describe("PRD-v2 section 10: seeded hook fuzz on every host", () => {
   before(() => {
     root = mkdtempSync(join(tmpdir(), "cm-hook-fuzz-"));
     // The built bundle is the thing under test. Build into the temp root when release-out is missing or stale.
-    bundle = join(BUNDLE_DIR, "hook.mjs");
+    bundle = join(BUNDLE_DIR, "hook");
     const out = join(root, "bundle");
     const r = spawnSync(process.execPath, [join(REPO, "build", "build.mjs"), "--out", out], { encoding: "utf8" });
     assert.equal(r.status, 0, r.stderr);
-    bundle = join(out, "hook.mjs");
+    bundle = join(out, "hook");
     repoDir = join(root, "repo");
     mkdirSync(repoDir);
     spawnSync("git", ["init", "-q", repoDir]);
@@ -323,7 +323,7 @@ describe("PRD-v2 section 10: seeded hook fuzz on every host", () => {
   function runHook(host, stdin, env, cwd, argv = ["--agent", host]) {
     return new Promise((resolve) => {
       const t0 = performance.now();
-      const child = spawn(process.execPath, [bundle, ...argv], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+      const child = spawn(bundle, argv, { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
       const out = [];
       const err = [];
       let timedOut = false;

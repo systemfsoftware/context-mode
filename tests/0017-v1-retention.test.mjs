@@ -76,7 +76,7 @@ describe("ADR-0017: every v1 PreToolUse call through the built v2 hook bundle", 
     }
     const { tool, input } = translate(row, agent);
     const payload = { session_id: "s-" + row.id, cwd: repo, hook_event_name: agent === "gemini" ? "BeforeTool" : "PreToolUse", tool_name: tool, tool_input: input };
-    const r = spawnSync(process.execPath, [join(bundle, "hook.mjs"), "--agent", agent], { input: JSON.stringify(payload), encoding: "utf8", cwd: repo, env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home, CLAUDE_PROJECT_DIR: repo } });
+    const r = spawnSync(join(bundle, "hook"), ["--agent", agent], { input: JSON.stringify(payload), encoding: "utf8", cwd: repo, env: { PATH: process.env.PATH, HOME: home, USERPROFILE: home, CLAUDE_PROJECT_DIR: repo } });
     assert.ok(r.status === 0 || r.status === 2, `${row.id}: hook exit ${r.status}: ${r.stderr}`); // the hook never errors: exit 0, or 2 for a host that denies by exit code
     return r.status === 2 || r.stdout.includes('"deny"') ? "deny" : "allow";
   }

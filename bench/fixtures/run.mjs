@@ -1,8 +1,5 @@
 #!/usr/bin/env node
 // bench/fixtures/run.mjs: short fixture benchmark in the layout of v1 BENCHMARK.md (origin/main).
-// Plain Node, no deps, no network, no model calls. Starts the built v2 server (<bundle>/server.mjs) over
-// MCP stdio and makes the real tools/call per v1 scenario; feeds each fixture through <bundle>/hook.mjs
-// as a Claude Code PostToolUse Bash payload (golden shape e2e/fixtures/claude-code/2.1.303).
 //   node bench/fixtures/run.mjs            run, write bench/fixtures/results.json
 //   node bench/fixtures/run.mjs --check    run, fail on any scenario error or a part total off by > 5%
 //   --bundle <dir>                         built bundle dir (default release-out; built if missing)
@@ -26,7 +23,7 @@ const BUNDLE = path.resolve(REPO, bi >= 0 ? argv[bi + 1] : "release-out");
 const bytes = (s) => Buffer.byteLength(s, "utf8");
 const T0 = performance.now();
 
-if (!existsSync(path.join(BUNDLE, "server.mjs"))) {
+if (!existsSync(path.join(BUNDLE, "hook"))) {
   execFileSync(process.execPath, [path.join(REPO, "build", "build.mjs"), "--out", BUNDLE], { cwd: REPO, stdio: "inherit" });
 }
 const scen = JSON.parse(readFileSync(path.join(HERE, "scenarios.json"), "utf8"));
@@ -109,7 +106,7 @@ function hook(env, project, rel, text, n) {
 // machine's temp dir (macOS /var/folders/..., Linux /tmp, Windows C:\Users\...\Temp), so the bench counts each
 // as a fixed token. The same text then gives the same bytes on every OS and --check compares like with like.
 function fixedPaths(s, project) {
-  return s.split(path.dirname(path.join(BUNDLE, "hook.mjs"))).join("<bundle>").split(project).join("<project>");
+  return s.split(path.dirname(path.join(BUNDLE, "hook"))).join("<bundle>").split(project).join("<project>");
 }
 
 const tmp = realpathSync.native(mkdtempSync(path.join(tmpdir(), "cm-bench-fixtures-")));

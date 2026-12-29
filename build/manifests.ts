@@ -32,9 +32,7 @@ function devMeta(): DevMeta {
   return pkg as unknown as DevMeta;
 }
 const NODE_COMMAND = "node";
-const SERVER_BUNDLE = "server.mjs";
 const HELPER_BUNDLE = "helper.mjs";
-const HOOK_BUNDLE = "hook.mjs";
 const AGENT_FLAG = "--agent";
 const MS_PER_SECOND = 1000;
 const OWN_TOOL_GLOB = "ctx_.*";
@@ -250,8 +248,8 @@ const NODE_ENGINE = ">=" + NODE_MIN; // D1, the runtime check constant (D-PKG-ME
 // D1 "files = the release tree": every top-level name build.mjs writes, except package.json (npm always packs it).
 // build.mjs assertOutTree fails the build when the real tree and this list differ.
 export const OUT_FILES: readonly string[] = [
-  ".claude-plugin", CODEX_PLUGIN_DIR, ZCODE_PLUGIN_DIR, CLI_BUNDLE, "codex", "copilot", "fixtures", "gemini-extension.json", HELPER_BUNDLE, HOOK_BINARY_FILE, HOOK_BUNDLE, HOOKS_DIR, "omp", "opencode", "pi",
-  "qwen-extension.json", SERVER_BUNDLE, "skills", RELEASE_SUMS_FILE, "README.md", "LICENSE",
+  ".claude-plugin", CODEX_PLUGIN_DIR, ZCODE_PLUGIN_DIR, CLI_BUNDLE, "codex", "copilot", "fixtures", "gemini-extension.json", HELPER_BUNDLE, HOOK_BINARY_FILE, HOOKS_DIR, "omp", "opencode", "pi",
+  "qwen-extension.json", "skills", RELEASE_SUMS_FILE, "README.md", "LICENSE",
 ].slice().sort();
 // D-RN-REPO-1: npm provenance rejects a publish (E422) unless repository.url names the source repo. This is the
 // `npm pkg fix` form, so check-npm-tarball.mjs's "npm pkg fix is a no-op" gate still holds.

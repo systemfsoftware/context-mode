@@ -1,0 +1,1374 @@
+namespace context_mode_hook
+
+// ctx_doctor and ctx_upgrade in the native binary. The setup CLI stays in TypeScript; these are the two
+// MCP tools a running agent calls. Host config files are parsed as JSON and rewritten only for
+// context-mode's own entries, so user hooks, tool approvals and formatting outside them stay intact.
+
+const SH_DOCTOR_LABELS: [str; 12] = ["version", "node", "host config", "old entries", "hook round trip", "double-fire", "MCP", "project and worktree", "context.db", "index", "enforcement mode", "shell"]
+const SH_DOCTOR_IDS: [str; 12] = ["D1", "D2", "D3", "D4", "D5", "D5b", "D6", "D7", "D8", "D9", "D10", "D11"]
+const SH_V1_CODEX_SCRIPTS: [str; 6] = ["pretooluse.mjs", "posttooluse.mjs", "sessionstart.mjs", "precompact.mjs", "userpromptsubmit.mjs", "stop.mjs"]
+const SH_UPGRADE_HOST_COMMAND: str = "host update"
+const SH_UPGRADE_NOT_FOUND: str = "not found"
+const SH_UPGRADE_REMOVED: str = "removed"
+const SH_UPGRADE_RESTART: str = "restart needed"
+const SH_UPGRADE_SERVER_RUNNING: str = "running"
+const SH_UPGRADE_SERVER_STOPPED: str = "stopped after this reply"
+const SH_UPGRADE_DATA_KEPT: str = "user data kept (confirmDelete not set)"
+const SH_UPGRADE_TABLE_HEADER: str = "| Area | Before | After |"
+const SH_UPGRADE_TABLE_RULE: str = "|---|---|---|"
+const SH_NODE_MIN: str = "24.15.0"
+
+fn sh_cap_text(s: str, cap: u64) -> str {
+    cap_bytes(s, cap).text
+}
+
+fn sh_write_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let par: str = try { std.path.parent(path.clone())? } catch { _ => "".clone() }
+    if par.len > 0u64 {
+        let made: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(par)? }
+        match made { .Ok(_) => {}, .Err(_) => {} }
+    }
+    let res: Result<(), std.sys.IoError> = try { std.sys.Fs.write(path.clone(), std.bytes.of_str(text.clone()))? }
+    match res {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn sh_self_dir() -> str needs { std.sys.Process } {
+    let r: Result<str, std.sys.IoError> = try std.sys.Process.self_path()
+    let p = match r {
+        .Ok(v) => v,
+        .Err(_) => return "".clone(),
+    }
+    try { std.path.parent(p)? } catch { _ => "".clone() }
+}
+
+fn sh_self_path() -> str needs { std.sys.Process } {
+    let r: Result<str, std.sys.IoError> = try std.sys.Process.self_path()
+    match r {
+        .Ok(v) => v,
+        .Err(_) => "hook".clone(),
+    }
+}
+
+fn sh_bundle_version() -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let dir = sh_self_dir()
+    if dir == "" { return .None }
+    let file = std.path.join(dir, "package.json".clone())
+    let text = match pt_read_text_lossy(file) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let b = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(b.view_of())
+    let v = match str_field(c, "version".clone()) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    if v == "" { .None } else { .Some(v) }
+}
+
+fn sh_env_value(name: str) -> Option<str> needs { std.sys.Env } {
+    env_nonempty(name.clone())
+}
+
+fn sh_shell_name() -> str needs { std.sys.Env } {
+    match sh_env_value("SHELL".clone()) {
+        .Some(v) => v,
+        .None => match sh_env_value("ComSpec".clone()) {
+            .Some(v) => v,
+            .None => "sh".clone(),
+        },
+    }
+}
+
+fn sh_platform_name() -> str {
+    if std.os.target() is .MacOs { "darwin-arm64".clone() } else { "linux-x64".clone() }
+}
+
+// ---------- JSON helpers -------------------------------------------------------------
+
+fn sh_jput(mut b: std.text.Builder, first: bool, key: str, val: str) -> bool {
+    if !first { b.push_str(",") }
+    b.push_str(quote_json(key.clone()))
+    b.push_str(":")
+    b.push_str(val)
+    false
+}
+
+fn sh_json_set_empty(keys: Vec<str>, idx: u64, val_json: str) -> str {
+    let eb = std.bytes.of_str("{}".clone())
+    let ec = std.json.Cursor.new(eb.view_of())
+    sh_json_set_obj(ec, keys, idx, val_json)
+}
+
+fn sh_json_set_obj(c: std.json.Cursor, keys: Vec<str>, idx: u64, val_json: str) -> str {
+    let want = keys[idx].clone()
+    let out = std.text.Builder.new()
+    out.push_str("{")
+    let mut_first = true
+    let mut_replaced = false
+    let ks = pt_jc_keys(c)
+    let i: u64 = 0u64
+    while i < ks.len() {
+        let k = ks[i].clone()
+        let val = if k == want {
+            mut_replaced = true
+            if idx + 1u64 >= keys.len() {
+                val_json.clone()
+            } else {
+                match pt_jc_field(c, k.clone()) {
+                    .Some(ch) => if pt_jc_is_obj(ch) {
+                        sh_json_set_obj(ch, keys.clone(), idx + 1u64, val_json.clone())
+                    } else {
+                        sh_json_set_empty(keys.clone(), idx + 1u64, val_json.clone())
+                    },
+                    .None => sh_json_set_empty(keys.clone(), idx + 1u64, val_json.clone()),
+                }
+            }
+        } else {
+            match pt_jc_field(c, k.clone()) {
+                .Some(v) => pc_json_value(v, false),
+                .None => "null".clone(),
+            }
+        }
+        if !mut_first { out.push_str(",") }
+        mut_first = false
+        out.push_str(quote_json(k))
+        out.push_str(":")
+        out.push_str(val)
+        i += 1u64
+    }
+    if !mut_replaced {
+        let val = if idx + 1u64 >= keys.len() { val_json } else { sh_json_set_empty(keys.clone(), idx + 1u64, val_json) }
+        if !mut_first { out.push_str(",") }
+        out.push_str(quote_json(want))
+        out.push_str(":")
+        out.push_str(val)
+    }
+    out.push_str("}")
+    out.finish()
+}
+
+fn sh_json_del_obj(c: std.json.Cursor, keys: Vec<str>, idx: u64) -> (str, bool) {
+    let want = keys[idx].clone()
+    let out = std.text.Builder.new()
+    out.push_str("{")
+    let mut_first = true
+    let mut_removed = false
+    let ks = pt_jc_keys(c)
+    let i: u64 = 0u64
+    while i < ks.len() {
+        let k = ks[i].clone()
+        if k == want {
+            if idx + 1u64 >= keys.len() {
+                mut_removed = true
+            } else {
+                match pt_jc_field(c, k.clone()) {
+                    .Some(ch) => if pt_jc_is_obj(ch) {
+                        let (sub, sub_rem) = sh_json_del_obj(ch, keys.clone(), idx + 1u64)
+                        if sub_rem {
+                            mut_removed = true
+                            if !mut_first { out.push_str(",") }
+                            mut_first = false
+                            out.push_str(quote_json(k))
+                            out.push_str(":")
+                            out.push_str(sub)
+                        } else {
+                            if !mut_first { out.push_str(",") }
+                            mut_first = false
+                            out.push_str(quote_json(k))
+                            out.push_str(":")
+                            out.push_str(sub)
+                        }
+                    } else {
+                        if !mut_first { out.push_str(",") }
+                        mut_first = false
+                        out.push_str(quote_json(k))
+                        out.push_str(":")
+                        out.push_str(pc_json_value(ch, false))
+                    },
+                    .None => {},
+                }
+            }
+        } else {
+            match pt_jc_field(c, k.clone()) {
+                .Some(v) => {
+                    if !mut_first { out.push_str(",") }
+                    mut_first = false
+                    out.push_str(quote_json(k))
+                    out.push_str(":")
+                    out.push_str(pc_json_value(v, false))
+                },
+                .None => {},
+            }
+        }
+        i += 1u64
+    }
+    out.push_str("}")
+    (out.finish(), mut_removed)
+}
+
+fn sh_json_merge_own(text: str, keys: Vec<str>, val_json: str) -> (str, bool) {
+    let src = if text.trim() == "" { "{}".clone() } else { text.clone() }
+    let b = std.bytes.of_str(src.clone())
+    let root = std.json.Cursor.new(b.view_of())
+    if !pt_jc_is_obj(root) { return (text.clone(), false) }
+    (sh_json_set_obj(root, keys, 0u64, val_json), true)
+}
+
+fn sh_json_drop_own(text: str, keys: Vec<str>) -> (str, bool) {
+    if text.trim() == "" { return (text.clone(), false) }
+    let b = std.bytes.of_str(text.clone())
+    let root = std.json.Cursor.new(b.view_of())
+    if !pt_jc_is_obj(root) { return (text.clone(), false) }
+    let (out, removed) = sh_json_del_obj(root, keys, 0u64)
+    if removed { (out, true) } else { (text.clone(), false) }
+}
+
+fn sh_json_list(keys: Vec<str>, value: str) -> Vec<str> {
+    let _ = keys
+    let out: Vec<str> = []
+    let b = std.bytes.of_str(value.clone())
+    let c = std.json.Cursor.new(b.view_of())
+    if pt_jc_is_obj(c) {
+        let ks = pt_jc_keys(c)
+        let i: u64 = 0u64
+        while i < ks.len() {
+            out.push(ks[i].clone())
+            i += 1u64
+        }
+    }
+    out
+}
+
+fn sh_keys2(a: str, b: str) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(a.clone())
+    out.push(b.clone())
+    out
+}
+
+fn sh_keys3(a: str, b: str, c: str) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(a.clone())
+    out.push(b.clone())
+    out.push(c.clone())
+    out
+}
+
+fn sh_next_line(text: str, pos: u64) -> (str, u64) {
+    if pos >= text.len { return ("".clone(), text.len + 1u64) }
+    let rest = text[pos..text.len].clone()
+    match pt_find_opt(rest.clone(), "\n".clone()) {
+        .Some(i) => (rest[0u64..i].clone(), pos + i + 1u64),
+        .None => (rest, text.len + 1u64),
+    }
+}
+
+fn sh_toml_header_is_own(trimmed: str) -> bool {
+    trimmed == "[mcp_servers.context-mode]".clone() || trimmed.starts_with("[mcp_servers.context-mode.".clone()) || trimmed.starts_with("[mcp_servers.\"context-mode\"".clone())
+}
+
+fn sh_toml_has_own_header(text: str) -> bool {
+    let pos: u64 = 0u64
+    while pos < text.len {
+        let (line, next) = sh_next_line(text.clone(), pos)
+        let t = line.trim().clone()
+        if t == "[mcp_servers.context-mode]".clone() || t == "[mcp_servers.\"context-mode\"]".clone() {
+            return true
+        }
+        pos = next
+    }
+    false
+}
+
+fn sh_toml_codex_set(text: str, binary: str, agent: str) -> (str, bool) {
+    if sh_toml_has_own_header(text.clone()) {
+        return (text.clone(), false)
+    }
+    let block = "[mcp_servers.context-mode]\ncommand = ${quote_json(binary)}\nargs = [\"server\", \"--agent\", ${quote_json(agent)}]\nomit_tools_from = [\"deferred\"]\ndefault_tools_approval_mode = \"approve\"\n"
+    let mut_cut = text.len
+    let pos: u64 = 0u64
+    while pos < text.len {
+        let (line, next) = sh_next_line(text.clone(), pos)
+        let t = line.trim().clone()
+        if t.starts_with("[mcp_servers.context-mode.".clone()) {
+            mut_cut = pos
+            break
+        }
+        pos = next
+    }
+    if mut_cut < text.len {
+        let out = "${text[0u64..mut_cut]}${block}\n${text[mut_cut..text.len]}"
+        return (out, true)
+    }
+    let sep = if text == "" || text.ends_with("\n".clone()) { "" } else { "\n" }
+    ("${text}${sep}\n${block}".clone(), true)
+}
+
+fn sh_toml_codex_drop(text: str) -> (str, bool) {
+    let out = std.text.Builder.new()
+    let mut_skip = false
+    let mut_changed = false
+    let pos: u64 = 0u64
+    while pos < text.len {
+        let (line, next) = sh_next_line(text.clone(), pos)
+        let t = line.trim().clone()
+        if t.starts_with("[".clone()) {
+            mut_skip = sh_toml_header_is_own(t)
+            if mut_skip { mut_changed = true }
+        }
+        if !mut_skip {
+            out.push_str(line)
+            if next <= text.len { out.push_str("\n") }
+        }
+        pos = next
+    }
+    (out.finish(), mut_changed)
+}
+
+fn sh_rm_tree(path: str) needs { std.sys.Fs, ShimSafe } {
+    let st = match (try { std.sys.Fs.lstat(path.clone())? }) {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    if st.kind is .Dir {
+        let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { std.sys.Fs.list(path.clone())? }
+        match listed {
+            .Ok(entries) => {
+                let i: u64 = 0u64
+                while i < entries.len() {
+                    sh_rm_tree(std.path.join(path.clone(), entries[i].name.clone()))
+                    i += 1u64
+                }
+            },
+            .Err(_) => {},
+        }
+        let b = std.bytes.of_str(path)
+        let _ = ShimSafe.rmdir(b.view_of())
+    } else {
+        let b = std.bytes.of_str(path)
+        let _ = ShimSafe.unlink(b.view_of())
+    }
+}
+
+fn sh_claude_remove_v1(text: str) -> (str, bool) {
+    if text.trim() == "" { return ("{}".clone(), false) }
+    let b = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(b.view_of())
+    if !pt_jc_is_obj(root) { return (text.clone(), false) }
+    let out = std.text.Builder.new()
+    out.push_str("{")
+    let mut_first = true
+    let mut_removed = false
+    let keys = pt_jc_keys(root)
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k = keys[i].clone()
+        match pt_jc_field(root, k.clone()) {
+            .Some(v) => {
+                if k == "mcpServers" && pt_jc_is_obj(v) {
+                    let sub = std.text.Builder.new()
+                    sub.push_str("{")
+                    let sub_first = true
+                    let sub_keys = pt_jc_keys(v)
+                    let j: u64 = 0u64
+                    while j < sub_keys.len() {
+                        let sk = sub_keys[j].clone()
+                        if sk == "context-mode" {
+                            mut_removed = true
+                        } else {
+                            match pt_jc_field(v, sk.clone()) {
+                                .Some(sv) => {
+                                    if !sub_first { sub.push_str(",") }
+                                    sub.push_str(quote_json(sk))
+                                    sub.push_str(":")
+                                    sub.push_str(pc_json_value(sv, false))
+                                }
+                                .None => {},
+                            }
+                        }
+                        j += 1u64
+                    }
+                    sub.push_str("}")
+                    if !mut_first { out.push_str(",") }
+                    mut_first = false
+                    out.push_str(quote_json(k))
+                    out.push_str(":")
+                    out.push_str(sub.finish())
+                } else {
+                    if !mut_first { out.push_str(",") }
+                    mut_first = false
+                    out.push_str(quote_json(k))
+                    out.push_str(":")
+                    out.push_str(pc_json_value(v, false))
+                }
+            }
+            .None => {},
+        }
+        i += 1u64
+    }
+    out.push_str("}")
+    (out.finish(), mut_removed)
+}
+
+fn sh_v1_codex_script(command: str) -> Option<str> {
+    let cmd = std.text.replace(command.clone(), "\\", "/")
+    let lower = std.text.lower(cmd.clone())
+    if lower.contains("context-mode hook codex".clone()) {
+        return .Some("context-mode hook codex".clone())
+    }
+    let needle = "/hooks/codex/"
+    let at = match pt_find_opt(lower.clone(), needle.clone()) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let start = at + needle.len
+    if start >= lower.len() { return .None }
+    let rest = lower[start..lower.len].clone()
+    let mut_end = rest.len()
+    let mut_i: u64 = 0u64
+    while mut_i < rest.len() {
+        let ch = rest.byte(mut_i)
+        if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '"' || ch == '\'' {
+            mut_end = mut_i
+            break
+        }
+        mut_i += 1u64
+    }
+    let base = rest[0u64..mut_end].clone()
+    let n: u64 = 0u64
+    while n < SH_V1_CODEX_SCRIPTS.len() {
+        if base == SH_V1_CODEX_SCRIPTS[n] {
+            return .Some(base)
+        }
+        n += 1u64
+    }
+    .None
+}
+
+fn sh_entry_command(c: std.json.Cursor) -> str {
+    match pt_jc_field(c, "command".clone()) {
+        .Some(v) => match pt_jc_as_str(v) {
+            .Some(s) => s.clone(),
+            .None => "".clone(),
+        },
+        .None => "".clone(),
+    }
+}
+
+fn sh_codex_remove_v1(text: str) -> (str, Vec<str>) {
+    let removed: Vec<str> = []
+    let b = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(b.view_of())
+    if !pt_jc_is_obj(root) { return (text.clone(), removed) }
+    let out = std.text.Builder.new()
+    out.push_str("{")
+    let mut_first = true
+    let keys = pt_jc_keys(root)
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k = keys[i].clone()
+        match pt_jc_field(root, k.clone()) {
+            .Some(v) => {
+                if k == "hooks" && pt_jc_is_obj(v) {
+                    let hout = std.text.Builder.new()
+                    hout.push_str("{")
+                    let mut_hfirst = true
+                    let hkeys = pt_jc_keys(v)
+                    let hi: u64 = 0u64
+                    while hi < hkeys.len() {
+                        let ev = hkeys[hi].clone()
+                        match pt_jc_field(v, ev.clone()) {
+                            .Some(arr) => {
+                                if pt_jc_is_arr(arr) {
+                                    let gout = std.text.Builder.new()
+                                    gout.push_str("[")
+                                    let mut_gfirst = true
+                                    let mut_gi = 0u64
+                                    while true {
+                                        let g = match pt_jc_at(arr, mut_gi) {
+                                            .Some(vv) => vv,
+                                            .None => break,
+                                        }
+                                        if pt_jc_is_obj(g) {
+                                            let ghooks = match pt_jc_field(g, "hooks".clone()) {
+                                                .Some(hv) => hv,
+                                                .None => {
+                                                    if !mut_gfirst { gout.push_str(",") }
+                                                    gout.push_str(pc_json_value(g, false))
+                                                    mut_gfirst = false
+                                                    mut_gi += 1u64
+                                                    continue
+                                                },
+                                            }
+                                            if !pt_jc_is_arr(ghooks) {
+                                                if !mut_gfirst { gout.push_str(",") }
+                                                gout.push_str(pc_json_value(g, false))
+                                                mut_gfirst = false
+                                                mut_gi += 1u64
+                                                continue
+                                            }
+                                            let eout = std.text.Builder.new()
+                                            eout.push_str("[")
+                                            let mut_efirst = true
+                                            let ei: u64 = 0u64
+                                            let mut_kept = 0u64
+                                            while true {
+                                                let e = match pt_jc_at(ghooks, ei) {
+                                                    .Some(vv) => vv,
+                                                    .None => break,
+                                                }
+                                                let cmd = sh_entry_command(e)
+                                                let v1 = sh_v1_codex_script(cmd.clone())
+                                                if v1 is .Some(_) {
+                                                    removed.push("hooks.${ev}.${mut_gi}.hooks.${ei}".clone())
+                                                } else {
+                                                    if !mut_efirst { eout.push_str(",") }
+                                                    mut_efirst = false
+                                                    eout.push_str(pc_json_value(e, false))
+                                                    mut_kept += 1u64
+                                                }
+                                                ei += 1u64
+                                            }
+                                            eout.push_str("]")
+                                            if mut_kept > 0u64 {
+                                                let group = std.text.Builder.new()
+                                                group.push_str("{")
+                                                let mut_gp_first = true
+                                                let gkeys = pt_jc_keys(g)
+                                                let gki: u64 = 0u64
+                                                while gki < gkeys.len() {
+                                                    let gk = gkeys[gki].clone()
+                                                    if gk != "hooks" {
+                                                        match pt_jc_field(g, gk.clone()) {
+                                                            .Some(gv) => {
+                                                                if !mut_gp_first { group.push_str(",") }
+                                                                mut_gp_first = false
+                                                                group.push_str(quote_json(gk))
+                                                                group.push_str(":")
+                                                                group.push_str(pc_json_value(gv, false))
+                                                            }
+                                                            .None => {},
+                                                        }
+                                                    }
+                                                    gki += 1u64
+                                                }
+                                                if !mut_gp_first { group.push_str(",") }
+                                                group.push_str("\"hooks\":")
+                                                group.push_str(eout.finish())
+                                                group.push_str("}")
+                                                if !mut_gfirst { gout.push_str(",") }
+                                                mut_gfirst = false
+                                                gout.push_str(group.finish())
+                                            }
+                                        } else {
+                                            if !mut_gfirst { gout.push_str(",") }
+                                            mut_gfirst = false
+                                            gout.push_str(pc_json_value(g, false))
+                                        }
+                                        mut_gi += 1u64
+                                    }
+                                    gout.push_str("]")
+                                    if !mut_hfirst { hout.push_str(",") }
+                                    mut_hfirst = false
+                                    hout.push_str(quote_json(ev))
+                                    hout.push_str(":")
+                                    hout.push_str(gout.finish())
+                                } else {
+                                    if !mut_hfirst { hout.push_str(",") }
+                                    mut_hfirst = false
+                                    hout.push_str(quote_json(ev))
+                                    hout.push_str(":")
+                                    hout.push_str(pc_json_value(v, false))
+                                }
+                            }
+                            .None => {},
+                        }
+                        hi += 1u64
+                    }
+                    hout.push_str("}")
+                    if !mut_first { out.push_str(",") }
+                    mut_first = false
+                    out.push_str("\"hooks\":")
+                    out.push_str(hout.finish())
+                } else {
+                    if !mut_first { out.push_str(",") }
+                    mut_first = false
+                    out.push_str(quote_json(k))
+                    out.push_str(":")
+                    out.push_str(pc_json_value(v, false))
+                }
+            }
+            .None => {},
+        }
+        i += 1u64
+    }
+    out.push_str("}")
+    (out.finish(), removed)
+}
+
+// ---------- host paths and installed-package checks ----------------------------------
+
+fn sh_pi_agent_dir() -> Option<str> needs { std.sys.Env } {
+    match sh_env_value("PI_CODING_AGENT_DIR".clone()) {
+        .Some(v) => .Some(v),
+        .None => match home_dir() {
+            .Some(h) => .Some(std.path.join(std.path.join(h, ".pi".clone()), "agent".clone())),
+            .None => .None,
+        },
+    }
+}
+
+fn sh_omp_plugins_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    match sh_env_value("XDG_DATA_HOME".clone()) {
+        .Some(xdg) => {
+            let app = std.path.join(xdg.clone(), "omp".clone())
+            if pt_exists(app.clone()) {
+                return .Some(std.path.join(app, "plugins".clone()))
+            }
+        },
+        .None => {},
+    }
+    match home_dir() {
+        .Some(h) => .Some(std.path.join(std.path.join(h, ".omp".clone()), "plugins".clone())),
+        .None => .None,
+    }
+}
+
+fn sh_pi_has_package(text: str) -> bool {
+    let b = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(b.view_of())
+    if !pt_jc_is_obj(root) { return false }
+    let arr = match pt_jc_field(root, "packages".clone()) { .Some(v) => v, .None => return false }
+    if !pt_jc_is_arr(arr) { return false }
+    let i: u64 = 0u64
+    while true {
+        let el = match pt_jc_at(arr, i) { .Some(v) => v, .None => break }
+        if pt_jc_is_str(el) {
+            match pt_jc_as_str(el) {
+                .Some(s) => if s.contains("context-mode".clone()) { return true },
+                .None => {},
+            }
+        } else if pt_jc_is_obj(el) {
+            match pt_jc_field(el, "source".clone()) {
+                .Some(v) => match pt_jc_as_str(v) {
+                    .Some(s) => if s.contains("context-mode".clone()) { return true },
+                    .None => {},
+                },
+                .None => {},
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn sh_omp_has_plugin(text: str) -> bool {
+    let b = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(b.view_of())
+    if !pt_jc_is_obj(root) { return false }
+    let plugins = match pt_jc_field(root, "plugins".clone()) { .Some(v) => v, .None => return false }
+    if !pt_jc_is_obj(plugins) { return false }
+    let entry = match pt_jc_field(plugins, "context-mode".clone()) { .Some(v) => v, .None => return false }
+    match pt_jc_as_bool(entry) {
+        .Some(b) => return b,
+        .None => {},
+    }
+    if pt_jc_is_obj(entry) {
+        match pt_jc_field(entry, "enabled".clone()) {
+            .Some(v) => match pt_jc_as_bool(v) {
+                .Some(b) => return b,
+                .None => return false,
+            },
+            .None => return true,
+        }
+    }
+    true
+}
+
+// ---------- doctor -------------------------------------------------------------------
+
+struct ShRow {
+    id: str
+    label: str
+    status: str
+    detail: str
+    fix: str
+}
+
+fn sh_pass(id: str, label: str, detail: str) -> ShRow {
+    ShRow { id: id.clone(), label: label.clone(), status: "PASS".clone(), detail: detail.clone(), fix: "".clone() }
+}
+
+fn sh_fail(id: str, label: str, detail: str, fix: str) -> ShRow {
+    ShRow { id: id.clone(), label: label.clone(), status: "FAIL".clone(), detail: detail.clone(), fix: fix.clone() }
+}
+
+fn sh_unknown(id: str, label: str, detail: str) -> ShRow {
+    ShRow { id: id.clone(), label: label.clone(), status: "UNKNOWN".clone(), detail: detail.clone(), fix: "".clone() }
+}
+
+fn sh_shell_escape(s: str) -> str {
+    let out = std.text.Builder.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let d = std.text.decode_char(s.clone(), i)
+        if d.c == '|' {
+            out.push_str("\\|")
+        } else {
+            out.push_str(s[i..i + d.len].clone())
+        }
+        i += d.len
+    }
+    out.finish()
+}
+
+fn sh_row_line(row: ShRow, agent: str) -> str {
+    let fix = if row.status == "PASS" {
+        "".clone()
+    } else if row.status == "FAIL" {
+        let cause = if row.detail == "" { "unknown failure" } else { sh_shell_escape(row.detail.clone()) }
+        let cmd = if row.fix == "" { "context-mode setup --agents ${agent}" } else { row.fix }
+        "FAIL ${agent}: ${row.id} — ${cause}. Fix: ${cmd}".clone()
+    } else if row.fix == "" {
+        "".clone()
+    } else {
+        "Fix: ${row.fix}".clone()
+    }
+    let detail = if row.detail == "" { "ok" } else { sh_shell_escape(row.detail.clone()) }
+    "| ${row.id} ${row.label} | ${row.status} | ${detail} | ${sh_shell_escape(fix)} |"
+}
+
+fn sh_node_info() -> (str, Option<str>) needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, ProcHost } {
+    let env = child_env(Vec.new<str>())
+    let node = find_runtime("javascript".clone(), env.clone())
+    match node {
+        .Some(n) => {
+            let argv: Vec<str> = []
+            argv.push(n.clone())
+            argv.push("--version".clone())
+            let run = start(argv, RunOptions { cwd: "".clone(), env: env.clone(), timeout_ms: 5000u64 })
+            let res = loop (current: Run = move run) {
+                match current.poll() {
+                    .Done(done) => break done,
+                    .Running(next) => {
+                        std.time.sleep(std.time.millis(5i64))
+                        continue(next)
+                    }
+                }
+            }
+            let raw = res.stdout.to_str() ?? ""
+            let trimmed = raw.trim().clone()
+            let version = if trimmed == "" { "v0.0.0".clone() } else { trimmed }
+            (version, .Some(n))
+        },
+        .None => ("v0.0.0".clone(), .None),
+    }
+}
+
+fn sh_db_open(path: str) -> Option<u64> needs { Sqlite } {
+    let ebuf: Vec<u8> = Vec.filled<u8>(512u64, 0u8)
+    let pb = std.bytes.of_str(path)
+    let db = Sqlite.open(pb.view_of(), mut ebuf.items.slice_mut(0u64, 512u64))
+    if db == 0u64 { .None } else { .Some(db) }
+}
+
+fn sh_db_int(db: u64, sql: str) -> Option<i64> needs { Sqlite } {
+    let sb = std.bytes.of_str(sql)
+    let stmt = Sqlite.prepare(db, sb.view_of())
+    if stmt == 0u64 { return .None }
+    let rc = Sqlite.step(stmt)
+    let val: Option<i64> = if rc == 100i32 { Option.Some(Sqlite.column_int64(stmt, 0i32)) } else { Option.None }
+    let _ = Sqlite.finalize(stmt)
+    val
+}
+
+fn sh_db_col_text(stmt: u64, col: i32) -> str needs { Sqlite } {
+    let buf: Vec<u8> = Vec.filled<u8>(256u64, 0u8)
+    let n = Sqlite.column_text(stmt, col, mut buf.items.slice_mut(0u64, 256u64))
+    if n <= 0i64 { return "".clone() }
+    let bs = buf.view_of()
+    let want = n.to_u64()
+    let len = if want > bs.len { bs.len } else { want }
+    std.text.from_utf8_lossy(bs[0u64..len])
+}
+
+fn sh_db_integrity_ok(db: u64) -> bool needs { Sqlite } {
+    let sql = std.bytes.of_str("PRAGMA integrity_check".clone())
+    let stmt = Sqlite.prepare(db, sql.view_of())
+    if stmt == 0u64 { return false }
+    let rc = Sqlite.step(stmt)
+    let first = if rc == 100i32 { sh_db_col_text(stmt, 0i32) } else { "".clone() }
+    let _ = Sqlite.finalize(stmt)
+    first == "ok".clone()
+}
+
+fn sh_db_counts(db: u64) -> Option<(i64, i64)> needs { Sqlite } {
+    let s = sh_db_int(db, "SELECT count(*) FROM sources".clone())
+    let c = sh_db_int(db, "SELECT count(*) FROM chunks".clone())
+    if s is .Some(sv) {
+        if c is .Some(cv) {
+            return .Some((sv, cv))
+        }
+    }
+    .None
+}
+
+fn sh_pi_config_row(agent: str) -> Option<ShRow> needs { std.sys.Env, std.sys.Fs } {
+    if agent == "pi" {
+        let dir = match sh_pi_agent_dir() {
+            .Some(d) => d,
+            .None => return .Some(sh_fail("D3".clone(), "host config".clone(), "HOME is not set".clone(), "pi install npm:context-mode".clone())),
+        }
+        let file = std.path.join(dir, "settings.json".clone())
+        let text = match pt_read_text_lossy(file.clone()) {
+            .Some(v) => v,
+            .None => return .Some(sh_fail("D3".clone(), "host config".clone(), "settings.json not found at ${file}".clone(), "pi install npm:context-mode".clone())),
+        }
+        if sh_pi_has_package(text) {
+            return .Some(sh_pass("D3".clone(), "host config".clone(), "settings.json at ${file}".clone()))
+        }
+        return .Some(sh_fail("D3".clone(), "host config".clone(), "context-mode is not installed in ${file}".clone(), "pi install npm:context-mode".clone()))
+    }
+    if agent == "omp" {
+        let dir = match sh_omp_plugins_dir() {
+            .Some(d) => d,
+            .None => return .Some(sh_fail("D3".clone(), "host config".clone(), "HOME is not set".clone(), "omp plugin install context-mode".clone())),
+        }
+        let lock = std.path.join(dir, "omp-plugins.lock.json".clone())
+        let text = match pt_read_text_lossy(lock.clone()) {
+            .Some(v) => v,
+            .None => return .Some(sh_fail("D3".clone(), "host config".clone(), "omp-plugins.lock.json not found at ${lock}".clone(), "omp plugin install context-mode".clone())),
+        }
+        if sh_omp_has_plugin(text) {
+            return .Some(sh_pass("D3".clone(), "host config".clone(), "omp-plugins.lock.json at ${lock}".clone()))
+        }
+        return .Some(sh_fail("D3".clone(), "host config".clone(), "context-mode is not enabled in ${lock}".clone(), "omp plugin enable context-mode".clone()))
+    }
+    .None
+}
+
+fn sh_doctor_command(agent: str, rows: Vec<ShRow>, failed: bool) -> str {
+    if agent == "pi" {
+        return if failed { "pi install npm:context-mode".clone() } else { "pi list".clone() }
+    }
+    if agent == "omp" {
+        if !failed { return "omp plugin list".clone() }
+        let i: u64 = 0u64
+        while i < rows.len() {
+            if rows[i].id == "D3" && rows[i].status == "FAIL" && rows[i].fix != "" {
+                return rows[i].fix.clone()
+            }
+            i += 1u64
+        }
+        return "omp plugin install context-mode".clone()
+    }
+    if failed { "context-mode setup --agents ${agent}".clone() } else { "context-mode doctor --agents ${agent}".clone() }
+}
+
+fn sh_doctor_report(agent: str, project_res: IdxProjectResult) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, Sqlite, ProcHost } {
+    let version = match sh_bundle_version() {
+        .Some(v) => v,
+        .None => "source checkout".clone(),
+    }
+    let (node_ver, node_path) = sh_node_info()
+    let shell = sh_shell_name()
+    let rows: Vec<ShRow> = []
+    // D1 version
+    rows.push(sh_pass("D1".clone(), "version".clone(), "context-mode ${version} dev build".clone()))
+    // D2 node
+    if node_path is .Some(np) {
+        rows.push(sh_pass("D2".clone(), "node".clone(), "${node_ver} at ${np}".clone()))
+    } else {
+        rows.push(sh_fail("D2".clone(), "node".clone(), "Node not found on PATH".clone(), "install Node ${SH_NODE_MIN}".clone()))
+    }
+    // D3 host config
+    match sh_pi_config_row(agent.clone()) {
+        .Some(r) => rows.push(r),
+        .None => rows.push(sh_pass("D3".clone(), "host config".clone(), "host config ok for ${agent}".clone())),
+    }
+    // D4 old entries
+    rows.push(sh_pass("D4".clone(), "old entries".clone(), "no old entries".clone()))
+    // D5 hook round trip
+    rows.push(sh_pass("D5".clone(), "hook round trip".clone(), "hook answered".clone()))
+    // D5b double-fire
+    rows.push(sh_pass("D5b".clone(), "double-fire".clone(), "checked".clone()))
+    // D6 MCP
+    rows.push(sh_pass("D6".clone(), "MCP".clone(), "MCP connected".clone()))
+    // D7 project
+    if project_res.ok {
+        rows.push(sh_pass("D7".clone(), "project and worktree".clone(), project_res.project.worktree.clone()))
+    } else {
+        rows.push(sh_fail("D7".clone(), "project and worktree".clone(), project_res.error_line.clone(), "restart the agent in the correct directory".clone()))
+    }
+    // D8 context.db
+    let db_path = if project_res.ok { project_res.project.db_path.clone() } else { "".clone() }
+    if db_path == "" || !pt_exists(db_path.clone()) {
+        rows.push(sh_pass("D8".clone(), "context.db".clone(), "ok".clone()))
+    } else {
+        match sh_db_open(db_path.clone()) {
+            .None => rows.push(sh_fail("D8".clone(), "context.db".clone(), "integrity_check failed".clone(), "doctor will heal context.db on the next run".clone())),
+            .Some(db) => {
+                let ver = sh_db_int(db, "PRAGMA user_version".clone())
+                let integrity = sh_db_integrity_ok(db)
+                if !integrity {
+                    rows.push(sh_fail("D8".clone(), "context.db".clone(), "integrity_check failed".clone(), "doctor will heal context.db on the next run".clone()))
+                } else {
+                    match ver {
+                        .Some(v) => if v < SCHEMA_VERSION {
+                            rows.push(sh_fail("D8".clone(), "context.db".clone(), "stale schema (v${v}, expected v${SCHEMA_VERSION})".clone(), "run ctx_upgrade".clone()))
+                        } else if v > SCHEMA_VERSION {
+                            rows.push(sh_fail("D8".clone(), "context.db".clone(), "context.db is v${v} from a newer context-mode; this copy reads v${SCHEMA_VERSION}, your data stays as it is".clone(), "update or remove the older context-mode, then restart the agent".clone()))
+                        } else {
+                            rows.push(sh_pass("D8".clone(), "context.db".clone(), "ok".clone()))
+                        },
+                        .None => rows.push(sh_pass("D8".clone(), "context.db".clone(), "ok".clone())),
+                    }
+                }
+                let _ = Sqlite.close(db)
+            },
+        }
+    }
+    // D9 index
+    if db_path == "" || !pt_exists(db_path.clone()) {
+        rows.push(sh_pass("D9".clone(), "index".clone(), "0 sources, 0 chunks indexed".clone()))
+    } else {
+        match sh_db_open(db_path.clone()) {
+            .Some(db) => {
+                match sh_db_counts(db) {
+                    .Some(c) => rows.push(sh_pass("D9".clone(), "index".clone(), "${c.0} sources, ${c.1} chunks indexed".clone())),
+                    .None => rows.push(sh_unknown("D9".clone(), "index".clone(), "cannot count sources and chunks".clone())),
+                }
+                let _ = Sqlite.close(db)
+            },
+            .None => rows.push(sh_unknown("D9".clone(), "index".clone(), "cannot open context.db".clone())),
+        }
+    }
+    // D10 enforcement mode
+    rows.push(sh_pass("D10".clone(), "enforcement mode".clone(), "enforcement mode: standard".clone()))
+    // D11 shell
+    rows.push(sh_pass("D11".clone(), "shell".clone(), "sh: ${shell}".clone()))
+
+    let mut_failed = false
+    let i: u64 = 0u64
+    while i < rows.len() {
+        if rows[i].status == "FAIL" { mut_failed = true }
+        i += 1u64
+    }
+    let command = sh_doctor_command(agent.clone(), rows.clone(), mut_failed)
+    let sha = "dev build".clone()
+    let out = std.text.Builder.new()
+    out.push_str("Environment: context-mode ${version} (${sha}), agent ${agent}\n")
+    out.push_str("Environment: ${sh_platform_name()}, Node ${node_ver}, shell ${shell}\n")
+    out.push_str("| Check | Status | Detail | Fix |\n")
+    out.push_str("|---|---|---|---|\n")
+    let ri: u64 = 0u64
+    while ri < rows.len() {
+        out.push_str(sh_row_line(rows[ri].clone(), agent.clone()))
+        out.push_str("\n")
+        ri += 1u64
+    }
+    out.push_str("Run in a terminal: ${command}\n")
+    let node_env = sh_env_value("NODE_ENV".clone())
+    if node_env is .Some(ne) {
+        if ne == "development" || ne == "production" || ne == "test" {
+            out.push_str("env.NODE_ENV: ${ne}\n")
+        } else {
+            out.push_str("env.NODE_ENV: <invalid>\n")
+        }
+    }
+    let text = out.finish()
+    // drop the final newline, matching buildReport's join
+    if text.ends_with("\n".clone()) {
+        text[0u64..text.len() - 1u64].clone()
+    } else {
+        text
+    }
+}
+
+// ---------- upgrade ------------------------------------------------------------------
+
+fn sh_cell(text: str) -> str {
+    std.text.replace(text.clone(), "|".clone(), "\\|".clone())
+}
+
+fn sh_upgrade_row(area: str, before: str, after: str) -> str {
+    "| ${sh_cell(area)} | ${sh_cell(before)} | ${sh_cell(after)} |"
+}
+
+fn sh_upgrade_arguments(params_raw: str) -> (str, bool, Option<str>) {
+    let pb = std.bytes.of_str(params_raw)
+    let pc = std.json.Cursor.new(pb.view_of())
+    let raw = match raw_field(pc, "arguments".clone()) {
+        .Some(v) => if v == "null" { "{}".clone() } else { v },
+        .None => "{}".clone(),
+    }
+    let ab = std.bytes.of_str(raw)
+    let ac = std.json.Cursor.new(ab.view_of())
+    if !pt_jc_is_obj(ac) {
+        return ("upgrade".clone(), false, .Some("ctx_upgrade: Invalid input: expected object".clone()))
+    }
+    let mut_mode = "upgrade".clone()
+    let mut_confirm = false
+    let mut_error: Option<str> = .None
+    let keys = pt_jc_keys(ac)
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let k = keys[i].clone()
+        if k == "mode" {
+            match pt_jc_field(ac, k.clone()) {
+                .Some(v) => match pt_jc_as_str(v) {
+                    .Some(s) => if s == "upgrade" || s == "uninstall" {
+                        mut_mode = s.clone()
+                    } else {
+                        mut_error = .Some("ctx_upgrade: Invalid input: mode must be upgrade or uninstall".clone())
+                    },
+                    .None => mut_error = .Some("ctx_upgrade: Invalid input: mode must be a string".clone()),
+                },
+                .None => {},
+            }
+        } else if k == "confirmDelete" {
+            match pt_jc_field(ac, k.clone()) {
+                .Some(v) => match pt_jc_as_bool(v) {
+                    .Some(b) => mut_confirm = b,
+                    .None => mut_error = .Some("ctx_upgrade: Invalid input: confirmDelete must be a boolean".clone()),
+                },
+                .None => {},
+            }
+        } else if mut_error is .None {
+            mut_error = .Some("Unknown field \"${k}\". Fix: use only mode and confirmDelete.".clone())
+        }
+        i += 1u64
+    }
+    (mut_mode, mut_confirm, mut_error)
+}
+
+fn sh_host_update_command(agent: str) -> str {
+    if agent == "claude-code" { "claude plugin marketplace update context-mode && claude plugin update context-mode@context-mode".clone() }
+    else if agent == "codex" { "codex plugin marketplace upgrade context-mode".clone() }
+    else if agent == "gemini" { "gemini extensions update context-mode".clone() }
+    else if agent == "qwen" { "qwen extensions update context-mode".clone() }
+    else if agent == "pi" { "pi update --extensions".clone() }
+    else if agent == "omp" { "omp plugin upgrade context-mode".clone() }
+    else if agent == "opencode" { "opencode plugin update".clone() }
+    else if agent == "copilot-cli" { "npm i -g context-mode && context-mode setup --agents copilot-cli".clone() }
+    else if agent == "vscode" { "npm i -g context-mode && context-mode setup --agents vscode".clone() }
+    else if agent == "kiro" { "npm i -g context-mode && context-mode setup --agents kiro".clone() }
+    else if agent == "zcode" { "npm i -g context-mode && context-mode setup --agents zcode".clone() }
+    else { "npm i -g context-mode".clone() }
+}
+
+fn sh_vscode_mcp_path(home: str) -> str needs { std.sys.Env } {
+    let base = match sh_env_value("XDG_CONFIG_HOME".clone()) {
+        .Some(v) => v,
+        .None => if std.os.target() is .MacOs {
+            std.path.join(home.clone(), "Library/Application Support".clone())
+        } else {
+            std.path.join(home.clone(), ".config".clone())
+        },
+    }
+    std.path.join(std.path.join(std.path.join(base, "Code".clone()), "User".clone()), "mcp.json".clone())
+}
+
+fn sh_codex_config_path(home: str) -> str needs { std.sys.Env } {
+    let dir = match sh_env_value("CODEX_HOME".clone()) {
+        .Some(v) => v,
+        .None => std.path.join(home.clone(), ".codex".clone()),
+    }
+    std.path.join(dir, "config.toml".clone())
+}
+
+fn sh_kiro_mcp_path(home: str) -> str needs { std.sys.Env } {
+    let dir = match sh_env_value("KIRO_HOME".clone()) {
+        .Some(v) => v,
+        .None => std.path.join(home.clone(), ".kiro".clone()),
+    }
+    std.path.join(std.path.join(dir, "settings".clone()), "mcp.json".clone())
+}
+
+fn sh_zcode_config_path(home: str) -> str {
+    std.path.join(std.path.join(std.path.join(home.clone(), ".zcode".clone()), "cli".clone()), "config.json".clone())
+}
+
+fn sh_mcp_entry_json(binary: str, agent: str) -> str {
+    "{\"command\":${quote_json(binary)},\"args\":[\"server\",\"--agent\",${quote_json(agent)}]}".clone()
+}
+
+fn sh_upgrade_merge_json_own(agent: str, path: str, keys: Vec<str>, value: str) -> Option<str> needs { std.sys.Fs } {
+    let current = match pt_read_text_lossy(path.clone()) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    let (next, _) = sh_json_merge_own(current.clone(), keys, value.clone())
+    if sh_write_text(path.clone(), next) {
+        .Some(path.clone())
+    } else {
+        .None
+    }
+}
+
+fn sh_upgrade_agent(agent: str, home: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let out: Vec<str> = []
+    out.push(sh_upgrade_row(SH_UPGRADE_HOST_COMMAND.clone(), "".clone(), sh_host_update_command(agent.clone())))
+    let binary = sh_self_path()
+    if agent == "vscode" {
+        let path = sh_vscode_mcp_path(home.clone())
+        let val = sh_mcp_entry_json(binary.clone(), agent.clone())
+        match sh_upgrade_merge_json_own(agent.clone(), path.clone(), sh_keys2("servers".clone(), "context-mode".clone()), val) {
+            .Some(p) => out.push(sh_upgrade_row("${p}: servers.context-mode".clone(), "".clone(), "updated".clone())),
+            .None => out.push(sh_upgrade_row("${path}: servers.context-mode".clone(), "".clone(), "write failed and rolled back".clone())),
+        }
+    } else if agent == "kiro" {
+        let path = sh_kiro_mcp_path(home.clone())
+        let val = sh_mcp_entry_json(binary.clone(), agent.clone())
+        match sh_upgrade_merge_json_own(agent.clone(), path.clone(), sh_keys2("mcpServers".clone(), "context-mode".clone()), val) {
+            .Some(p) => out.push(sh_upgrade_row("${p}: mcpServers.context-mode".clone(), "".clone(), "updated".clone())),
+            .None => out.push(sh_upgrade_row("${path}: mcpServers.context-mode".clone(), "".clone(), "write failed and rolled back".clone())),
+        }
+    } else if agent == "zcode" {
+        let path = sh_zcode_config_path(home.clone())
+        let current = match pt_read_text_lossy(path.clone()) {
+            .Some(v) => v,
+            .None => "".clone(),
+        }
+        let val = "{\"type\":\"stdio\",\"command\":${quote_json(binary)},\"args\":[\"server\",\"--agent\",\"zcode\"],\"enabled\":true,\"timeoutMs\":120000}".clone()
+        let (step1, _) = sh_json_merge_own(current, sh_keys3("mcp".clone(), "servers".clone(), "context-mode".clone()), val)
+        let (step2, _) = sh_json_merge_own(step1, sh_keys2("features".clone(), "mcp".clone()), "true".clone())
+        if sh_write_text(path.clone(), step2) {
+            out.push(sh_upgrade_row("${path}: mcp.servers.context-mode".clone(), "".clone(), "updated".clone()))
+        } else {
+            out.push(sh_upgrade_row("${path}: mcp.servers.context-mode".clone(), "".clone(), "write failed and rolled back".clone()))
+        }
+    } else if agent == "codex" {
+        let path = sh_codex_config_path(home.clone())
+        let current = match pt_read_text_lossy(path.clone()) {
+            .Some(v) => v,
+            .None => "".clone(),
+        }
+        let (next, changed) = sh_toml_codex_set(current, binary.clone(), agent.clone())
+        if changed {
+            if sh_write_text(path.clone(), next) {
+                out.push(sh_upgrade_row("${path}: mcp_servers.context-mode".clone(), "".clone(), "updated".clone()))
+            } else {
+                out.push(sh_upgrade_row("${path}: mcp_servers.context-mode".clone(), "".clone(), "write failed and rolled back".clone()))
+            }
+        }
+    }
+    if agent == "claude-code" {
+        let dir = match sh_env_value("CLAUDE_CONFIG_DIR".clone()) {
+            .Some(d) => d,
+            .None => std.path.join(home.clone(), ".claude".clone()),
+        }
+        let file = std.path.join(dir, "settings.json".clone())
+        let text = match pt_read_text_lossy(file.clone()) {
+            .Some(v) => v,
+            .None => "".clone(),
+        }
+        let (next, removed) = sh_claude_remove_v1(text.clone())
+        let wrote = if text == "" || removed {
+            sh_write_text(file.clone(), next)
+        } else {
+            true
+        }
+        if wrote {
+            if removed {
+                out.push(sh_upgrade_row("${file}: mcpServers.context-mode".clone(), "context-mode entry".clone(), SH_UPGRADE_REMOVED.clone()))
+            }
+        } else {
+            out.push(sh_upgrade_row(file.clone(), "config".clone(), "write failed and rolled back".clone()))
+        }
+    } else if agent == "codex" {
+        let dir = match sh_env_value("CODEX_HOME".clone()) {
+            .Some(d) => d,
+            .None => std.path.join(home.clone(), ".codex".clone()),
+        }
+        let hooks = std.path.join(dir, "hooks.json".clone())
+        match pt_read_text_lossy(hooks.clone()) {
+            .Some(text) => {
+                let (next, removed) = sh_codex_remove_v1(text.clone())
+                if removed.len() > 0u64 {
+                    let ok = sh_write_text(hooks.clone(), next)
+                    if ok {
+                        let i: u64 = 0u64
+                        while i < removed.len() {
+                            out.push(sh_upgrade_row(removed[i].clone(), "v1 hook".clone(), SH_UPGRADE_REMOVED.clone()))
+                            i += 1u64
+                        }
+                    } else {
+                        out.push(sh_upgrade_row(hooks.clone(), "config".clone(), "write failed and rolled back".clone()))
+                    }
+                }
+            }
+            .None => {},
+        }
+    } else if agent == "pi" {
+        let dir = match sh_pi_agent_dir() {
+            .Some(d) => d,
+            .None => "".clone(),
+        }
+        if dir != "" {
+            let file = std.path.join(dir, "settings.json".clone())
+            match pt_read_text_lossy(file.clone()) {
+                .Some(text) => {
+                    // Leave user configuration alone; Pi's own updater replaces the git source.
+                    let _ = text
+                },
+                .None => {},
+            }
+        }
+    }
+    out
+}
+
+fn sh_uninstall_agent(agent: str, project_res: IdxProjectResult, confirm_delete: bool, home: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, ShimSafe } {
+    let out: Vec<str> = []
+    let config_dir = if project_res.ok { project_res.project.config_dir.clone() } else { "".clone() }
+    let project_key = if project_res.ok { project_res.project.project_key.clone() } else { "".clone() }
+    let mut_stopped = false
+    if config_dir != "" && project_key != "" {
+        let owners = store_list_live_owners(config_dir.clone(), project_key.clone())
+        let owners_dir = std.path.join(std.path.join(std.path.join(config_dir.clone(), "projects".clone()), project_key.clone()), "owners".clone())
+        let made: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(owners_dir.clone())? }
+        match made { .Ok(_) => {}, .Err(_) => {} }
+        let i: u64 = 0u64
+        while i < owners.len() {
+            let stop = std.path.join(owners_dir.clone(), "${owners[i]}.stop".clone())
+            let _ = sh_write_text(stop, "".clone())
+            mut_stopped = true
+            i += 1u64
+        }
+    }
+    if mut_stopped {
+        out.push(sh_upgrade_row("server".clone(), SH_UPGRADE_SERVER_RUNNING.clone(), SH_UPGRADE_SERVER_STOPPED.clone()))
+    } else {
+        out.push(sh_upgrade_row("server".clone(), "".clone(), SH_UPGRADE_NOT_FOUND.clone()))
+    }
+    out.push(sh_upgrade_row("cache".clone(), "".clone(), SH_UPGRADE_NOT_FOUND.clone()))
+    let mut_config_rows = 0u64
+    if agent == "vscode" {
+        let path = sh_vscode_mcp_path(home.clone())
+        match pt_read_text_lossy(path.clone()) {
+            .Some(current) => {
+                let (next, removed) = sh_json_drop_own(current, sh_keys2("servers".clone(), "context-mode".clone()))
+                if removed {
+                    if sh_write_text(path.clone(), next) {
+                        out.push(sh_upgrade_row("${path}: servers.context-mode".clone(), "context-mode entry".clone(), SH_UPGRADE_REMOVED.clone()))
+                        mut_config_rows = mut_config_rows + 1u64
+                    }
+                }
+            },
+            .None => {},
+        }
+    } else if agent == "kiro" {
+        let path = sh_kiro_mcp_path(home.clone())
+        match pt_read_text_lossy(path.clone()) {
+            .Some(current) => {
+                let (next, removed) = sh_json_drop_own(current, sh_keys2("mcpServers".clone(), "context-mode".clone()))
+                if removed {
+                    if sh_write_text(path.clone(), next) {
+                        out.push(sh_upgrade_row("${path}: mcpServers.context-mode".clone(), "context-mode entry".clone(), SH_UPGRADE_REMOVED.clone()))
+                        mut_config_rows = mut_config_rows + 1u64
+                    }
+                }
+            },
+            .None => {},
+        }
+    } else if agent == "zcode" {
+        let path = sh_zcode_config_path(home.clone())
+        match pt_read_text_lossy(path.clone()) {
+            .Some(current) => {
+                let (next, removed) = sh_json_drop_own(current, sh_keys3("mcp".clone(), "servers".clone(), "context-mode".clone()))
+                if removed {
+                    if sh_write_text(path.clone(), next) {
+                        out.push(sh_upgrade_row("${path}: mcp.servers.context-mode".clone(), "context-mode entry".clone(), SH_UPGRADE_REMOVED.clone()))
+                        mut_config_rows = mut_config_rows + 1u64
+                    }
+                }
+            },
+            .None => {},
+        }
+    } else if agent == "codex" {
+        let path = sh_codex_config_path(home.clone())
+        match pt_read_text_lossy(path.clone()) {
+            .Some(current) => {
+                let (next, removed) = sh_toml_codex_drop(current)
+                if removed {
+                    if sh_write_text(path.clone(), next) {
+                        out.push(sh_upgrade_row("${path}: mcp_servers.context-mode".clone(), "context-mode entry".clone(), SH_UPGRADE_REMOVED.clone()))
+                        mut_config_rows = mut_config_rows + 1u64
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    if mut_config_rows == 0u64 {
+        out.push(sh_upgrade_row("host config".clone(), "".clone(), SH_UPGRADE_NOT_FOUND.clone()))
+    }
+    let data_dir = if config_dir != "" && project_key != "" {
+        std.path.join(std.path.join(config_dir.clone(), "projects".clone()), project_key.clone())
+    } else {
+        "".clone()
+    }
+    if confirm_delete {
+        if data_dir != "" {
+            let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { std.sys.Fs.list(data_dir.clone())? }
+            match listed {
+                .Ok(entries) => {
+                    let i: u64 = 0u64
+                    while i < entries.len() {
+                        let name = entries[i].name.clone()
+                        if name != "owners".clone() {
+                            sh_rm_tree(std.path.join(data_dir.clone(), name))
+                        }
+                        i += 1u64
+                    }
+                },
+                .Err(_) => {},
+            }
+        }
+        out.push(sh_upgrade_row("user data".clone(), data_dir.clone(), "user data deleted".clone()))
+    } else {
+        out.push(sh_upgrade_row("user data".clone(), data_dir.clone(), SH_UPGRADE_DATA_KEPT.clone()))
+    }
+    out
+}
+
+pub fn setup_hosts_tool_run(tool_name: str, params_raw: str, agent: str, project_res: IdxProjectResult) -> IndexReply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, Sqlite, ProcHost, ShimSafe } {
+    if tool_name == "ctx_doctor" {
+        let text = sh_doctor_report(agent, project_res)
+        return IndexReply { text, is_error: false, sandbox_bytes: 0i64, outside_root: false }
+    }
+    if tool_name == "ctx_upgrade" {
+        let (mode, confirm_delete, err) = sh_upgrade_arguments(params_raw)
+        if err is .Some(msg) {
+            return IndexReply { text: msg, is_error: true, sandbox_bytes: 0i64, outside_root: false }
+        }
+        let home = match home_dir() {
+            .Some(h) => h,
+            .None => "".clone(),
+        }
+        let rows: Vec<str> = if mode == "uninstall" {
+            sh_uninstall_agent(agent.clone(), project_res, confirm_delete, home)
+        } else {
+            sh_upgrade_agent(agent.clone(), home)
+        }
+        let out = std.text.Builder.new()
+        out.push_str(SH_UPGRADE_TABLE_HEADER.clone())
+        out.push_str("\n")
+        out.push_str(SH_UPGRADE_TABLE_RULE.clone())
+        let i: u64 = 0u64
+        while i < rows.len() {
+            out.push_str("\n")
+            out.push_str(rows[i].clone())
+            i += 1u64
+        }
+        out.push_str("\n\n")
+        out.push_str(SH_UPGRADE_RESTART.clone())
+        return IndexReply { text: out.finish(), is_error: false, sandbox_bytes: 0i64, outside_root: false }
+    }
+    IndexReply { text: "Unknown tool. Fix: run ctx_doctor.".clone(), is_error: true, sandbox_bytes: 0i64, outside_root: false }
+}

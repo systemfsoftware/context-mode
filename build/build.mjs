@@ -17,8 +17,7 @@
 // Failure: one stderr line `build failed: <reason>` and exit 1 (impl/13 §1).
 import { readFileSync, writeFileSync, renameSync, rmSync, mkdirSync, readdirSync, copyFileSync, existsSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { z } from "zod/v4";
+import { fileURLToPath } from "node:url";
 import * as esbuild from "esbuild"; // devDependency only, pinned 0.24.0 (A14); never shipped (ADR-0002 GS7)
 import {
   TOOL_ORDER,
@@ -56,9 +55,6 @@ const COMMAND_SKILLS = Object.freeze(["ctx-stats", "ctx-doctor", "ctx-upgrade"])
 
 // impl/13 §2.2 step 2 table, rows whose entry exists (D-M0-8). Output paths are relative to outDir.
 const BUNDLES = Object.freeze([
-  { name: "server", entry: "src/entries/server.ts", out: "server.mjs" },
-  // D-CI-PERF-3: the hook is spawned once per tool call, so its parse+compile time is on every call; minified.
-  { name: "hook", entry: "src/entries/hook.ts", out: "hook.mjs", minify: true },
   { name: "pi", entry: "src/entries/pi.ts", out: "pi/index.js" }, // impl/13 §2.2 step 2 (D-M5-arch-1)
   { name: "opencode", entry: "src/entries/opencode.ts", out: "opencode/plugin.js" }, // impl/13 §2.2 step 2 (D-M5-P2-1)
   // ADR-0019 D1 (PO-NPM-2): the npm bin; the shebang lets the npm bin link run it.
@@ -239,18 +235,6 @@ async function writeGeneratedPrompt() {
     const tmp = `${GENERATED}.${process.pid}.tmp`;
     writeFileSync(tmp, text);
     renameSync(tmp, GENERATED);
-  }
-  // Compare schemas still declared in registry.ts against blood/hook/tools.json after the generated
-  // module exists, so a fresh checkout can import the registry.
-  const { TOOLS } = await import(pathToFileURL(path.join(REPO_ROOT, "src", "core", "tools", "registry.ts")).href);
-  for (const tool of TOOLS) {
-    const schema = z.toJSONSchema(tool.schema, { target: "draft-2020-12", io: "input" });
-    const expected = JSON.stringify({ type: "object", ...schema });
-    const listed = toolSchemas[tool.name];
-    if (listed === undefined) throw new BuildError(`blood/hook/tools.json has no schema for ${tool.name}`);
-    if (JSON.stringify(listed) !== expected) {
-      throw new BuildError(`blood/hook/tools.json schema for ${tool.name} differs from registry.ts`);
-    }
   }
   const rawText = (s) => {
     if (s.includes('"#')) throw new BuildError("prompt content contains a raw-string terminator");
