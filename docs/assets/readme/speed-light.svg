@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 220" width="600" height="220" role="img" aria-labelledby="t d">
+<title id="t">Median time on the built binary (ms)</title>
+<desc id="d">Median of 25 runs: PreToolUse deny 1.3 milliseconds, MCP ctx_index 2.3 milliseconds, MCP ctx_search 3.1 milliseconds. Axis starts at zero.</desc>
+<g font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+<text x="16" y="28" fill="#1f2328" font-size="18" font-weight="600">Median time on the built binary (ms)</text>
+<text x="138" y="74" fill="#1f2328" font-size="17" text-anchor="end">PreToolUse deny</text>
+<rect x="150" y="52" width="113.8" height="28" fill="#dc1f3a"/>
+<text x="273.8" y="72" fill="#1f2328" font-size="17" font-weight="600">1.3 ms</text>
+<text x="138" y="112" fill="#1f2328" font-size="17" text-anchor="end">MCP ctx_index</text>
+<rect x="150" y="90" width="199.5" height="28" fill="#dc1f3a"/>
+<text x="359.5" y="110" fill="#1f2328" font-size="17" font-weight="600">2.3 ms</text>
+<text x="138" y="150" fill="#1f2328" font-size="17" text-anchor="end">MCP ctx_search</text>
+<rect x="150" y="128" width="266.9" height="28" fill="#dc1f3a"/>
+<text x="426.9" y="148" fill="#1f2328" font-size="17" font-weight="600">3.1 ms</text>
+<line x1="150" y1="168" x2="150" y2="174" stroke="#57606a" stroke-width="1"/><text x="150" y="196" fill="#57606a" font-size="15" text-anchor="middle">0</text><line x1="237.5" y1="168" x2="237.5" y2="174" stroke="#57606a" stroke-width="1"/><text x="237.5" y="196" fill="#57606a" font-size="15" text-anchor="middle">1</text><line x1="325" y1="168" x2="325" y2="174" stroke="#57606a" stroke-width="1"/><text x="325" y="196" fill="#57606a" font-size="15" text-anchor="middle">2</text><line x1="412.5" y1="168" x2="412.5" y2="174" stroke="#57606a" stroke-width="1"/><text x="412.5" y="196" fill="#57606a" font-size="15" text-anchor="middle">3</text><line x1="500" y1="168" x2="500" y2="174" stroke="#57606a" stroke-width="1"/><text x="500" y="196" fill="#57606a" font-size="15" text-anchor="middle">4</text>
+<line x1="150" y1="44" x2="150" y2="168" stroke="#57606a" stroke-width="1.5"/>
+<line x1="150" y1="168" x2="500" y2="168" stroke="#57606a" stroke-width="1.5"/>
+</g>
+</svg>

@@ -219,17 +219,16 @@ describe("ADR-0023 native install commands per host", { concurrency: CONC }, () 
     assert.ok(!fb.includes("first block is the npm route"), "a fallback host may open with npm: " + fb);
   });
 
-  test("install-native: both README files list every host with its native install and update command", () => {
-    for (const file of [["README.md"], ["docs", "install", "README.md"]]) {
-      const text = read(...file);
-      for (const [id, [install, update]] of Object.entries(NATIVE)) {
-        // D-README-FIX-1: README.md shows the install commands as fence lines, so it checks the plain command.
-        for (const cmd of [...install, ...update]) assert.ok(text.includes(file.length === 1 ? cmd : `\`${cmd}\``), `${file.join("/")} lacks ${cmd} (${id})`);
-      }
-      assert.ok(!text.includes("prerelease tag") && !text.includes("current 2.0 release tag"), `${file.join("/")} still names the preview tag`);
-      assert.ok(text.includes("context-mode doctor"), `${file.join("/")} lacks doctor`);
-      assert.ok(!text.includes("node -e"), `${file.join("/")} has node -e`);
+  test("install-native: the install guide lists every host with its native install and update command, and the root README points to it", () => {
+    const guide = read("docs", "install", "README.md");
+    for (const [id, [install, update]] of Object.entries(NATIVE)) {
+      for (const cmd of [...install, ...update]) assert.ok(guide.includes(`\`${cmd}\``), `docs/install/README.md lacks ${cmd} (${id})`);
     }
+    assert.ok(!guide.includes("prerelease tag") && !guide.includes("current 2.0 release tag"), "docs/install/README.md still names the preview tag");
+    assert.ok(guide.includes("context-mode doctor"), "docs/install/README.md lacks doctor");
+    assert.ok(!guide.includes("node -e"), "docs/install/README.md has node -e");
+    const readme = read("README.md");
+    assert.ok(readme.includes("](docs/install/README.md#per-agent-install-update-check-and-remove)"), "README.md points at the per-agent install guide");
   });
 
   // Trunk on main (merge-day ticket): main holds v2 and is the only source, so every command a user copies is the
@@ -386,7 +385,7 @@ describe("ADR-0023 simple wording", { concurrency: CONC }, () => {
     const bad = files.flatMap((f) => checkSimpleLines(path.relative(REPO, f), readFileSync(f, "utf8")));
     assert.deepEqual(bad, []);
     const pages = Object.fromEntries(readdirSync(DIR).filter((f) => f.endsWith(".md")).map((f) => [f, readFileSync(path.join(DIR, f), "utf8")]));
-    pages["README.md"] = readFileSync(path.join(REPO, "README.md"), "utf8");
+    pages["../../README.md"] = readFileSync(path.join(REPO, "README.md"), "utf8");
     assert.deepEqual(checkSimplePages(pages), []);
   });
 
