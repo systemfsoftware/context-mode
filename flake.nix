@@ -20,12 +20,20 @@
       sqliteAmalgamation = pkgs: import ./nix/sqlite-amalgamation.nix {
         inherit (pkgs) lib fetchurl stdenvNoCC unzip;
       };
+
+      contextMode = pkgs: pkgs.callPackage ./nix/context-mode.nix {
+        blood = blood pkgs;
+        sqliteAmalgamation = sqliteAmalgamation pkgs;
+        src = self;
+        rev = self.rev or null;
+      };
     in
     {
       packages = forEachSystem (pkgs: {
         blood = blood pkgs;
         sqlite-amalgamation = sqliteAmalgamation pkgs;
-        default = blood pkgs;
+        context-mode = contextMode pkgs;
+        default = contextMode pkgs;
       });
 
       devShells = forEachSystem (pkgs:
@@ -58,6 +66,7 @@
       checks = forEachSystem (pkgs: {
         blood = blood pkgs;
         sqlite-amalgamation = sqliteAmalgamation pkgs;
+        context-mode = contextMode pkgs;
       });
     };
 }
