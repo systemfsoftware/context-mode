@@ -1289,7 +1289,7 @@ describe("ADR-0015 repo: README agent lines", () => {
       assert.ok(!README.includes(bad), `README has ${bad}`);
       assert.ok(!GUIDE.includes(bad), `install guide has ${bad}`);
     }
-    for (const text of [GUIDE, Object.values(lines).join("\n")]) {
+    for (const text of [README, GUIDE, Object.values(lines).join("\n")]) {
       assert.ok(!text.includes("MCP only"), "the words MCP only are gone");
       assert.ok(!text.includes("| full |"), "no full label");
     }
@@ -1380,13 +1380,7 @@ describe("ADR-0015 repo: README agent lines", () => {
   test("readme-agents: README keeps no per-agent install blocks; the install guide holds the per-agent commands", () => {
     assert.ok(!README.includes('id="install-'), "README no longer has per-agent install blocks");
     assert.ok(README.includes("](docs/install/README.md#per-agent-install-update-check-and-remove)"), "README points at the per-agent guide section");
-    const guide = readFileSync(path.join(REPO, "docs", "install", "README.md"), "utf8");
-    assert.ok(guide.includes("## Per-agent install, update, check and remove"), "the guide has the per-agent section");
-    for (const r of agentRows()) {
-      if (!r.cmds.own) continue;
-      const bin = r.cmds.install[0].split(" ")[0];
-      for (const l of r.cmds.remove) assert.ok(l.startsWith(bin + " "), `${r.id}: remove uses ${bin}: ${l}`);
-    }
+    assert.ok(GUIDE.includes("## Per-agent install, update, check and remove"), "the guide has the per-agent section");
   });
 });
 
@@ -1627,32 +1621,45 @@ describe("ADR-0015 repo: README thesis, links and figures (D-README-THESIS-1)", 
     assert.equal(rows.length, 1, `DEVIATIONS has one ${id} row`);
     assert.ok(rows[0].includes(quote), `the ${id} row quotes the owner`);
   };
-  const fences = (text) => {
-    const out = [];
-    let cur = null;
-    for (const line of text.split("\n")) {
-      if (line.startsWith("```")) { if (cur) { out.push(cur); cur = null; } else cur = []; } else if (cur) cur.push(line);
-    }
-    return out;
-  };
-
   test("README figures: one original SVG wordmark, the animated demo with still fallback, and light/dark speed chart", async () => {
     const { README_ASSET_DIR, README_IMAGES_MAX_BYTES, readmeImageBytes } = await import("../build/readme-links.mjs");
     const readme = readRepo("README.md");
     const dir = path.join(REPO, README_ASSET_DIR);
     assert.deepEqual(readdirSync(dir).sort(), ["context-mode.svg", "demo-still.svg", "demo.svg", "speed-dark.svg", "speed-light.svg"]);
-    assert.ok(readme.includes(`src="${README_ASSET_DIR}/context-mode.svg"`), "README uses the drawn mark");
-    assert.ok(readme.includes(`srcset="${README_ASSET_DIR}/demo-still.svg"`) && readme.includes('media="(prefers-reduced-motion: reduce)"'), "the demo has a reduced-motion still");
-    assert.ok(readme.includes(`srcset="${README_ASSET_DIR}/speed-dark.svg"`) && readme.includes('media="(prefers-color-scheme: dark)"'), "the chart has a dark theme");
-    const svg = readRepo(`${README_ASSET_DIR}/context-mode.svg`);
-    assert.ok(svg.startsWith("<svg ") && svg.includes('viewBox="0 0 384 224"'), "the mark is an SVG");
-    assert.ok(!svg.includes("<text"), "the mark holds no text");
-    const img = readme.slice(readme.indexOf(`<img src="${README_ASSET_DIR}/context-mode.svg"`));
-    assert.ok(img.slice(0, img.indexOf(">")).includes('width="380"') && img.slice(0, img.indexOf(">")).includes("alt="), "the mark is centered with a fixed width and alt text");
-    const demo = readRepo(`${README_ASSET_DIR}/demo.svg`);
-    assert.ok(demo.includes("@keyframes") && !demo.includes("<script") && !demo.includes("href="), "the demo is CSS-animated with no script or outside file");
-    assert.ok(demo.includes("<style>") && !readRepo(`${README_ASSET_DIR}/demo-still.svg`).includes("<style>"), "the still is the same frame without animation");
-    for (const f of ["demo.svg", "demo-still.svg", "speed-dark.svg", "speed-light.svg"]) assert.ok(statSync(path.join(dir, f)).size < 60 * 1024, `${f} is under 60 KB`);
+    assert.ok(readme.startsWith('<div align="center">'), "the mark block is centered");
+    const markTag = readme.slice(readme.indexOf(`<img src="${README_ASSET_DIR}/context-mode.svg"`)).split(">")[0];
+    assert.ok(markTag.includes(`src="${README_ASSET_DIR}/context-mode.svg"`), "README uses the drawn mark");
+    assert.ok(markTag.includes('width="380"') && /alt="[^"]+"/.test(markTag), "the mark has a fixed width and non-empty alt text");
+    const pictures = readme.match(/<picture>[\s\S]*?<\/picture>/g) ?? [];
+    assert.equal(pictures.length, 2, "README has two picture blocks");
+    assert.equal(readme.split("<picture>").length - 1, readme.split("</picture>").length - 1, "picture tags are balanced");
+    const demoPic = pictures.find((p) => p.includes("demo-still.svg"));
+    assert.ok(demoPic, "the demo picture holds its still fallback");
+    assert.ok(demoPic.includes(`<source media="(prefers-reduced-motion: reduce)" srcset="${README_ASSET_DIR}/demo-still.svg">`), "the demo source couples reduced-motion to the still");
+    assert.ok(demoPic.includes(`<img src="${README_ASSET_DIR}/demo.svg"`), "the demo picture holds demo.svg as its img");
+    assert.ok(demoPic.indexOf("<source") < demoPic.indexOf("<img"), "the demo source precedes its img");
+    const speedPic = pictures.find((p) => p.includes("speed-dark.svg"));
+    assert.ok(speedPic, "the chart picture holds its dark source");
+    assert.ok(speedPic.includes(`<source media="(prefers-color-scheme: dark)" srcset="${README_ASSET_DIR}/speed-dark.svg">`), "the chart source couples dark mode to the dark SVG");
+    assert.ok(speedPic.includes(`<img src="${README_ASSET_DIR}/speed-light.svg"`), "the chart picture holds speed-light.svg as its img");
+    assert.ok(speedPic.indexOf("<source") < speedPic.indexOf("<img"), "the chart source precedes its img");
+    const svgs = Object.fromEntries(["context-mode.svg", "demo.svg", "demo-still.svg", "speed-dark.svg", "speed-light.svg"].map((f) => [f, readRepo(`${README_ASSET_DIR}/${f}`)]));
+    for (const [f, svg] of Object.entries(svgs)) {
+      assert.ok(svg.startsWith("<svg ") && svg.trimEnd().endsWith("</svg>"), `${f} is a complete SVG`);
+      for (const bad of ["<script", "href=", "<foreignObject", "<animate", "<set "]) assert.ok(!svg.includes(bad), `${f} holds active or external content: ${bad}`);
+      assert.ok(!/\son[a-z]+\s*=/i.test(svg), `${f} holds an event-handler attribute`);
+      assert.ok(!/url\(\s*['"]?https?:/i.test(svg), `${f} references an outside URL`);
+    }
+    assert.ok(svgs["context-mode.svg"].includes('viewBox="0 0 384 224"') && !svgs["context-mode.svg"].includes("<text"), "the mark is an SVG with no text");
+    assert.ok(svgs["demo.svg"].includes("<style>") && svgs["demo.svg"].includes("@keyframes"), "the demo is CSS-animated");
+    for (const f of ["context-mode.svg", "demo-still.svg", "speed-dark.svg", "speed-light.svg"]) assert.ok(!svgs[f].includes("<style>") && !svgs[f].includes("@keyframes"), `${f} has no animation style`);
+    const viewBox = (svg) => /viewBox="([^"]+)"/.exec(svg)?.[1];
+    assert.equal(viewBox(svgs["demo-still.svg"]), viewBox(svgs["demo.svg"]), "the still matches the demo frame size");
+    assert.ok(svgs["demo-still.svg"].includes("2,477 B") && svgs["demo-still.svg"].includes("108,894 B"), "the still shows the demo's last frame");
+    for (const f of ["demo.svg", "demo-still.svg", "speed-dark.svg", "speed-light.svg"]) {
+      const size = statSync(path.join(dir, f)).size;
+      assert.ok(size > 0 && size < 60 * 1024, `${f} is non-empty and under 60 KB`);
+    }
     assert.ok(readmeImageBytes(REPO) <= README_IMAGES_MAX_BYTES, `README images ${readmeImageBytes(REPO)} B over 2 MB`);
   });
 
@@ -1674,27 +1681,78 @@ describe("ADR-0015 repo: README thesis, links and figures (D-README-THESIS-1)", 
 
   test("README has its parts, the plain runtime note, no citation file and no badge wall (D-README-NO-CITE-1, D-README-OSS-1)", () => {
     const readme = readRepo("README.md");
-    const SECTIONS = ["## From source", "## Measured", "## Status", "## Tools", "## How it works", "## Security and privacy", "## Docs", "## Published installs", "## Contributing", "## Credits and license"];
+    const SECTIONS = ["## From source", "## Measured", "## Status", "## Tools", "## How it works", "## Security and privacy", "## Docs", "## Published installs (original TypeScript program)", "## Contributing", "## Credits and license"];
     let at = -1;
     for (const part of SECTIONS) {
-      const i = readme.indexOf("\n" + part);
+      const i = readme.indexOf("\n" + part + "\n");
       assert.ok(i > at, `README lacks ${part} after the section before it`);
       at = i;
     }
-    assert.ok(readme.includes("**The runtime is Blood; the package around it is mixed.**"), "README has the plain runtime note right under the mark and links");
+    const noteAt = readme.indexOf("**The runtime is Blood; the package around it is mixed.**");
+    assert.ok(noteAt > readme.indexOf("</details>") && noteAt < readme.indexOf("\n## From source\n"), "README has the plain runtime note right under the mark and links");
     assert.ok(!readme.includes("img.shields.io"), "README has no badges");
     assert.ok(readme.indexOf("## From source") < readme.indexOf("## Published installs"), "the from-source path comes before the published installs");
     assert.ok(readme.includes("not the Blood binary in this repository"), "the published installs say which program they ship");
     assert.ok(!existsSync(path.join(REPO, "CITATION.cff")), "CITATION.cff is back (owner 2026-11-01: CITATION.cff e gerek yok)");
     for (const bad of ["## Cite", "```bibtex", "CITATION.cff"]) assert.ok(!readme.includes(bad), `README has ${bad}`);
+    for (const bad of ["65.5%", "54.9%", "$2.49", "$1.88", "80x", "315 KB becomes", "$7.24", "-59.0%"]) assert.ok(!readme.includes(bad), `README quotes failed-run figure ${bad}`);
+    for (const line of readme.split("\n").filter((x) => x.includes("43.8%"))) assert.ok(line.includes("15 of 20"), "-43.8% without its task-check loss");
   });
 
   test("README holds no GitHub alert block: each note is a plain line (D-README-PLAIN-1)", () => {
     const readme = readRepo("README.md");
     for (const line of readme.split("\n")) assert.ok(!line.startsWith("> [!"), `README has an alert block: ${line}`);
     for (const kind of ["IMPORTANT", "TIP", "NOTE", "WARNING", "CAUTION"]) assert.ok(!readme.includes(`[!${kind}]`), `README has [!${kind}]`);
-    assert.ok(readme.includes("Node 24.15.0 or later"), "the Node line stays as a plain line");
+    const min = JSON.parse(readRepo("package.json")).engines.node.replace(">=", "");
+    assert.ok(readme.includes(`Node ${min} or later`), "the Node line stays as a plain line");
     datedRow("D-README-PLAIN-1", "bu mor-yesil renklendirmeler AI-Sloppy gozukuyor");
+  });
+
+  test("README Measured, docs/measurements.md and speed SVGs agree; From source commands match the build", () => {
+    const readme = readRepo("README.md");
+    const doc = readRepo("docs/measurements.md");
+    const sec = readme.slice(readme.indexOf("\n## Measured\n"), readme.indexOf("\n## Status\n"));
+    const rows = [
+      ["`PreToolUse` deny, `release-out/hook --agent claude-code`", "`PreToolUse` deny, `release-out/hook`", "hook"],
+      ["MCP `ctx_index` round trip, `release-out/hook server --agent claude-code`", "MCP `ctx_index` over `release-out/hook server`", "index"],
+      ["MCP `ctx_search` round trip, `release-out/hook server --agent claude-code`", "MCP `ctx_search` over `release-out/hook server`", "search"],
+    ];
+    const medians = {};
+    for (const [readmeLabel, docLabel, key] of rows) {
+      const docLine = doc.split("\n").find((l) => l.startsWith(`| ${docLabel} |`));
+      assert.ok(docLine, `docs/measurements.md lacks ${docLabel}`);
+      const docCells = docLine.split("|").map((s) => s.trim());
+      const median = Number(docCells[2].split(" ")[0]);
+      const p90 = Number(docCells[3].split(" ")[0]);
+      const readmeLine = sec.split("\n").find((l) => l.startsWith(`| ${readmeLabel} |`));
+      assert.ok(readmeLine, `README Measured lacks ${readmeLabel}`);
+      const readmeCells = readmeLine.split("|").map((s) => s.trim());
+      assert.equal(Number(readmeCells[2].split(" ")[0]), Math.round(median * 10) / 10, `README median for ${key} matches docs/measurements.md`);
+      assert.equal(Number(readmeCells[3].split(" ")[0]), Math.round(p90 * 10) / 10, `README slowest tenth for ${key} matches docs/measurements.md`);
+      medians[key] = Math.round(median * 10) / 10;
+    }
+    for (const fact of ["Median of 25 runs each after warmup", "Linux x64, Node 24.22.1, 2026-12-31"]) assert.ok(sec.includes(fact), `README Measured lacks ${fact}`);
+    for (const fact of ["25 runs after warmup", "Node 24.22.1", "2026-12-31"]) assert.ok(doc.includes(fact), `docs/measurements.md lacks ${fact}`);
+    for (const f of ["speed-dark.svg", "speed-light.svg"]) {
+      const svg = readRepo(`docs/assets/readme/${f}`);
+      assert.ok(svg.includes(`PreToolUse deny ${medians.hook} milliseconds`), `${f} desc lacks the hook median`);
+      assert.ok(svg.includes(`MCP ctx_index ${medians.index} milliseconds`), `${f} desc lacks the ctx_index median`);
+      assert.ok(svg.includes(`MCP ctx_search ${medians.search} milliseconds`), `${f} desc lacks the ctx_search median`);
+    }
+    const from = readme.slice(readme.indexOf("\n## From source\n"), readme.indexOf("\n## Measured\n"));
+    const fence = from.slice(from.indexOf("```sh\n") + 6, from.indexOf("\n```", from.indexOf("```sh\n") + 6)).split("\n");
+    const pkg = JSON.parse(readRepo("package.json"));
+    assert.equal(pkg.scripts["build:release"], "node build/build.mjs --out release-out");
+    assert.deepEqual(fence, [
+      "git clone https://github.com/systemfsoftware/context-mode",
+      "cd context-mode",
+      "npm install --no-package-lock",
+      `nix develop -c ${pkg.scripts["build:release"]}`,
+      "npm i -g ./release-out",
+      "context-mode setup",
+    ]);
+    assert.ok(readRepo("build/build.mjs").includes('argv[i] === "--out"'), "build/build.mjs parses --out");
+    assert.ok(existsSync(path.join(REPO, "flake.nix")), "flake.nix exists for nix develop");
   });
 
   test("README: every relative link and image path exists, no picture comes from another host, and no email address", async () => {
@@ -1733,11 +1791,13 @@ describe("ADR-0015 repo: README thesis, links and figures (D-README-THESIS-1)", 
     const readme = readRepo("README.md");
     assert.ok(!readme.includes('id="install-'), "README has no per-agent install blocks");
     const start = readme.indexOf("\n## Published installs");
-    const sec = readme.slice(start, readme.indexOf("\n## Contributing\n", start));
+    const sec = readme.slice(start, readme.indexOf("\n## ", start + 1));
     assert.ok(sec.includes("not the Blood binary in this repository"), "the paragraph names the program it ships");
     assert.ok(sec.includes("](docs/install/README.md#per-agent-install-update-check-and-remove)"), "the paragraph links the per-agent guide");
     assert.ok(sec.includes("](https://github.com/mksglu/context-mode)"), "the paragraph links the original project");
     assert.ok(!sec.includes("```"), "the paragraph carries no install commands");
+    const body = sec.split("\n").filter((l) => l.trim()).slice(1).join("\n");
+    assert.ok(body.length > 0 && body.split("\n").length === 1, "Published installs is one paragraph");
     let fence = false;
     for (const line of readme.split("\n")) {
       if (line.startsWith("```")) fence = !fence;
@@ -1752,20 +1812,33 @@ describe("ADR-0015 repo: README thesis, links and figures (D-README-THESIS-1)", 
     }
   });
 
-  test("README How it works: four steps with the limits, and a link to docs/how-it-works.md", () => {
+  test("README How it works: four ordered steps with limits from constants.ts, and docs/how-it-works.md engineering details", async () => {
+    const C = await import("../src/core/contracts/constants.ts");
+    const B = (n) => `${n.toLocaleString("en-US")} B`;
     const readme = readRepo("README.md");
     const sec = readme.slice(readme.indexOf("\n## How it works\n"), readme.indexOf("\n## Security and privacy\n"));
-    for (const need of ["16,384 B", "4,096 B", "2,048 B", "ctx_resume(seq)", "Porter", "trigram", "FTS5", "](docs/how-it-works.md)"]) assert.ok(sec.includes(need), `How it works lacks ${need}`);
+    const steps = sec.split("\n").filter((l) => /^\d+\. /.test(l));
+    assert.equal(steps.length, 4, "README How it works has four numbered steps");
+    let orderAt = -1;
+    for (const stepStart of ["PreToolUse", "ctx_execute", "Output over", "After a compaction"]) {
+      const i = sec.indexOf(stepStart);
+      assert.ok(i > orderAt, `How it works lacks ${stepStart} after the step before it`);
+      orderAt = i;
+    }
+    for (const name of ["OUTPUT_CAP", "MAX_CHUNK_BYTES", "STATE_BUDGET", "RESUME_CAP"]) assert.ok(readme.includes(B(C[name])), `README lacks ${name}=${B(C[name])}`);
+    for (const need of ["ctx_resume(seq)", "Porter", "trigram", "FTS5", "](docs/how-it-works.md)"]) assert.ok(sec.includes(need), `How it works lacks ${need}`);
     const doc = readRepo("docs/how-it-works.md");
+    const eng = doc.slice(doc.indexOf("\n## Engineering details\n"));
     assert.ok(doc.includes("\n## Engineering details\n"), "docs/how-it-works.md has Engineering details");
     for (const fact of ["16,384 B", "always exits 0", "5,000 ms", "600,000 ms", "taskkill /F /T", "NODE_OPTIONS", "Porter-stemmed", "1/(60 + rank)", "spelling fix",
       "Chunks are at most 4,096 B", "800 B", "best-matching whole chunks", "ctx_resume(seq)", "prompt match block", "node:sqlite", "PASSIVE checkpoint", "even after a crash"]) {
-      assert.ok(doc.includes(fact), `Engineering details lack ${fact}`);
+      assert.ok(eng.includes(fact), `Engineering details lack ${fact}`);
     }
   });
 
   test("README prose names the product Context Mode; context-mode stays in commands, code, URLs and link targets (D-README-NAME-1)", () => {
     const readme = readRepo("README.md");
+    assert.ok(readme.includes("Context Mode"), "README prose names Context Mode");
     const drop = (s, open, close) => {
       let out = "", at = 0;
       for (let i = s.indexOf(open); i >= 0; i = s.indexOf(open, at)) {

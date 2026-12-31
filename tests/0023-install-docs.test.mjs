@@ -228,6 +228,8 @@ describe("ADR-0023 native install commands per host", { concurrency: CONC }, () 
     assert.ok(guide.includes("context-mode doctor"), "docs/install/README.md lacks doctor");
     assert.ok(!guide.includes("node -e"), "docs/install/README.md has node -e");
     const readme = read("README.md");
+    assert.ok(!readme.includes("prerelease tag") && !readme.includes("current 2.0 release tag"), "README.md names the preview tag");
+    assert.ok(!readme.includes("node -e"), "README.md has node -e");
     assert.ok(readme.includes("](docs/install/README.md#per-agent-install-update-check-and-remove)"), "README.md points at the per-agent install guide");
   });
 
