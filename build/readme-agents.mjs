@@ -14,8 +14,8 @@
 //      remove = the agent's own uninstall lines from the page (the "Already installed" switch fence, before the
 //               reinstall), else the first fence under "## Remove".
 //   3. one line "Hooks ✓ (<channel>) · MCP ✓ · Skills ✓" from table.ts and the registry.
-// Usage: node build/readme-agents.mjs [--write]. Without --write it prints the blocks; --write puts them into README.md.
-// build/check-readme.mjs calls checkAgentLines() and fails on any problem.
+// Usage: node build/readme-agents.mjs [--write]. Without --write it prints the blocks; --write puts them into a file.
+// README.md no longer carries the install blocks; the install guide holds the per-agent commands.
 import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";

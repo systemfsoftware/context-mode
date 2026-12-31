@@ -137,9 +137,9 @@ const ALLOWED_FILES = [
   "scripts/gate.mjs", "scripts/ci-gs4-lint.mjs", "scripts/record-fixtures.mjs", "scripts/ci-install.mjs",
   "scripts/v1-upgrade-stop.mjs", // #1363 D-V1-UPGRADE-STOP-1: package.json build stops a 1.0.x upgrade before any write
   // v2 user docs outside docs/architecture and docs/install (cleanup-plan §2).
-  "docs/how-it-works.md", "docs/tools.md", "docs/algorithms.md", "docs/performance.md", "docs/UPSTREAM-CREDITS.md",
+  "docs/how-it-works.md", "docs/tools.md", "docs/algorithms.md", "docs/performance.md", "docs/UPSTREAM-CREDITS.md", "docs/measurements.md",
   // Root files.
-  "README.md", "CONTRIBUTING.md", "LICENSE", "stats.json", "package.json", "tsconfig.json", ".gitignore", ".gitattributes",
+  "README.md", "CONTRIBUTING.md", "LICENSE", "package.json", "tsconfig.json", ".gitignore", ".gitattributes",
   ".fdignore", ".rgignore", "flake.nix", "flake.lock",
   ROOT_AGENTS_FILE, "CODING_STANDARDS.md", "REVIEW.md",
   ...MAIN_TREE_FILES,
