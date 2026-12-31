@@ -11,15 +11,16 @@
 // A fenced `npm i -g context-mode@next` fails: main is the only source and npm latest is v2, so users install the plain name. The default run also checks README.md.
 // Any fenced line with "change this", "your path" or "edit this" fails: the reader must not edit a block.
 // D-INST-4 (npm route): a fenced `context-mode setup|doctor|upgrade` line may use only flags that command has (checkLines);
-// checkPages: README.md names Node 24.15.0, the two-command install and the uninstall command; each agent page names `context-mode setup` (no upgrade section: D-V1OUT-1).
+// checkPages: the install guide README names Node 24.15.0, the two-command install and the uninstall command; each agent page names `context-mode setup` (no upgrade section: D-V1OUT-1).
 // D-V1OUT-1 (owner 2026-10-25): the word "v1" must not appear in README.md, CONTRIBUTING.md, docs/*.md, docs/install/**, skills/**,
 // src/prompt/**, e2e/golden/cli/** (CLI help goldens) or .github/ISSUE_TEMPLATE/** (checkNoV1, v1FreeFiles). bench/evidence/** and docs/architecture/** are exempt. CLI help and output
 // are checked by tests/repo/install-docs-v1out.test.mjs, which runs the CLI.
 // Simple rules (owner 2026-10-25: users never type paths, JSON or scripts), checkSimpleLines over docFiles: a fenced line
 // must not hold `node -e`, `npm root -g`, `$(...)` or a path under a home dir (~/, $HOME, %USERPROFILE%, $env:USERPROFILE,
-// {env:HOME}, /Users/, /home/, C:\Users); a line in a shell or unlabelled fence is at most 100 chars. checkSimplePages: a
-// README names `npm i -g context-mode` and `context-mode setup` as two fenced lines; an agent page <id>.md names
-// `context-mode setup --agents <id>` (or the two lines), `context-mode setup --print <id>` and `context-mode setup --remove --agents <id>`.
+// {env:HOME}, /Users/, /home/, C:\Users); a line in a shell or unlabelled fence is at most 100 chars. checkSimplePages: the
+// install guide README names `npm i -g context-mode` and `context-mode setup` as two fenced lines; the root README names
+// its from-source commands; an agent page <id>.md names `context-mode setup --agents <id>` (or the two lines),
+// `context-mode setup --print <id>` and `context-mode setup --remove --agents <id>`.
 // Usage: node build/check-install-docs.mjs [dir]   (default: docs/install). Prints "PASS|FAIL install-docs <n> files"; exit 1 on FAIL.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
@@ -142,11 +143,18 @@ export function checkSimpleLines(name, text) {
   return bad;
 }
 
-/** Page rules: a README has the two-command path; <id>.md has setup --agents <id>, setup --print <id>, setup --remove --agents <id>. */
+/** Page rules: a README has the two-command path; the root README has its from-source path; <id>.md has setup --agents <id>, setup --print <id>, setup --remove --agents <id>. */
 export function checkSimplePages(pages) {
   const bad = [];
   for (const [name, text] of Object.entries(pages)) {
     const base = path.basename(name);
+    if (name === "../../README.md") {
+      const lines = fencedLines(text);
+      for (const line of ["npm install --no-package-lock", "nix develop -c node build/build.mjs --out release-out", "npm i -g ./release-out", "context-mode setup"]) {
+        if (!lines.includes(line)) bad.push(`${name} needs the from-source command: ${line}`);
+      }
+      continue;
+    }
     if (base === "README.md") { if (!hasTwoLines(text)) bad.push(`${name} needs the two-command path (npm i -g context-mode, then context-mode setup)`); continue; }
     const id = base.replace(/\.md$/, "");
     if (!hasTwoLines(text) && !fencedLines(text).includes(`context-mode setup --agents ${id}`)) bad.push(`${name} needs the two-command path or context-mode setup --agents ${id}`);

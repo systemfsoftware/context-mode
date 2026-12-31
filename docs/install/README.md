@@ -43,6 +43,230 @@ The native step carries the MCP server, the hooks and the skills `/ctx-doctor`, 
 
 With no terminal (a script or CI), add `--yes` to setup: `context-mode setup --yes`. Setup asks one question, and with no terminal it stops with exit 2 instead.
 
+## Per-agent install, update, check and remove
+
+Hooks reach each agent in one of three ways: in the plugin package (Claude Code, Gemini CLI, Qwen Code), in a hook file (Codex, Copilot CLI, Kiro, VS Code, ZCode), or in a plugin inside the agent (OpenCode, Pi, OMP).
+
+<details id="install-claude-code"><summary><b>Claude Code</b></summary>
+
+```sh
+claude plugin marketplace add mksglu/context-mode
+claude plugin install context-mode@context-mode
+```
+
+```sh
+# update
+claude plugin update context-mode@context-mode
+# check
+claude plugin list
+# remove
+claude plugin marketplace remove context-mode
+```
+
+Hooks ✓ (package) · MCP ✓ · Skills ✓
+
+</details>
+
+<details id="install-codex"><summary><b>Codex</b></summary>
+
+```sh
+codex plugin marketplace add mksglu/context-mode
+codex plugin add context-mode@context-mode
+# one-time step: trust the plugin hooks
+npm i -g context-mode
+context-mode setup --agents codex
+```
+
+```sh
+# update
+codex plugin marketplace upgrade context-mode
+# check
+codex mcp list
+# remove
+codex plugin remove context-mode@context-mode
+```
+
+Hooks ✓ (hook file) · MCP ✓ · Skills ✓
+
+</details>
+
+<details id="install-copilot-cli"><summary><b>Copilot CLI</b></summary>
+
+```sh
+npm i -g context-mode
+context-mode setup --agents copilot-cli
+```
+
+```sh
+# update
+context-mode upgrade
+# check
+context-mode doctor --agents copilot-cli
+copilot mcp list
+# remove
+context-mode setup --remove --agents copilot-cli
+```
+
+Hooks ✓ (hook file) · MCP ✓ · Skills ✓
+
+</details>
+
+<details id="install-gemini"><summary><b>Gemini CLI</b></summary>
+
+```sh
+gemini extensions install https://github.com/mksglu/context-mode
+```
+
+```sh
+# update
+gemini extensions update context-mode
+# check
+GEMINI_CLI_TRUST_WORKSPACE=true gemini mcp list
+# remove
+gemini extensions uninstall context-mode
+```
+
+Hooks ✓ (package) · MCP ✓ · Skills ✓
+
+</details>
+
+<details id="install-kiro"><summary><b>Kiro</b></summary>
+
+```sh
+npm i -g context-mode
+context-mode setup --agents kiro
+```
+
+```sh
+# update
+context-mode upgrade
+# check
+context-mode doctor --agents kiro
+# remove
+context-mode setup --remove --agents kiro
+```
+
+Hooks ✓ (hook file) · MCP ✓ · Skills ✓
+
+</details>
+
+<details id="install-omp"><summary><b>OMP</b></summary>
+
+```sh
+omp plugin install context-mode
+```
+
+```sh
+# update
+omp plugin upgrade context-mode
+# check
+omp plugin list
+# remove
+omp plugin uninstall context-mode
+```
+
+Hooks ✓ (the plugin's own event handlers) · MCP ✓ (ctx tools built into the plugin) · Skills ✓
+
+</details>
+
+<details id="install-opencode"><summary><b>OpenCode</b></summary>
+
+```sh
+opencode plugin add context-mode
+```
+
+```sh
+# update
+opencode plugin update
+# check
+opencode mcp list --pure          # OpenCode 1.19
+opencode mcp list --standalone    # OpenCode 2
+# remove
+opencode plugin remove context-mode
+```
+
+Hooks ✓ (the plugin's own event handlers) · MCP ✓ · Skills ✓
+
+</details>
+
+<details id="install-pi"><summary><b>Pi</b></summary>
+
+```sh
+pi install npm:context-mode
+```
+
+```sh
+# update
+pi update --extensions
+# check
+pi list
+# remove
+pi remove npm:context-mode
+```
+
+Hooks ✓ (the plugin's own event handlers) · MCP ✓ (ctx tools built into the plugin) · Skills ✓
+
+</details>
+
+<details id="install-qwen"><summary><b>Qwen Code</b></summary>
+
+```sh
+qwen extensions install https://github.com/mksglu/context-mode:context-mode
+```
+
+```sh
+# update
+qwen extensions update context-mode
+# check
+qwen extensions list
+# remove
+qwen extensions uninstall context-mode
+```
+
+Hooks ✓ (package) · MCP ✓ · Skills ✓
+
+</details>
+
+<details id="install-vscode"><summary><b>VS Code (Copilot)</b></summary>
+
+```sh
+npm i -g context-mode
+context-mode setup --agents vscode
+```
+
+```sh
+# update
+context-mode upgrade
+# check
+context-mode doctor --agents vscode
+# remove
+context-mode setup --remove --agents vscode
+```
+
+Hooks ✓ (hook file) · MCP ✓ · Skills ✓
+
+</details>
+
+<details id="install-zcode"><summary><b>ZCode</b></summary>
+
+```sh
+zcode plugins marketplace add mksglu/context-mode
+zcode plugins install context-mode@context-mode
+```
+
+```sh
+# update
+zcode plugins update context-mode@context-mode
+# check
+zcode plugins list
+# remove
+zcode plugins uninstall context-mode@context-mode
+```
+
+Hooks ✓ (hook file) · MCP ✓ · Skills ✓
+
+</details>
+
 ## What setup does (fallback and repair)
 
 1. Finds each agent: its command on `PATH` or its config folder.

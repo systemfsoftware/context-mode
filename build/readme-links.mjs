@@ -55,56 +55,12 @@ export function missingTargets(text, root) {
   return bad;
 }
 
-/** Total bytes of the PNG files in the README asset folder (the rendered figures). */
+/** Total bytes of the rendered figure files in the README asset folder. */
 export function readmeImageBytes(root) {
   const dir = path.join(root, README_ASSET_DIR);
   if (!existsSync(dir)) return 0;
   let total = 0;
-  for (const name of readdirSync(dir)) if (name.endsWith(".png")) total += statSync(path.join(dir, name)).size;
+  for (const name of readdirSync(dir)) if (/\.(png|svg|jpe?g|webp|gif|mp4)$/i.test(name)) total += statSync(path.join(dir, name)).size;
   return total;
 }
 
-// D-README-LINKS-2 (owner 2026-11-02: "bu kadar link olmasin"): the README carries at most README_MAX_LINKS links a reader
-// clicks to leave the page, and each docs link goes to the published guides on contextmode.ai, so none points to docs/*.md.
-// D-README-DWELL-1 (owner 2026-11-03: "use case lerde linkler vardi ... o linklere tiklayip daha da derine gidebilirdi"):
-// 30 -> 80. The 20 use-case rows link their bench case again, and each section ends with one next step.
-export const README_MAX_LINKS = 91; // D-README-HOW-2: one source link per How it works step (80 -> 90); D-UNIFIED-MEMORY-1: the Gateway Memory link in the search step (90 -> 91)
-
-/** Links a reader clicks, in order: markdown [text](target) and <a href="target">. Image links (a badge, a figure, a
- * screenshot that opens its full size) and the images themselves stay out: the reader clicks those to see the image. */
-export function readmeLinks(text) {
-  const out = [];
-  let i = 0;
-  while ((i = text.indexOf("](", i)) !== -1) {
-    const end = text.indexOf(")", i + 2);
-    if (end === -1) break;
-    const open = text.lastIndexOf("[", i);
-    const image = text[i - 1] === ")" || (open > 0 && text[open - 1] === "!");
-    if (!image) out.push(text.slice(i + 2, end));
-    i = end;
-  }
-  const key = '<a href="';
-  let j = 0;
-  while ((j = text.indexOf(key, j)) !== -1) {
-    const start = j + key.length;
-    const end = text.indexOf('"', start);
-    if (end === -1) break;
-    const body = text.slice(text.indexOf(">", end) + 1).trimStart();
-    if (!body.startsWith("<img") && !body.startsWith("<picture")) out.push(text.slice(start, end));
-    j = end;
-  }
-  return out;
-}
-
-/** The links that leave the page: readmeLinks minus the #anchors of the page itself. */
-export function outboundLinks(text) {
-  return readmeLinks(text).filter((t) => !t.startsWith("#"));
-}
-
-/** Links to a repo docs page: any target under docs/ outside the README asset folder. */
-export function repoDocLinks(text) {
-  return readmeLinks(text).filter((t) => {
-    const p = localPath(t);
-    return p.startsWith("docs/") && !p.startsWith(README_ASSET_DIR + "/");
-  });
-}
