@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import ts from "typescript";
-import { HOOK_WORDS, LINE_PREFIX, agentRows, renderAgentLines } from "../build/readme-agents.mjs";
+import { HOOK_WORDS, LINE_PREFIX, agentRows, checkAgentLines, renderAgentBlocks, renderAgentLines, writeAgentLines } from "../build/readme-agents.mjs";
 import { HOST_WAITS_MS, installWithRetry, missingPackages, registryFault, retryHostInstall, ompAssetName, sha256For, installOmpFromRelease, OMP_RELEASE_BASE, addToGithubPath } from "../scripts/ci-install.mjs";
 import { ADAPTERS } from "../src/adapters/table.ts";
 import { AGENT_IDS } from "../src/core/contracts/agents.ts";
@@ -260,6 +260,16 @@ describe("ADR-0015 repo: removed-file gate (allow-list)", () => {
       assert.ok(!SOURCE.includes(s), `script uses ${s}`);
     }
     assert.ok(SOURCE.includes('"ls-files", "-z"'), "tracked tree via git ls-files -z");
+  });
+
+  test("badge data: stats.json is rejected and the stats assets are gone (D-README-STATS-1)", () => {
+    const bad = run(fixture({ ...ALLOWED, "stats.json": "{}" }));
+    assert.equal(bad.status, 1);
+    assert.deepEqual(bad.lines, [OUT + "stats.json"]);
+    const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..") + path.sep;
+    for (const f of ["stats.json", ".github/workflows/readme-stats.yml", "build/readme-stats.mjs", "build/npm-downloads.mjs"]) {
+      assert.ok(!existsSync(root + f), `${f} is still in the repo`);
+    }
   });
 
   test("allow-list: bench/evidence/ passes, a stray root file still fails (D-FU-RF-BENCH-1)", () => {
@@ -1223,12 +1233,9 @@ describe("ADR-0015 repo: doc facts", () => {
 });
 
 describe("ADR-0015 repo: README agent lines", () => {
-  // README agent tables come from the adapter table (src/adapters/table.ts) and the setup registry
-  // (src/setup/registry.ts). build/readme-agents.mjs renders them; build/check-readme.mjs fails when the README
-  // copy differs (D-README-1).
-
   const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
   const README = readFileSync(path.join(REPO, "README.md"), "utf8");
+  const GUIDE = readFileSync(path.join(REPO, "docs/install/README.md"), "utf8");
 
   test("readme-agents: one row per adapter, sorted by name", () => {
     const rows = agentRows();
@@ -1277,11 +1284,15 @@ describe("ADR-0015 repo: README agent lines", () => {
       assert.ok(!l.includes("`"), `${r.id} line holds inline code: ${l}`);
       assert.ok(!l.includes("Guide:") && !l.includes("]("), `${r.id} line holds a link (D-README-LINKS-2): ${l}`);
     }
-    for (const bad of ["| Agent | Hooks |", "## Supported agents", "#supported-agents", "agents:install:start"]) assert.ok(!README.includes(bad), `README has ${bad}`);
-    const text = Object.values(lines).join("\n");
-    assert.ok(!text.includes("MCP only"), "the words MCP only are gone");
-    assert.ok(!text.includes("| full |"), "no full label");
-    assert.ok(!readFileSync(path.join(REPO, "docs", "install", "README.md"), "utf8").includes("MCP only"));
+    assert.deepEqual(checkAgentLines(GUIDE), []);
+    for (const bad of ["| Agent | Hooks |", "## Supported agents", "#supported-agents", "agents:install:start"]) {
+      assert.ok(!README.includes(bad), `README has ${bad}`);
+      assert.ok(!GUIDE.includes(bad), `install guide has ${bad}`);
+    }
+    for (const text of [GUIDE, Object.values(lines).join("\n")]) {
+      assert.ok(!text.includes("MCP only"), "the words MCP only are gone");
+      assert.ok(!text.includes("| full |"), "no full label");
+    }
     assert.ok(!readFileSync(path.join(REPO, "src", "cli", "commands.ts"), "utf8").includes("MCP only"));
     datedRow("D-README-AGENT-LINES-1", "Supported agents bu table e gerek var mi");
   });
@@ -1306,6 +1317,64 @@ describe("ADR-0015 repo: README agent lines", () => {
     const rows = readFileSync(path.join(REPO, "docs/architecture/DEVIATIONS.md"), "utf8").split("\n").filter((l) => l.startsWith("| D-README-INSTALL-CELL-1 |"));
     assert.equal(rows.length, 1, "DEVIATIONS has one D-README-INSTALL-CELL-1 row");
     assert.ok(rows[0].includes("tum agentlerin kendi native install commandleri"), "the row quotes the owner");
+  });
+
+  test("readme-agents: a hand edit, a missing block or a table back in the install guide fails the check; --write is stable", () => {
+    const lines = renderAgentLines();
+    const edited = GUIDE.replace(lines.codex, lines.codex.replace("Hooks ✓", "Hooks: no"));
+    assert.notEqual(edited, GUIDE, "fixture edit did not apply");
+    assert.ok(checkAgentLines(edited).some((p) => p.startsWith("codex:")), checkAgentLines(edited).join("\n"));
+    const missing = GUIDE.replace('id="install-codex">', 'id="install-x">');
+    assert.ok(checkAgentLines(missing).some((p) => p.startsWith("codex:")), checkAgentLines(missing).join("\n"));
+    assert.ok(checkAgentLines(GUIDE + "\n| Agent | Hooks | MCP |\n").some((p) => p.includes("table")));
+    assert.equal(writeAgentLines(GUIDE), GUIDE, "--write on a clean install guide changes nothing");
+  });
+
+  test("readme-agents: every install block starts closed: the agent's own install fence, then one fence of # update, # check, # remove, each line copied from its page (D-README-DWELL-1)", () => {
+    const blocks = renderAgentBlocks();
+    for (const r of agentRows()) {
+      const b = blocks[r.id];
+      assert.ok(b.startsWith(`<details id="install-${r.id}"><summary>`), `${r.id} block starts closed: ${b.split("\n")[0]}`);
+      assert.ok(GUIDE.includes(b), `${r.id}: install guide holds the rendered block`);
+      const f = b.split("```sh\n").slice(1).map((s) => s.slice(0, s.indexOf("\n```")).split("\n"));
+      assert.equal(f.length, 2, `${r.id}: two sh fences`);
+      const second = f[1];
+      const [u, c, rm] = ["# update", "# check", "# remove"].map((x) => second.indexOf(x));
+      assert.ok(u === 0 && c > u + 1 && rm > c + 1 && rm < second.length - 1, `${r.id}: update, check and remove, each with a command: ${second.join(" / ")}`);
+      const page = readFileSync(path.join(REPO, "docs", "install", `${r.id}.md`), "utf8");
+      for (const cmd of [...f[0], ...second]) if (!cmd.startsWith("# ")) assert.ok(page.split("\n").includes(cmd), `${r.id}: "${cmd}" is not a line of its page`);
+      if (!f[0][0].startsWith("npm ")) {
+        const checks = second.slice(c + 1, rm);
+        assert.ok(checks.every((l) => !l.startsWith("context-mode ")), `${r.id}: the check uses the agent's own command: ${checks.join(" / ")}`);
+      }
+      assert.ok(!b.includes("Update: `") && !b.includes("Check: `"), `${r.id}: the inline-code paragraph is gone`);
+    }
+    const codex = blocks.codex.split("```sh\n")[1].split("\n```")[0].split("\n");
+    assert.equal(codex[codex.length - 1], "context-mode setup --agents codex", "Codex: the trust step is the last line of the install fence");
+    assert.ok(codex[codex.length - 3].startsWith("# "), "Codex: a short comment names the trust step (D-README-DWELL-2: the npm line sits before the setup line)");
+    for (const line of GUIDE.split("\n")) assert.ok(!(line.startsWith("<details") && / open[ >]/.test(line)), `a details block starts open: ${line.slice(0, 80)}`);
+    const opened = GUIDE.replace('<details id="install-pi">', '<details open id="install-pi">');
+    assert.notEqual(opened, GUIDE, "fixture edit did not apply");
+    assert.ok(checkAgentLines(opened).some((p) => p.includes("starts open")), checkAgentLines(opened).join("\n"));
+  });
+
+  test("readme-agents: a picker line links every block in order; an agent's own install removes with its own command; Codex gets the context-mode command before its trust step (D-README-DWELL-2)", () => {
+    const start = GUIDE.indexOf("\n## Per-agent install, update, check and remove\n");
+    const head = GUIDE.slice(start, GUIDE.indexOf('<details id="install-', start));
+    const pick = head.split("\n").find((l) => l.startsWith("Pick your agent: "));
+    assert.ok(pick, "Per-agent section has a picker line");
+    const anchors = pick.split("](#").slice(1).map((s) => s.slice(0, s.indexOf(")")));
+    const order = GUIDE.split('<details id="').slice(1).map((s) => s.slice(0, s.indexOf('"'))).filter((s) => s.startsWith("install-"));
+    assert.equal(order.length, ADAPTERS.length);
+    assert.deepEqual(anchors, order, "the picker names each block once, in order");
+    for (const r of agentRows()) {
+      if (!r.cmds.own) continue;
+      const bin = r.cmds.install[0].split(" ")[0];
+      for (const l of r.cmds.remove) assert.ok(l.startsWith(bin + " "), `${r.id}: remove uses ${bin}: ${l}`);
+    }
+    assert.ok(renderAgentBlocks().pi.includes("\n# remove\npi remove npm:context-mode\n"), "Pi removes with pi remove");
+    const codex = renderAgentBlocks().codex.split("```sh\n")[1].split("\n```")[0].split("\n");
+    assert.deepEqual(codex.slice(-2), ["npm i -g context-mode", "context-mode setup --agents codex"], "Codex installs the context-mode command, then trusts the hooks");
   });
 
   test("readme-agents: README keeps no per-agent install blocks; the install guide holds the per-agent commands", () => {
@@ -1603,7 +1672,7 @@ describe("ADR-0015 repo: README thesis, links and figures (D-README-THESIS-1)", 
     assert.ok(rows[0].includes("akademik bir tez"));
   });
 
-  test("README has its parts, the warning box, no citation file and no badge wall (D-README-NO-CITE-1, D-README-OSS-1)", () => {
+  test("README has its parts, the plain runtime note, no citation file and no badge wall (D-README-NO-CITE-1, D-README-OSS-1)", () => {
     const readme = readRepo("README.md");
     const SECTIONS = ["## From source", "## Measured", "## Status", "## Tools", "## How it works", "## Security and privacy", "## Docs", "## Published installs", "## Contributing", "## Credits and license"];
     let at = -1;
@@ -1612,12 +1681,20 @@ describe("ADR-0015 repo: README thesis, links and figures (D-README-THESIS-1)", 
       assert.ok(i > at, `README lacks ${part} after the section before it`);
       at = i;
     }
-    assert.ok(readme.includes("> [!WARNING]"), "README has the warning box right under the mark and links");
+    assert.ok(readme.includes("**The runtime is Blood; the package around it is mixed.**"), "README has the plain runtime note right under the mark and links");
     assert.ok(!readme.includes("img.shields.io"), "README has no badges");
     assert.ok(readme.indexOf("## From source") < readme.indexOf("## Published installs"), "the from-source path comes before the published installs");
     assert.ok(readme.includes("not the Blood binary in this repository"), "the published installs say which program they ship");
     assert.ok(!existsSync(path.join(REPO, "CITATION.cff")), "CITATION.cff is back (owner 2026-11-01: CITATION.cff e gerek yok)");
     for (const bad of ["## Cite", "```bibtex", "CITATION.cff"]) assert.ok(!readme.includes(bad), `README has ${bad}`);
+  });
+
+  test("README holds no GitHub alert block: each note is a plain line (D-README-PLAIN-1)", () => {
+    const readme = readRepo("README.md");
+    for (const line of readme.split("\n")) assert.ok(!line.startsWith("> [!"), `README has an alert block: ${line}`);
+    for (const kind of ["IMPORTANT", "TIP", "NOTE", "WARNING", "CAUTION"]) assert.ok(!readme.includes(`[!${kind}]`), `README has [!${kind}]`);
+    assert.ok(readme.includes("Node 24.15.0 or later"), "the Node line stays as a plain line");
+    datedRow("D-README-PLAIN-1", "bu mor-yesil renklendirmeler AI-Sloppy gozukuyor");
   });
 
   test("README: every relative link and image path exists, no picture comes from another host, and no email address", async () => {

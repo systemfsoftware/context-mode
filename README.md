@@ -39,9 +39,7 @@
 
 </details>
 
-> [!WARNING]
-> **The runtime is Blood; the package around it is mixed.**
-> Every hook event and all nine MCP tools run in `release-out/hook`. Node 24.15.0 or later still runs the CLI and setup, the `helper.mjs` process that fetches URLs and converts HTML for `ctx_index`, and the OpenCode, Pi and OMP plugin shims. Linux x64 is proven; macOS arm64 should build and is unproven; Windows and Intel Macs do not build. The npm package and agent marketplaces still ship the original TypeScript program — [From source](#from-source) builds this binary.
+**The runtime is Blood; the package around it is mixed.** Every hook event and all nine MCP tools run in `release-out/hook`. Node 24.15.0 or later still runs the CLI and setup, the `helper.mjs` process that fetches URLs and converts HTML for `ctx_index`, and the OpenCode, Pi and OMP plugin shims. Linux x64 is proven; macOS arm64 should build and is unproven; Windows and Intel Macs do not build. The npm package and agent marketplaces still ship the original TypeScript program — [From source](#from-source) builds this binary.
 
 Context Mode keeps large tool output out of an AI coding agent's context window: a hook stops big reads before they land, large output is indexed in a local SQLite store, and the agent gets back only the part it asks for.
 
@@ -52,6 +50,8 @@ Context Mode keeps large tool output out of an AI coding agent's context window:
 ## From source
 
 Linux x64 is proven. macOS arm64 should build and is unproven. Windows and Intel Macs are not supported on `main`. The Linux binary starts on glibc 2.34+ and runs without Nix; building needs Nix.
+
+### Build and run
 
 Build from a clone with Linux x64, Node 24.15.0 or later, and [Nix](https://nixos.org/download/) with flakes enabled:
 
@@ -85,6 +85,8 @@ Median of 25 runs each after warmup, measured on the built binary: Linux x64, No
 
 Mirror of `blood/hook/src/hook_answer.blood`, `blood/hook/src/pre_tool_use.blood`, `blood/hook/src/post_tool_use.blood`, `blood/hook/src/session_prompt.blood`, `blood/hook/src/hook_store.blood`, `blood/hook/src/server.blood` and `blood/hook/src/tool_dispatch.blood` on this commit.
 
+### Surfaces answered by Blood
+
 | Surface | Answered by |
 |---|---|
 | Hook events: `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `SessionStart`, `UserPromptSubmit`, `PreCompact`, `Usage`, `session_compact`, and Codex `Stop` | Blood (`hook_answer.blood`, `pre_tool_use.blood`, `post_tool_use.blood`, `session_prompt.blood`, `hook_store.blood`) |
@@ -98,6 +100,8 @@ Mirror of `blood/hook/src/hook_answer.blood`, `blood/hook/src/pre_tool_use.blood
 | `ctx_doctor` | Blood (`setup_hosts.blood`) |
 | `ctx_upgrade` | Blood (`setup_hosts.blood`) |
 | `ctx_purge` | Blood (`purge.blood`) |
+
+### Processes the binary starts
 
 The binary starts Node only for `helper.mjs`: HTTPS fetch and HTML-to-text during `ctx_index` of a URL or HTML file. The CLI and setup stay in Node (`cli.mjs`), and OpenCode, Pi and OMP keep JavaScript plugin shims that call the binary.
 
@@ -129,13 +133,18 @@ Limits, defaults and the source of every step: [docs/how-it-works.md](docs/how-i
 ## Security and privacy
 
 - **Zero telemetry.** Usage data, events and crash reports stay on your machine in `~/.context-mode`; one SQLite `context.db` per project. `ctx_purge` deletes indexed data by session, source or project.
-- **Three network calls, each started by you or your agent (rule D-PRIVACY-NET-1):**
+
+### Network calls
+
+Three network calls, each started by you or your agent (rule D-PRIVACY-NET-1):
 
 | Call | When | File |
 |---|---|---|
 | Fetch of a URL for `ctx_index` | Your agent asks for a page. The fetch blocks private and link-local addresses, checks each address the host name points to, connects to the address it checked, and checks again at each redirect | [src/core/sandbox/fetch.ts](src/core/sandbox/fetch.ts) |
 | One read of npm dist-tags, with `git ls-remote` of release tags as the fallback | You run `context-mode doctor`, to check for a new version | [src/core/ops/doctor-env.ts](src/core/ops/doctor-env.ts) |
 | `npm i -g context-mode`, or `gh issue create` | You run `context-mode upgrade`, or press a key to send the debug report | [src/cli/commands.ts](src/cli/commands.ts) |
+
+### Sandbox boundary
 
 - **`ctx_execute` runs as your user.** It gets your files, network and environment except preload variables; "sandbox" here means the output stays out of the context. Keep your agent's permission prompts on.
 
@@ -154,6 +163,36 @@ Limits, defaults and the source of every step: [docs/how-it-works.md](docs/how-i
 ## Published installs (original TypeScript program)
 
 The npm package `context-mode` and the agent marketplaces ship the original TypeScript program from [the upstream project](https://github.com/mksglu/context-mode), not the Blood binary in this repository. Install, update and remove per agent: [docs/install/README.md](docs/install/README.md#per-agent-install-update-check-and-remove). For this build, use [From source](#from-source).
+
+## FAQ
+
+<details>
+<summary>What does the npm package install?</summary>
+
+The published `context-mode` package and the agent marketplaces still ship the original TypeScript program from [the upstream project](https://github.com/mksglu/context-mode). This repository's Blood binary comes from [From source](#from-source).
+
+</details>
+
+<details>
+<summary>Why does the binary still need Node?</summary>
+
+The binary starts Node only for `helper.mjs`: HTTPS fetch and HTML-to-text during `ctx_index` of a URL or HTML file. The CLI and setup run in Node too, and the OpenCode, Pi and OMP plugin shims call the binary. Hooks and all nine MCP tools run in `release-out/hook`.
+
+</details>
+
+<details>
+<summary>Does <code>ctx_execute</code> isolate my files or network?</summary>
+
+No. It runs as your user and can reach your files, network and environment, except preload variables. "Sandbox" here means the output stays out of the agent's context window. Keep your agent's permission prompts on.
+
+</details>
+
+<details>
+<summary>Where is my data stored, and how do I delete it?</summary>
+
+Usage data and indexes stay on your machine in `~/.context-mode`, with one SQLite `context.db` per project. Zero telemetry. `ctx_purge` deletes indexed data by session, source or project.
+
+</details>
 
 ## Contributing
 

@@ -146,9 +146,10 @@ export function checkSimpleLines(name, text) {
 /** Page rules: a README has the two-command path; the root README has its from-source path; <id>.md has setup --agents <id>, setup --print <id>, setup --remove --agents <id>. */
 export function checkSimplePages(pages) {
   const bad = [];
+  const rootReadme = path.resolve(DIR, "..", "..", "README.md");
   for (const [name, text] of Object.entries(pages)) {
     const base = path.basename(name);
-    if (name === "../../README.md") {
+    if (path.resolve(DIR, name) === rootReadme) {
       const lines = fencedLines(text);
       for (const line of ["npm install --no-package-lock", "nix develop -c node build/build.mjs --out release-out", "npm i -g ./release-out", "context-mode setup"]) {
         if (!lines.includes(line)) bad.push(`${name} needs the from-source command: ${line}`);
