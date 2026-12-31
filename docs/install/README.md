@@ -47,6 +47,8 @@ With no terminal (a script or CI), add `--yes` to setup: `context-mode setup --y
 
 Hooks reach each agent in one of three ways: in the plugin package (Claude Code, Gemini CLI, Qwen Code), in a hook file (Codex, Copilot CLI, Kiro, VS Code, ZCode), or in a plugin inside the agent (OpenCode, Pi, OMP).
 
+Pick your agent: [Claude Code](#install-claude-code) · [Codex](#install-codex) · [Copilot CLI](#install-copilot-cli) · [Gemini CLI](#install-gemini) · [Kiro](#install-kiro) · [OMP](#install-omp) · [OpenCode](#install-opencode) · [Pi](#install-pi) · [Qwen Code](#install-qwen) · [VS Code (Copilot)](#install-vscode) · [ZCode](#install-zcode)
+
 <details id="install-claude-code"><summary><b>Claude Code</b></summary>
 
 ```sh

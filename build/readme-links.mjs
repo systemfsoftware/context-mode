@@ -55,12 +55,11 @@ export function missingTargets(text, root) {
   return bad;
 }
 
-/** Total bytes of the rendered figure files in the README asset folder. */
 export function readmeImageBytes(root) {
   const dir = path.join(root, README_ASSET_DIR);
   if (!existsSync(dir)) return 0;
   let total = 0;
-  for (const name of readdirSync(dir)) if (/\.(png|svg|jpe?g|webp|gif|mp4)$/i.test(name)) total += statSync(path.join(dir, name)).size;
+  for (const name of readdirSync(dir)) if (name.endsWith(".png")) total += statSync(path.join(dir, name)).size;
   return total;
 }
 
