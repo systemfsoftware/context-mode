@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-// build/readme-agents.mjs — D-README-1, D-README-AGENT-LINES-1, D-README-DWELL-1: renders each README install block
 // (<details id="install-<id>">, closed) from docs/install/<id>.md, the adapter table (src/adapters/table.ts) and the
 // setup registry (src/setup/registry.ts). Every command is copied from the page, never typed here (owner main rule:
 // "tum agentlerin kendi native install commandleri ne ise onlari kullanalim").
@@ -14,8 +13,6 @@
 //      remove = the agent's own uninstall lines from the page (the "Already installed" switch fence, before the
 //               reinstall), else the first fence under "## Remove".
 //   3. one line "Hooks ✓ (<channel>) · MCP ✓ · Skills ✓" from table.ts and the registry.
-// Usage: node build/readme-agents.mjs [--write]. Without --write it prints the blocks; --write puts them into README.md.
-// build/check-readme.mjs calls checkAgentLines() and fails on any problem.
 import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -23,7 +20,7 @@ import { ADAPTERS } from "../src/adapters/table.ts";
 import { buildRegistry } from "../src/setup/registry.ts";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const README = path.join(REPO_ROOT, "README.md");
+const INSTALL_GUIDE = path.join(REPO_ROOT, "docs", "install", "README.md");
 const TITLE_PREFIX = "# Install context-mode v2 on ";
 export const HOOK_WORDS = Object.freeze({ package: "package", "home-file": "hook file", "in-process": "the plugin's own event handlers" });
 const FALLBACK_INSTALL = "npm + `context-mode setup`";
@@ -154,27 +151,25 @@ function blockOf(text, id) {
   return { start, end, body: text.slice(start, end) };
 }
 
-/** Problems with the README copy of the blocks; [] when each install block equals its rendered block. */
 export function checkAgentLines(text) {
   const problems = [];
   for (const [id, block] of Object.entries(renderAgentBlocks())) {
     const b = blockOf(text, id);
-    if (!b) { problems.push(`${id}: README has no install block id="install-${id}"`); continue; }
+    if (!b) { problems.push(`${id}: install guide has no install block id="install-${id}"`); continue; }
     if (b.body !== block) problems.push(`${id}: install block differs from build/readme-agents.mjs; run node build/readme-agents.mjs --write`);
   }
-  if (text.includes("| Agent | Hooks |")) problems.push("README still has the agent table; the install blocks replace it");
+  if (text.includes("| Agent | Hooks |")) problems.push("install guide still has the agent table; the install blocks replace it");
   for (const line of text.split("\n")) {
     if (line.startsWith("<details") && line.includes(" open")) problems.push(`a details block starts open (D-README-DWELL-1): ${line.slice(0, 80)}`);
   }
   return problems;
 }
 
-/** README text with each install block replaced by its rendered block. Throws when a block is missing. */
 export function writeAgentLines(text) {
   let out = text;
   for (const [id, block] of Object.entries(renderAgentBlocks())) {
     const b = blockOf(out, id);
-    if (!b) throw new Error(`README.md has no install block for ${id}`);
+    if (!b) throw new Error(`docs/install/README.md has no install block for ${id}`);
     out = out.slice(0, b.start) + block + out.slice(b.end);
   }
   return out;
@@ -182,10 +177,10 @@ export function writeAgentLines(text) {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   if (process.argv.includes("--write")) {
-    const text = readFileSync(README, "utf8");
+    const text = readFileSync(INSTALL_GUIDE, "utf8");
     const next = writeAgentLines(text);
-    if (next !== text) writeFileSync(README, next);
-    console.log(next === text ? "readme-agents: README.md already up to date" : "readme-agents: README.md updated");
+    if (next !== text) writeFileSync(INSTALL_GUIDE, next);
+    console.log(next === text ? "readme-agents: docs/install/README.md already up to date" : "readme-agents: docs/install/README.md updated");
   } else {
     console.log(Object.values(renderAgentBlocks()).join("\n\n"));
   }

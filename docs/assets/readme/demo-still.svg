@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 368" width="640" height="368" role="img" aria-labelledby="title desc">
+<title id="title">A real Context Mode session</title>
+<desc id="desc">ctx_execute runs seq 1 20000. Its raw output is 108,894 bytes. 2,477 bytes reach the agent.</desc>
+<rect x="8" y="8" width="624" height="352" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+<line x1="8" y1="48" x2="632" y2="48" stroke="#30363d" stroke-width="1"/>
+<circle cx="28" cy="28" r="4" fill="#dc1f3a"/>
+<text x="42" y="33" fill="#8b949e" font-size="16">release-out/hook server</text>
+<text x="612" y="33" fill="#c9d1d9" font-size="16" text-anchor="end">raw 108,894 B</text>
+<g class="call">
+  <text x="26" y="80" fill="#dc1f3a" font-size="20">$</text>
+  <text x="46" y="80" fill="#e6edf3" font-size="20">ctx_execute(shell, "seq 1 20000")</text>
+</g>
+<clipPath id="stream"><rect x="20" y="92" width="600" height="130"/></clipPath>
+<g class="raw" opacity="0" clip-path="url(#stream)" fill="#8b949e" font-size="18">
+  <g class="rawscroll">
+    <text x="34" y="118">19602</text>
+    <text x="34" y="139">19603</text>
+    <text x="34" y="160">19604</text>
+    <text x="34" y="181">19605</text>
+    <text x="34" y="202">19606</text>
+    <text x="34" y="223">19607</text>
+    <text x="34" y="244">19608</text>
+    <text x="34" y="265">19609</text>
+    <text x="34" y="286">19610</text>
+    <text x="34" y="307">19611</text>
+    <text x="34" y="328">19612</text>
+    <text x="34" y="349">19613</text>
+    <text x="34" y="370">19614</text>
+    <text x="34" y="391">19615</text>
+    <text x="34" y="412">19616</text>
+    <text x="34" y="433">19617</text>
+    <text x="34" y="454">19618</text>
+    <text x="34" y="475">19619</text>
+    <text x="34" y="496">19620</text>
+    <text x="34" y="517">19621</text>
+    <text x="34" y="538">19622</text>
+    <text x="34" y="559">19623</text>
+    <text x="34" y="580">19624</text>
+    <text x="34" y="601">19625</text>
+  </g>
+</g>
+<line x1="24" y1="232" x2="616" y2="232" stroke="#30363d" stroke-width="1"/>
+<g class="result">
+  <text x="26" y="260" fill="#c9d1d9" font-size="18">exit 0 · 108894 B</text>
+  <text x="26" y="286" fill="#8b949e" font-size="16">601 · 19602 … 20000</text>
+</g>
+<g class="metric">
+  <text x="26" y="330" font-size="27" font-weight="700"><tspan fill="#dc1f3a">2,477 B</tspan><tspan fill="#e6edf3">&#160;reach the agent</tspan></text>
+  <text x="26" y="350" fill="#8b949e" font-size="15">2.3% of 108,894 B · ctx_search for the rest</text>
+</g>
+</svg>

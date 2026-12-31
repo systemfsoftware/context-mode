@@ -262,17 +262,14 @@ describe("ADR-0015 repo: removed-file gate (allow-list)", () => {
     assert.ok(SOURCE.includes('"ls-files", "-z"'), "tracked tree via git ls-files -z");
   });
 
-  test("badge data: stats.json passes the target tree; readme-stats.yml replaces update-stats.yml (D-README-STATS-1)", () => {
-    const ok = run(fixture({ ...ALLOWED, "stats.json": "{}", ".github/workflows/readme-stats.yml": "x" }));
-    assert.equal(ok.status, 0, ok.lines.join("\n"));
-    assert.deepEqual(ok.lines, ["check-removed: clean"]);
+  test("badge data: stats.json is rejected and the stats assets are gone (D-README-STATS-1)", () => {
+    const bad = run(fixture({ ...ALLOWED, "stats.json": "{}" }));
+    assert.equal(bad.status, 1);
+    assert.deepEqual(bad.lines, [OUT + "stats.json"]);
     const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..") + path.sep;
-    assert.ok(!existsSync(root + ".github/workflows/update-stats.yml"), "update-stats.yml wrote a users label from clone counts; it is gone");
-    const j = JSON.parse(readFileSync(root + "stats.json", "utf8"));
-    assert.deepEqual(Object.keys(j).sort(), ["npm_downloads", "read_at", "stars"], "stats.json: only fields named by what they count");
-    assert.equal(typeof j.npm_downloads, "number");
-    assert.equal(typeof j.stars, "number");
-    assert.equal(typeof j.read_at, "string");
+    for (const f of ["stats.json", ".github/workflows/readme-stats.yml", "build/readme-stats.mjs", "build/npm-downloads.mjs"]) {
+      assert.ok(!existsSync(root + f), `${f} is still in the repo`);
+    }
   });
 
   test("allow-list: bench/evidence/ passes, a stray root file still fails (D-FU-RF-BENCH-1)", () => {
@@ -1197,8 +1194,8 @@ describe("ADR-0015 repo: doc facts", () => {
     for (const f of ["README.md", "docs/install/README.md"]) assert.ok(read(f).includes(`Node ${min} or later`), f);
   });
 
-  test("README and install page tell Windows users about Git for Windows (D-VT-WINBASH-1)", () => {
-    for (const f of ["README.md", "docs/install/README.md"]) assert.ok(read(f).includes("Git for Windows"), f);
+  test("the install page tells Windows users about Git for Windows (D-VT-WINBASH-1)", () => {
+    assert.ok(read("docs/install/README.md").includes("Git for Windows"));
   });
 
   test("Gemini and Qwen pages say the update asks Y/n", () => {
@@ -1236,12 +1233,9 @@ describe("ADR-0015 repo: doc facts", () => {
 });
 
 describe("ADR-0015 repo: README agent lines", () => {
-  // README agent tables come from the adapter table (src/adapters/table.ts) and the setup registry
-  // (src/setup/registry.ts). build/readme-agents.mjs renders them; build/check-readme.mjs fails when the README
-  // copy differs (D-README-1).
-
   const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
   const README = readFileSync(path.join(REPO, "README.md"), "utf8");
+  const GUIDE = readFileSync(path.join(REPO, "docs/install/README.md"), "utf8");
 
   test("readme-agents: one row per adapter, sorted by name", () => {
     const rows = agentRows();
@@ -1274,8 +1268,9 @@ describe("ADR-0015 repo: README agent lines", () => {
       const text = readFileSync(path.join(REPO, rel), "utf8");
       assert.ok(!/in[- ]process/i.test(text), `${rel} still says in-process / in process`);
     }
-    assert.ok(README.includes("Hooks reach each agent in one of three ways"), "the README sentence stays");
-    assert.ok(README.includes("plugin inside the agent (OpenCode, Pi, OMP)"), "the README sentence names the plugin inside the agent");
+    const guide = readFileSync(path.join(REPO, "docs", "install", "README.md"), "utf8");
+    assert.ok(guide.includes("Hooks reach each agent in one of three ways"), "the guide sentence stays");
+    assert.ok(guide.includes("plugin inside the agent (OpenCode, Pi, OMP)"), "the guide sentence names the plugin inside the agent");
   });
 
   test("readme-agents: each install block ends with one generated line: Hooks ✓ · MCP ✓ · Skills ✓ with the host detail in plain words; the agent table is gone (D-README-AGENT-LINES-1, D-README-DWELL-1)", () => {
@@ -1289,13 +1284,15 @@ describe("ADR-0015 repo: README agent lines", () => {
       assert.ok(!l.includes("`"), `${r.id} line holds inline code: ${l}`);
       assert.ok(!l.includes("Guide:") && !l.includes("]("), `${r.id} line holds a link (D-README-LINKS-2): ${l}`);
     }
-    assert.deepEqual(checkAgentLines(README), []);
-    for (const bad of ["| Agent | Hooks |", "## Supported agents", "#supported-agents", "agents:install:start"]) assert.ok(!README.includes(bad), `README has ${bad}`);
-    for (const text of [README, Object.values(lines).join("\n")]) {
+    assert.deepEqual(checkAgentLines(GUIDE), []);
+    for (const bad of ["| Agent | Hooks |", "## Supported agents", "#supported-agents", "agents:install:start"]) {
+      assert.ok(!README.includes(bad), `README has ${bad}`);
+      assert.ok(!GUIDE.includes(bad), `install guide has ${bad}`);
+    }
+    for (const text of [README, GUIDE, Object.values(lines).join("\n")]) {
       assert.ok(!text.includes("MCP only"), "the words MCP only are gone");
       assert.ok(!text.includes("| full |"), "no full label");
     }
-    assert.ok(!readFileSync(path.join(REPO, "docs", "install", "README.md"), "utf8").includes("MCP only"));
     assert.ok(!readFileSync(path.join(REPO, "src", "cli", "commands.ts"), "utf8").includes("MCP only"));
     datedRow("D-README-AGENT-LINES-1", "Supported agents bu table e gerek var mi");
   });
@@ -1322,24 +1319,23 @@ describe("ADR-0015 repo: README agent lines", () => {
     assert.ok(rows[0].includes("tum agentlerin kendi native install commandleri"), "the row quotes the owner");
   });
 
-  test("readme-agents: a hand edit, a missing block or a table back in the README fails the check; --write is stable", () => {
+  test("readme-agents: a hand edit, a missing block or a table back in the install guide fails the check; --write is stable", () => {
     const lines = renderAgentLines();
-    const edited = README.replace(lines.codex, lines.codex.replace("Hooks ✓", "Hooks: no"));
-    assert.notEqual(edited, README, "fixture edit did not apply");
+    const edited = GUIDE.replace(lines.codex, lines.codex.replace("Hooks ✓", "Hooks: no"));
+    assert.notEqual(edited, GUIDE, "fixture edit did not apply");
     assert.ok(checkAgentLines(edited).some((p) => p.startsWith("codex:")), checkAgentLines(edited).join("\n"));
-    const missing = README.replace('id="install-codex">', 'id="install-x">');
+    const missing = GUIDE.replace('id="install-codex">', 'id="install-x">');
     assert.ok(checkAgentLines(missing).some((p) => p.startsWith("codex:")), checkAgentLines(missing).join("\n"));
-    assert.ok(checkAgentLines(README + "\n| Agent | Hooks | MCP |\n").some((p) => p.includes("table")));
-    assert.equal(writeAgentLines(README), README, "--write on a clean README changes nothing");
+    assert.ok(checkAgentLines(GUIDE + "\n| Agent | Hooks | MCP |\n").some((p) => p.includes("table")));
+    assert.equal(writeAgentLines(GUIDE), GUIDE, "--write on a clean install guide changes nothing");
   });
 
   test("readme-agents: every install block starts closed: the agent's own install fence, then one fence of # update, # check, # remove, each line copied from its page (D-README-DWELL-1)", () => {
-    // Owner 2026-11-03: "Tamami baslangicta acik gelmesin. Ana command i verdikten sonra yuklemek icin bakar misin inline code etiketleri ile alttaki paragraflar ne kadar kullanissiz".
     const blocks = renderAgentBlocks();
     for (const r of agentRows()) {
       const b = blocks[r.id];
       assert.ok(b.startsWith(`<details id="install-${r.id}"><summary>`), `${r.id} block starts closed: ${b.split("\n")[0]}`);
-      assert.ok(README.includes(b), `${r.id}: README holds the rendered block`);
+      assert.ok(GUIDE.includes(b), `${r.id}: install guide holds the rendered block`);
       const f = b.split("```sh\n").slice(1).map((s) => s.slice(0, s.indexOf("\n```")).split("\n"));
       assert.equal(f.length, 2, `${r.id}: two sh fences`);
       const second = f[1];
@@ -1348,7 +1344,6 @@ describe("ADR-0015 repo: README agent lines", () => {
       const page = readFileSync(path.join(REPO, "docs", "install", `${r.id}.md`), "utf8");
       for (const cmd of [...f[0], ...second]) if (!cmd.startsWith("# ")) assert.ok(page.split("\n").includes(cmd), `${r.id}: "${cmd}" is not a line of its page`);
       if (!f[0][0].startsWith("npm ")) {
-        // Live temp-HOME runs 2026-11-03: after the agent's own install, the context-mode command is absent from PATH.
         const checks = second.slice(c + 1, rm);
         assert.ok(checks.every((l) => !l.startsWith("context-mode ")), `${r.id}: the check uses the agent's own command: ${checks.join(" / ")}`);
       }
@@ -1357,19 +1352,19 @@ describe("ADR-0015 repo: README agent lines", () => {
     const codex = blocks.codex.split("```sh\n")[1].split("\n```")[0].split("\n");
     assert.equal(codex[codex.length - 1], "context-mode setup --agents codex", "Codex: the trust step is the last line of the install fence");
     assert.ok(codex[codex.length - 3].startsWith("# "), "Codex: a short comment names the trust step (D-README-DWELL-2: the npm line sits before the setup line)");
-    for (const line of README.split("\n")) assert.ok(!(line.startsWith("<details") && / open[ >]/.test(line)), `a README details block starts open: ${line.slice(0, 80)}`);
-    const opened = README.replace('<details id="install-pi">', '<details open id="install-pi">');
-    assert.notEqual(opened, README, "fixture edit did not apply");
+    for (const line of GUIDE.split("\n")) assert.ok(!(line.startsWith("<details") && / open[ >]/.test(line)), `a details block starts open: ${line.slice(0, 80)}`);
+    const opened = GUIDE.replace('<details id="install-pi">', '<details open id="install-pi">');
+    assert.notEqual(opened, GUIDE, "fixture edit did not apply");
     assert.ok(checkAgentLines(opened).some((p) => p.includes("starts open")), checkAgentLines(opened).join("\n"));
   });
 
   test("readme-agents: a picker line links every block in order; an agent's own install removes with its own command; Codex gets the context-mode command before its trust step (D-README-DWELL-2)", () => {
-    // Owner 2026-11-03: "hedefin, bir user i bu sayfada 10 dakikadan fazla tutabilmek olsun"; main rule: each agent's own native command.
-    const head = README.slice(README.indexOf("\n## Install\n"), README.indexOf('<details id="install-'));
+    const start = GUIDE.indexOf("\n## Per-agent install, update, check and remove\n");
+    const head = GUIDE.slice(start, GUIDE.indexOf('<details id="install-', start));
     const pick = head.split("\n").find((l) => l.startsWith("Pick your agent: "));
-    assert.ok(pick, "Install has a picker line");
+    assert.ok(pick, "Per-agent section has a picker line");
     const anchors = pick.split("](#").slice(1).map((s) => s.slice(0, s.indexOf(")")));
-    const order = README.split('<details id="').slice(1).map((s) => s.slice(0, s.indexOf('"'))).filter((s) => s.startsWith("install-"));
+    const order = GUIDE.split('<details id="').slice(1).map((s) => s.slice(0, s.indexOf('"'))).filter((s) => s.startsWith("install-"));
     assert.equal(order.length, ADAPTERS.length);
     assert.deepEqual(anchors, order, "the picker names each block once, in order");
     for (const r of agentRows()) {
@@ -1380,6 +1375,12 @@ describe("ADR-0015 repo: README agent lines", () => {
     assert.ok(renderAgentBlocks().pi.includes("\n# remove\npi remove npm:context-mode\n"), "Pi removes with pi remove");
     const codex = renderAgentBlocks().codex.split("```sh\n")[1].split("\n```")[0].split("\n");
     assert.deepEqual(codex.slice(-2), ["npm i -g context-mode", "context-mode setup --agents codex"], "Codex installs the context-mode command, then trusts the hooks");
+  });
+
+  test("readme-agents: README keeps no per-agent install blocks; the install guide holds the per-agent commands", () => {
+    assert.ok(!README.includes('id="install-'), "README no longer has per-agent install blocks");
+    assert.ok(README.includes("](docs/install/README.md#per-agent-install-update-check-and-remove)"), "README points at the per-agent guide section");
+    assert.ok(GUIDE.includes("## Per-agent install, update, check and remove"), "the guide has the per-agent section");
   });
 });
 
@@ -1615,18 +1616,50 @@ describe("ADR-0015 repo: README thesis, links and figures (D-README-THESIS-1)", 
     assert.deepEqual(missingTargets(readRepo("README.md"), REPO), []);
   });
 
-  test("README figures: dark and light PNG per figure, used with <picture>, at most 2 MB in total", async () => {
+  const devRow = (id, quote) => {
+    const rows = readRepo("docs/architecture/DEVIATIONS.md").split("\n").filter((l) => l.startsWith(`| ${id} |`));
+    assert.equal(rows.length, 1, `DEVIATIONS has one ${id} row`);
+    assert.ok(rows[0].includes(quote), `the ${id} row quotes the owner`);
+  };
+  test("README figures: one original SVG wordmark, the animated demo with still fallback, and light/dark speed chart", async () => {
     const { README_ASSET_DIR, README_IMAGES_MAX_BYTES, readmeImageBytes } = await import("../build/readme-links.mjs");
     const readme = readRepo("README.md");
-    const pngs = readdirSync(path.join(REPO, README_ASSET_DIR)).filter((f) => f.endsWith(".png")).sort();
-    assert.ok(pngs.length >= 2);
-    for (const f of pngs.filter((p) => p.endsWith("-dark.png"))) {
-      const light = f.replace("-dark.png", "-light.png");
-      assert.ok(pngs.includes(light), `${f} has no light twin`);
-      assert.ok(readme.includes(`srcset="${README_ASSET_DIR}/${f}"`), `README lacks the dark source ${f}`);
-      assert.ok(readme.includes(`src="${README_ASSET_DIR}/${light}"`), `README lacks the light img ${light}`);
+    const dir = path.join(REPO, README_ASSET_DIR);
+    assert.deepEqual(readdirSync(dir).sort(), ["context-mode.svg", "demo-still.svg", "demo.svg", "speed-dark.svg", "speed-light.svg"]);
+    assert.ok(readme.startsWith('<div align="center">'), "the mark block is centered");
+    const markTag = readme.slice(readme.indexOf(`<img src="${README_ASSET_DIR}/context-mode.svg"`)).split(">")[0];
+    assert.ok(markTag.includes(`src="${README_ASSET_DIR}/context-mode.svg"`), "README uses the drawn mark");
+    assert.ok(markTag.includes('width="380"') && /alt="[^"]+"/.test(markTag), "the mark has a fixed width and non-empty alt text");
+    const pictures = readme.match(/<picture>[\s\S]*?<\/picture>/g) ?? [];
+    assert.equal(pictures.length, 2, "README has two picture blocks");
+    assert.equal(readme.split("<picture>").length - 1, readme.split("</picture>").length - 1, "picture tags are balanced");
+    const demoPic = pictures.find((p) => p.includes("demo-still.svg"));
+    assert.ok(demoPic, "the demo picture holds its still fallback");
+    assert.ok(demoPic.includes(`<source media="(prefers-reduced-motion: reduce)" srcset="${README_ASSET_DIR}/demo-still.svg">`), "the demo source couples reduced-motion to the still");
+    assert.ok(demoPic.includes(`<img src="${README_ASSET_DIR}/demo.svg"`), "the demo picture holds demo.svg as its img");
+    assert.ok(demoPic.indexOf("<source") < demoPic.indexOf("<img"), "the demo source precedes its img");
+    const speedPic = pictures.find((p) => p.includes("speed-dark.svg"));
+    assert.ok(speedPic, "the chart picture holds its dark source");
+    assert.ok(speedPic.includes(`<source media="(prefers-color-scheme: dark)" srcset="${README_ASSET_DIR}/speed-dark.svg">`), "the chart source couples dark mode to the dark SVG");
+    assert.ok(speedPic.includes(`<img src="${README_ASSET_DIR}/speed-light.svg"`), "the chart picture holds speed-light.svg as its img");
+    assert.ok(speedPic.indexOf("<source") < speedPic.indexOf("<img"), "the chart source precedes its img");
+    const svgs = Object.fromEntries(["context-mode.svg", "demo.svg", "demo-still.svg", "speed-dark.svg", "speed-light.svg"].map((f) => [f, readRepo(`${README_ASSET_DIR}/${f}`)]));
+    for (const [f, svg] of Object.entries(svgs)) {
+      assert.ok(svg.startsWith("<svg ") && svg.trimEnd().endsWith("</svg>"), `${f} is a complete SVG`);
+      for (const bad of ["<script", "href=", "<foreignObject", "<animate", "<set "]) assert.ok(!svg.includes(bad), `${f} holds active or external content: ${bad}`);
+      assert.ok(!/\son[a-z]+\s*=/i.test(svg), `${f} holds an event-handler attribute`);
+      assert.ok(!/url\(\s*['"]?https?:/i.test(svg), `${f} references an outside URL`);
     }
-    assert.ok(readme.split("<picture>").length === readme.split("</picture>").length);
+    assert.ok(svgs["context-mode.svg"].includes('viewBox="0 0 384 224"') && !svgs["context-mode.svg"].includes("<text"), "the mark is an SVG with no text");
+    assert.ok(svgs["demo.svg"].includes("<style>") && svgs["demo.svg"].includes("@keyframes"), "the demo is CSS-animated");
+    for (const f of ["context-mode.svg", "demo-still.svg", "speed-dark.svg", "speed-light.svg"]) assert.ok(!svgs[f].includes("<style>") && !svgs[f].includes("@keyframes"), `${f} has no animation style`);
+    const viewBox = (svg) => /viewBox="([^"]+)"/.exec(svg)?.[1];
+    assert.equal(viewBox(svgs["demo-still.svg"]), viewBox(svgs["demo.svg"]), "the still matches the demo frame size");
+    assert.ok(svgs["demo-still.svg"].includes("2,477 B") && svgs["demo-still.svg"].includes("108,894 B"), "the still shows the demo's last frame");
+    for (const f of ["demo.svg", "demo-still.svg", "speed-dark.svg", "speed-light.svg"]) {
+      const size = statSync(path.join(dir, f)).size;
+      assert.ok(size > 0 && size < 60 * 1024, `${f} is non-empty and under 60 KB`);
+    }
     assert.ok(readmeImageBytes(REPO) <= README_IMAGES_MAX_BYTES, `README images ${readmeImageBytes(REPO)} B over 2 MB`);
   });
 
@@ -1641,379 +1674,134 @@ describe("ADR-0015 repo: README thesis, links and figures (D-README-THESIS-1)", 
   test("README line cap is 700 (D-TIC-README-3, was 650 by D-TIC-README-1, 600 by D-README-DWELL-1, 400 before) and its DEVIATIONS row quotes the owner", async () => {
     const { README_MAX_LINES } = await import("../src/core/contracts/constants.ts");
     assert.equal(README_MAX_LINES, 700);
-    const rows = readRepo("docs/architecture/modules/DEVIATIONS.md").split("\n").filter((l) => l.includes("(D-README-THESIS-1)")); // the row id; later rows may name it in their text
+    const rows = readRepo("docs/architecture/modules/DEVIATIONS.md").split("\n").filter((l) => l.includes("(D-README-THESIS-1)"));
     assert.equal(rows.length, 1);
     assert.ok(rows[0].includes("akademik bir tez"));
   });
 
-  test("README has its parts, and no citation file or block (D-README-NO-CITE-1, D-README-OSS-1)", () => {
+  test("README has its parts, the plain runtime note, no citation file and no badge wall (D-README-NO-CITE-1, D-README-OSS-1)", () => {
     const readme = readRepo("README.md");
-    // Owner 2026-11-01: "fazla akademik olmus, oss community nin kullandigi terimleri kullan". OSS section names, in this order.
-    const SECTIONS = ["## Why", "## Adoption: stars and npm downloads", "## Install", "## Try it", "## Use cases", "## Benchmarks", "## How it works", "## Tools",
-      "## Security and privacy", "## Context Mode Gateway", "## License", "## Community"];
+    const SECTIONS = ["## From source", "## Measured", "## Status", "## Tools", "## How it works", "## Security and privacy", "## Docs", "## Published installs (original TypeScript program)", "## Contributing", "## Credits and license"];
     let at = -1;
     for (const part of SECTIONS) {
       const i = readme.indexOf("\n" + part + "\n");
       assert.ok(i > at, `README lacks ${part} after the section before it`);
       at = i;
     }
-    for (const bad of ["## Abstract", "This paper", "**Figure ", "**Table ", "**Case ", "## 1.", "### 2.1", "Playwright"]) assert.ok(!readme.includes(bad), `README has ${bad} (D-README-OSS-1)`);
-    assert.ok(!readme.includes('href="#"'), "README links a badge to #");
-    assert.ok(!readme.includes("img.shields.io/badge/Microsoft"), "company badges are one rendered image now (D-README-OSS-1)");
-    assert.ok(readme.includes("<details>"), "README uses details blocks");
-    for (const id of ["claude-code", "codex", "copilot-cli", "gemini", "kiro", "opencode", "pi", "qwen", "vscode", "zcode"]) {
-      assert.ok(readme.includes(`id="install-${id}">`), `README has an install block for ${id}`);
-    }
-    // Owner 2026-11-01: positive wording only. Prose lines (fences skipped) hold none of these words.
-    const NEG = ["not", "no", "never", "without", "cannot", "forget", "forgets", "lose", "loses", "flood", "floods", "fills"];
-    let fence = false;
-    readme.split("\n").forEach((line, i) => {
-      if (line.startsWith("```")) { fence = !fence; return; }
-      if (fence) return;
-      const words = [];
-      let w = "";
-      for (const ch of line.toLowerCase() + " ") {
-        if ((ch >= "a" && ch <= "z") || (ch >= "0" && ch <= "9")) w += ch;
-        else { if (w) words.push(w); w = ""; }
-      }
-      for (const n of NEG) assert.ok(!words.includes(n), `README line ${i + 1} has the word "${n}": ${line.slice(0, 120)}`);
-      assert.ok(!line.includes("n't"), `README line ${i + 1} has n't`);
-    });
-    for (const bad of ["## Scope", "## Limitations", "## Known"]) assert.ok(!readme.includes(bad), `README has ${bad} (D-README-NO-SCOPE-1)`);
-    assert.ok(!readme.includes("OPEN-ITEMS"), "README points to OPEN-ITEMS (D-README-NO-SCOPE-1)");
+    const noteAt = readme.indexOf("**The runtime is Blood; the package around it is mixed.**");
+    assert.ok(noteAt > readme.indexOf("</details>") && noteAt < readme.indexOf("\n## From source\n"), "README has the plain runtime note right under the mark and links");
+    assert.ok(!readme.includes("img.shields.io"), "README has no badges");
+    assert.ok(readme.indexOf("## From source") < readme.indexOf("## Published installs"), "the from-source path comes before the published installs");
+    assert.ok(readme.includes("not the Blood binary in this repository"), "the published installs say which program they ship");
     assert.ok(!existsSync(path.join(REPO, "CITATION.cff")), "CITATION.cff is back (owner 2026-11-01: CITATION.cff e gerek yok)");
     for (const bad of ["## Cite", "```bibtex", "CITATION.cff"]) assert.ok(!readme.includes(bad), `README has ${bad}`);
+    for (const bad of ["65.5%", "54.9%", "$2.49", "$1.88", "80x", "315 KB becomes", "$7.24", "-59.0%"]) assert.ok(!readme.includes(bad), `README quotes failed-run figure ${bad}`);
+    for (const line of readme.split("\n").filter((x) => x.includes("43.8%"))) assert.ok(line.includes("15 of 20"), "-43.8% without its task-check loss");
   });
 
-  test("README: Gateway text comes first after the badges, and no failed run is quoted", () => {
+  test("README holds no GitHub alert block: each note is a plain line (D-README-PLAIN-1)", () => {
     const readme = readRepo("README.md");
-    const gw = readme.indexOf("Context Mode Gateway");
-    assert.ok(gw > 0 && gw < readme.indexOf("\n## Why\n"), "the Gateway line must sit above the first section");
-    // Owner 2026-11-01 (D-README-GW-PROBLEM-1, D-README-GW-CALM-1): quota, price and sign-up lines read as an ad.
-    for (const ad of ["1,000 requests", "card-free", "Start at", "Every plan has every feature", "contextmode.ai/pricing"]) assert.ok(!readme.includes(ad), `README has ${ad} (D-README-GW-PROBLEM-1)`);
-    // Runs that failed their own pre-registered rule (gateway-paid.md §2) and claims with no raw source.
-    for (const bad of ["65.5%", "54.9%", "$2.49", "$1.88", "80x", "315 KB becomes"]) assert.ok(!readme.includes(bad), `README quotes ${bad}`);
-    // The 1M-window run missed its own pre-registered accuracy rule, so the README leaves it out.
-    for (const bad of ["$7.24", "-59.0%"]) assert.ok(!readme.includes(bad), `README quotes ${bad}`);
-    for (const l of readme.split("\n").filter((x) => x.includes("43.8%"))) assert.ok(l.includes("15 of 20"), "-43.8% without its task-check loss");
+    for (const line of readme.split("\n")) assert.ok(!line.startsWith("> [!"), `README has an alert block: ${line}`);
+    for (const kind of ["IMPORTANT", "TIP", "NOTE", "WARNING", "CAUTION"]) assert.ok(!readme.includes(`[!${kind}]`), `README has [!${kind}]`);
+    const min = JSON.parse(readRepo("package.json")).engines.node.replace(">=", "");
+    assert.ok(readme.includes(`Node ${min} or later`), "the Node line stays as a plain line");
+    datedRow("D-README-PLAIN-1", "bu mor-yesil renklendirmeler AI-Sloppy gozukuyor");
   });
 
-  test("README: the top Gateway blockquote and section 8 read calm: no fear word, no negation, no plan, price or sign-up line (D-README-GW-CALM-1)", () => {
-    // Owner 2026-11-01 on the problem-first text: "bu icime sinmedi OSS userleri kaciririz URKUTURUZ". The plugin is complete
-    // on its own; the Gateway is an optional hosted service next to it. Words are split by hand (no regex).
+  test("README Measured, docs/measurements.md and speed SVGs agree; From source commands match the build", () => {
     const readme = readRepo("README.md");
-    const lines = readme.split("\n");
-    const quote = lines.find((l) => l.startsWith("> ") && l.includes("Context Mode Gateway"));
-    assert.ok(quote, "README has no top Gateway blockquote");
-    assert.ok(lines.indexOf(quote) < lines.findIndex((l) => l.startsWith("## ")), "the Gateway blockquote sits above the first section");
-    // D-README-PRIVACY-1: ELv2 is source-available, so the line says "source open on GitHub", not "open source".
-    assert.ok(quote.includes("free and local, with its source open on GitHub"), "the blockquote says the plugin stays free and local, with its source open on GitHub");
-    const start = readme.indexOf("\n## Context Mode Gateway\n");
-    const end = readme.indexOf("\n## License\n", start);
-    assert.ok(start > 0 && end > start, "README has no Context Mode Gateway section");
-    const words = (text) => {
-      const out = [];
-      let w = "";
-      for (const ch of text.toLowerCase() + " ") {
-        if ((ch >= "a" && ch <= "z") || (ch >= "0" && ch <= "9")) w += ch;
-        else { if (w) out.push(w); w = ""; }
-      }
-      return out;
-    };
-    const BANNED_WORDS = ["forget", "forgets", "forgot", "lose", "loses", "lost", "flood", "floods", "break", "breaks", "limit", "limits", "pain",
-      "problem", "problems", "struggle", "risk", "risks", "not", "no", "never", "without", "cannot", "v2", "enterprise", "quota", "pricing",
-      // D-README-GW-NAME-1: plan and sales words stay out; "hosted service", "separate" and "subscription" name the product.
-      "paid", "prices", "upgrade", "trial", "buy", "purchase", "hobby", "business", "basic"];
-    const BANNED_PHRASES = ["still grows", "compacts and", "n't", "1,000 requests", "card-free", "every feature", "start at", "sign up", "sign-up",
-      "free plan", "pro plan", "team plan", "per month", "/month", "/mo", "zero compactions", "0 compactions",
-      "credit card", "paid plan", "business plan", "hobby plan", "per seat", "per user"];
-    for (const [name, text] of [["top blockquote", quote], ["section 8", readme.slice(start, end)]]) {
-      const ws = new Set(words(text));
-      for (const b of BANNED_WORDS) assert.ok(!ws.has(b), `${name} has the word "${b}" (D-README-GW-CALM-1)`);
-      for (const b of BANNED_PHRASES) assert.ok(!text.toLowerCase().includes(b), `${name} has "${b}" (D-README-GW-CALM-1)`);
+    const doc = readRepo("docs/measurements.md");
+    const sec = readme.slice(readme.indexOf("\n## Measured\n"), readme.indexOf("\n## Status\n"));
+    const rows = [
+      ["`PreToolUse` deny, `release-out/hook --agent claude-code`", "`PreToolUse` deny, `release-out/hook`", "hook"],
+      ["MCP `ctx_index` round trip, `release-out/hook server --agent claude-code`", "MCP `ctx_index` over `release-out/hook server`", "index"],
+      ["MCP `ctx_search` round trip, `release-out/hook server --agent claude-code`", "MCP `ctx_search` over `release-out/hook server`", "search"],
+    ];
+    const medians = {};
+    for (const [readmeLabel, docLabel, key] of rows) {
+      const docLine = doc.split("\n").find((l) => l.startsWith(`| ${docLabel} |`));
+      assert.ok(docLine, `docs/measurements.md lacks ${docLabel}`);
+      const docCells = docLine.split("|").map((s) => s.trim());
+      const median = Number(docCells[2].split(" ")[0]);
+      const p90 = Number(docCells[3].split(" ")[0]);
+      const readmeLine = sec.split("\n").find((l) => l.startsWith(`| ${readmeLabel} |`));
+      assert.ok(readmeLine, `README Measured lacks ${readmeLabel}`);
+      const readmeCells = readmeLine.split("|").map((s) => s.trim());
+      assert.equal(Number(readmeCells[2].split(" ")[0]), Math.round(median * 10) / 10, `README median for ${key} matches docs/measurements.md`);
+      assert.equal(Number(readmeCells[3].split(" ")[0]), Math.round(p90 * 10) / 10, `README slowest tenth for ${key} matches docs/measurements.md`);
+      medians[key] = Math.round(median * 10) / 10;
     }
-    // D-README-GW-NAME-1: the reader and an AI agent see two products: the free plugin and a separate hosted service.
-    const sec8 = readme.slice(start, end);
-    for (const [name, text] of [["top blockquote", quote], ["section 8", sec8]]) {
-      for (const need of ["hosted service", "separate", "own account and subscription"]) assert.ok(text.includes(need), `${name} lacks "${need}" (D-README-GW-NAME-1)`);
+    for (const fact of ["Median of 25 runs each after warmup", "Linux x64, Node 24.22.1, 2026-12-31"]) assert.ok(sec.includes(fact), `README Measured lacks ${fact}`);
+    for (const fact of ["25 runs after warmup", "Node 24.22.1", "2026-12-31"]) assert.ok(doc.includes(fact), `docs/measurements.md lacks ${fact}`);
+    for (const f of ["speed-dark.svg", "speed-light.svg"]) {
+      const svg = readRepo(`docs/assets/readme/${f}`);
+      assert.ok(svg.includes(`PreToolUse deny ${medians.hook} milliseconds`), `${f} desc lacks the hook median`);
+      assert.ok(svg.includes(`MCP ctx_index ${medians.index} milliseconds`), `${f} desc lacks the ctx_index median`);
+      assert.ok(svg.includes(`MCP ctx_search ${medians.search} milliseconds`), `${f} desc lacks the ctx_search median`);
     }
-    const ptable = sec8.slice(sec8.indexOf("| Product | Runs | Scope | Billing |"));
-    assert.ok(sec8.indexOf("| Product | Runs | Scope | Billing |") > 0, "section 8 has the two-row product table");
-    const prows = ptable.slice(0, ptable.indexOf("\n\n")).split("\n").slice(2);
-    assert.equal(prows.length, 2, "the product table has two rows");
-    assert.ok(prows[0].startsWith("| Context Mode plugin |") && prows[0].includes("| Free |"), "row 1: the free plugin");
-    assert.ok(prows[1].startsWith("| Context Mode Gateway |") && prows[1].includes("Subscription, separate from the plugin"), "row 2: the Gateway, its own subscription");
-    datedRow("D-README-GW-NAME-1", "paid diyerek urkutme kimseyi");
-    const rows = readRepo("docs/architecture/DEVIATIONS.md").split("\n").filter((l) => l.startsWith("| D-README-GW-CALM-1 |"));
-    assert.equal(rows.length, 1, "DEVIATIONS has one D-README-GW-CALM-1 row");
-    assert.ok(rows[0].includes("bu icime sinmedi OSS userleri kaciririz URKUTURUZ"), "the row quotes the owner");
+    const from = readme.slice(readme.indexOf("\n## From source\n"), readme.indexOf("\n## Measured\n"));
+    const fence = from.slice(from.indexOf("```sh\n") + 6, from.indexOf("\n```", from.indexOf("```sh\n") + 6)).split("\n");
+    const pkg = JSON.parse(readRepo("package.json"));
+    assert.equal(pkg.scripts["build:release"], "node build/build.mjs --out release-out");
+    assert.deepEqual(fence, [
+      "git clone https://github.com/systemfsoftware/context-mode",
+      "cd context-mode",
+      "npm install --no-package-lock",
+      `nix develop -c ${pkg.scripts["build:release"]}`,
+      "npm i -g ./release-out",
+      "context-mode setup",
+    ]);
+    assert.ok(readRepo("build/build.mjs").includes('argv[i] === "--out"'), "build/build.mjs parses --out");
+    assert.ok(existsSync(path.join(REPO, "flake.nix")), "flake.nix exists for nix develop");
   });
 
-  test("readme-links: readmeLinks skips images and image links; outboundLinks drops #anchors; repoDocLinks keeps docs pages only (D-README-LINKS-2)", async () => {
-    const { readmeLinks, outboundLinks, repoDocLinks } = await import("../build/readme-links.mjs");
-    const text = '[![b](x.svg)](https://a) [t](docs/x.md#y) <a href="y.mp4"><img src="z.webp"></a> <a href="w">w</a> [s](#a) [f](docs/assets/readme/data/c.json) ![i](q.png)';
-    assert.deepEqual(readmeLinks(text), ["docs/x.md#y", "#a", "docs/assets/readme/data/c.json", "w"]);
-    assert.deepEqual(outboundLinks(text), ["docs/x.md#y", "docs/assets/readme/data/c.json", "w"]);
-    assert.deepEqual(repoDocLinks(text), ["docs/x.md#y"]);
-  });
-
-  test("README links: guides come from contextmode.ai/docs/engine, one per topic; no repo docs page; at most README_MAX_LINKS links out (D-README-LINKS-1, D-README-LINKS-2)", async () => {
-    // Owner 2026-11-02: "readmeki docslarin linkleri github reposundan alinmis linkler ben contextmode.ai de yayinladiklarimizdan bahsetmistim"; "bu kadar link olmasin".
-    const { README_MAX_LINKS, outboundLinks, repoDocLinks } = await import("../build/readme-links.mjs");
+  test("README: every relative link and image path exists, no picture comes from another host, and no email address", async () => {
+    const { missingTargets, readmeTargets } = await import("../build/readme-links.mjs");
     const readme = readRepo("README.md");
-    const ENGINE = "https://contextmode.ai/docs/engine/";
-    const out = outboundLinks(readme);
-    // D-README-DWELL-1 (owner 2026-11-03: "Readme linkleri, oruntulu olsun, organik olsun"): guides from the live sitemap,
-    // each one at most once (install also has its switch anchor), woven into the section that names the topic.
-    const LIVE = ["install", "agents", "first-session", "how-it-works", "tools", "sandbox", "search", "long-sessions", "security", "privacy", "benchmarks", "doctor", "gateway", "for-agents"];
-    const guides = out.filter((t) => t.startsWith(ENGINE)).map((t) => t.slice(ENGINE.length, t.indexOf("?")));
-    for (const g of guides) assert.ok(LIVE.includes(g), `${g}: a guide outside the live sitemap`);
-    for (const g of new Set(guides)) assert.ok(guides.filter((x) => x === g).length <= (g === "install" ? 2 : 1), `${g}: linked more than once`);
-    assert.ok(guides.length >= 8, `README links ${guides.length} guides`);
-    assert.ok(!readme.includes("#already-installed-from-github"), "no switch link: main is the only source");
-    // Repo docs links: architecture records only (ADRs, the hook-run record); install guides live on contextmode.ai.
-    // D-README-HOW-2: How it works ends with one link to docs/how-it-works.md, the long form of its steps.
-    for (const t of repoDocLinks(readme)) assert.ok(t.startsWith("docs/architecture/") || t === "docs/how-it-works.md", `README links a repo docs page outside docs/architecture: ${t}`);
-    assert.ok(repoDocLinks(readme).some((t) => t.startsWith("docs/architecture/adr/")), "README links an ADR");
-    for (const need of ["](bench/README.md", "](CONTRIBUTING.md)"]) assert.ok(readme.includes(need), `README lacks ${need}`);
-    assert.ok(out.length <= README_MAX_LINKS, `README has ${out.length} links out; the cap is ${README_MAX_LINKS}`);
-    // No link lists: a line holds at most 2 links out, except the use-case table rows and the Gateway screen table.
-    for (const line of readme.split("\n")) {
-      if (line.startsWith("| ") || line.startsWith("<tr>") || line.startsWith("[![")) continue;
-      assert.ok(outboundLinks(line).length <= 2, `a line lists ${outboundLinks(line).length} links: ${line.slice(0, 100)}`);
-    }
-    assert.ok(!readme.includes("Guide: ["), "the per-agent guide links are gone");
-    const community = readme.slice(readme.indexOf("\n## Community\n"));
-    assert.ok(!community.split("\n").some((l) => l.startsWith("Docs: ")), "the Community docs line is gone");
-    assert.ok(!readme.includes("Guides on contextmode.ai"), "the Community guide list is gone");
-    const video = readme.split("\n").filter((l) => l.startsWith("**Videos.**"));
-    assert.equal(video.length, 1);
-    assert.ok(video[0].includes("youtube.com/watch?v=QUHrntlfPo4") && video[0].includes("discord.gg/") && video[0].includes("10K views"), "Videos line: the video, Discord, the 10K rule");
-    assert.ok(!video[0].includes("<img") && !video[0].includes("!["), "the Videos line has no thumbnail or badge");
-    datedRow("D-README-LINKS-1", "Docs linklerini dump etme");
-    datedRow("D-README-LINKS-2", "bu kadar link olmasin");
-    datedRow("D-README-DWELL-1", "Readme linkleri, oruntulu olsun, organik olsun");
-    // D-README-DWELL-1: every contextmode.ai link carries the README UTM source (funnel rule).
-    for (const t of out.filter((x) => x.startsWith("https://contextmode.ai"))) assert.ok(t.includes("utm_source=github"), `${t}: lacks utm_source`);
-  });
-
-  test("README: Gateway screenshots gallery names six existing images and the README holds no email address (D-README-GW-SHOTS-1)", () => {
-    const readme = readRepo("README.md");
-    const dir = "docs/assets/readme/gateway/";
-    const named = [];
-    for (let i = readme.indexOf(dir); i >= 0; i = readme.indexOf(dir, i + 1)) {
-      const end = readme.slice(i).search(/["')\s]/);
-      named.push(readme.slice(i, i + end));
-    }
-    const files = [...new Set(named)];
-    for (const f of files) assert.ok(existsSync(path.join(REPO, f)), `README names ${f}, the file is missing`);
-    for (const shot of ["overview", "analytics", "spend", "memory", "skills", "protect"]) assert.ok(files.some((f) => f.includes("/" + shot)), `README has no ${shot} screenshot`);
-    assert.ok(readme.includes("author's own account over 30 days"), "README says where the screenshot numbers come from");
+    assert.deepEqual(missingTargets(readme, REPO), []);
+    const externalImages = readmeTargets(readme).filter((t) => (t.startsWith("http://") || t.startsWith("https://")) && /\.(png|jpe?g|webp|gif|svg|mp4)(\?|$)/i.test(t));
+    assert.deepEqual(externalImages, [], "README loads a picture from another host");
     assert.ok(!/[\w.+-]+@[\w-]+\.[\w.-]*[a-z]/i.test(readme), "README names an email address");
-    // D-README-GW-VIDEO-1 (owner 2026-11-01: "bu ekran videosunu ... GIF yap ya da video yap OSS icin GitHub icin iyi cozunurlukte bunu ekle").
-    for (const f of ["live.webp", "live.mp4"]) {
-      assert.ok(existsSync(path.join(REPO, dir + f)), `${dir + f} is missing`);
-      assert.ok(files.includes(dir + f), `README names ${dir + f}`);
-    }
-    const gw = readme.indexOf("\n## Context Mode Gateway\n");
-    const firstImg = readme.indexOf("<img ", gw);
-    assert.ok(readme.slice(firstImg, firstImg + 80).includes(dir + "live.webp"), "the live video is the first visual of the Gateway section");
-    assert.ok(readme.includes(`<a href="${dir}live.mp4"><img src="${dir}live.webp"`), "the live image opens the full mp4");
   });
 
-  test("README: every Gateway screen has a docs line under its caption, and every contextmode.ai link carries the README UTM fields (D-README-FUNNEL-1)", async () => {
-    // Owner 2026-11-01: "Her bir SS'in altina onlarla alakali Docs linklerini ver textlerin altina bulunsun"; "funnel imizi gelistirmemiz gerek".
-    // contextmode.ai/attribution.js reads utm_source, utm_medium, utm_campaign, utm_term and utm_content into its first-party touch.
-    const { readmeTargets } = await import("../build/readme-links.mjs");
+  test("README Tools lists the nine tools from TOOL_ORDER", async () => {
+    const { TOOL_ORDER } = await import("../src/core/contracts/constants.ts");
     const readme = readRepo("README.md");
-    const dir = "docs/assets/readme/gateway/";
-    const SHOTS = ["live", "overview", "analytics", "spend", "memory", "skills", "protect"];
-    const at = SHOTS.map((s) => readme.indexOf(dir + s));
-    SHOTS.forEach((s, i) => {
-      assert.ok(at[i] > 0, `README has no ${s} screen`);
-      const next = i + 1 < SHOTS.length ? at[i + 1] : readme.indexOf("\n## License\n");
-      const block = readme.slice(at[i], next);
-      assert.ok(block.includes("Docs: "), `${s} screen has no docs line`);
-      assert.ok(block.includes("https://contextmode.ai/docs/") && block.includes("utm_content=" + s), `${s} docs line has no contextmode.ai/docs link tagged ${s}`);
-      assert.equal(block.split("utm_content=" + s + '"').length + block.split("utm_content=" + s + ")").length - 2, 1, `${s}: one docs link under the screen (D-README-LINKS-2)`);
-    });
-    const site = readmeTargets(readme).filter((t) => t.startsWith("https://contextmode.ai") || t.startsWith("https://context-mode.com"));
-    assert.ok(site.length >= SHOTS.length);
-    for (const t of site) {
-      assert.ok(t.startsWith("https://contextmode.ai/"), `${t}: link the canonical host`);
-      assert.ok(t.includes("utm_source=github&utm_medium=readme&utm_content="), `${t}: lacks the README UTM fields`);
-    }
+    const sec = readme.slice(readme.indexOf("\n## Tools\n"), readme.indexOf("\n## How it works\n"));
+    assert.equal(TOOL_ORDER.length, 9);
+    for (const tool of TOOL_ORDER) assert.ok(sec.includes("| `" + tool + "` |"), `README Tools lacks ${tool}`);
+    assert.ok(sec.includes("](docs/tools.md)"), "Tools links its reference");
   });
 
-  test("README: free, local, privacy and zero telemetry come before the Gateway section (D-README-PRIVACY-1)", () => {
-    // Owner 2026-11-01: "Konu Gateway section'ina gelene kadar free, local, privacy, no telemetry, forever vs daha cok vurgulayalim".
+  test("README has the safety facts the privacy guard and install docs rely on (D-PRIVACY-NET-1)", () => {
     const readme = readRepo("README.md");
-    const head = readme.slice(0, readme.indexOf("\n## Context Mode Gateway\n"));
-    const why = head.slice(head.indexOf("\n## Why\n"), head.indexOf("\n## Install\n"));
-    for (const need of ["The plugin is free forever", "Runs on your machine", "~/.context-mode", "Zero telemetry", "offline"]) assert.ok(why.includes(need), `Why lacks ${need}`);
-    const sec = head.slice(head.indexOf("\n## Security and privacy\n"));
-    for (const need of ["zero telemetry", "src/core/sandbox/fetch.ts", "git ls-remote"]) assert.ok(sec.includes(need), `Security and privacy lacks ${need}`);
-    assert.ok(head.split("\n")[2].includes("free") && head.split("\n")[2].includes("local"), "the tagline says free and local");
-    const lic = readme.slice(readme.indexOf("\n## License\n"), readme.indexOf("\n## Community\n"));
-    assert.ok(lic.includes("source-available") && lic.split("\n").filter((l) => l.startsWith("1. ") || l.startsWith("2. ") || l.startsWith("3. ")).length === 3, "License names the three ELv2 limits");
+    for (const need of ["Zero telemetry", "src/core/sandbox/fetch.ts", "git ls-remote", "gh issue create", "npm i -g context-mode", "D-PRIVACY-NET-1"]) {
+      assert.ok(readme.includes(need), `README lacks ${need}`);
+    }
+    const sec = readme.slice(readme.indexOf("\n## Security and privacy\n"), readme.indexOf("\n## Docs\n"));
+    assert.ok(sec.includes("\n| Call | When | File |\n"), "network calls are a table");
+    for (const f of ["src/core/sandbox/fetch.ts", "src/core/ops/doctor-env.ts", "src/cli/commands.ts"]) assert.ok(sec.includes(`](${f})`), `Security links ${f}`);
+    const lic = readme.slice(readme.indexOf("\n## Credits and license\n"));
+    assert.ok(lic.includes("[LICENSE](LICENSE)") && lic.includes("Elastic License 2.0") && lic.includes("source-available") && lic.includes("not open source"), "License names ELv2 as source-available");
+    assert.ok(lic.includes("mksglu/context-mode") && lic.includes("rewritten in Blood"), "credit names the fork and the rewrite");
+    assert.equal(lic.split("\n").filter((l) => l.startsWith("1. ") || l.startsWith("2. ") || l.startsWith("3. ")).length, 3, "License names the three ELv2 limits");
   });
 
-  const devRow = (id, quote) => {
-    const rows = readRepo("docs/architecture/DEVIATIONS.md").split("\n").filter((l) => l.startsWith(`| ${id} |`));
-    assert.equal(rows.length, 1, `DEVIATIONS has one ${id} row`);
-    assert.ok(rows[0].includes(quote), `the ${id} row quotes the owner`);
-  };
-  const fences = (text) => {
-    const out = [];
-    let cur = null;
-    for (const line of text.split("\n")) {
-      if (line.startsWith("```")) { if (cur) { out.push(cur); cur = null; } else cur = []; } else if (cur) cur.push(line);
-    }
-    return out;
-  };
-
-  test("README use cases: the real-capture rows of the newest bench file, numbers equal to it (D-README-USECASES-2)", () => {
-    // Owner 2026-11-01: "orneklemeler cok az, sinirli"; "playwright i silelim ... daha populer github da daha cok yildiz almis en populer tool isimlerini yazalim".
+  test("README Published installs is one paragraph pointing to the guide; no per-agent blocks or commands remain", () => {
     const readme = readRepo("README.md");
-    const names = readdirSync(path.join(REPO, "bench/results")).filter((f) => f.endsWith("-darwin-arm64.json") && f.length === "2026-11-01-darwin-arm64.json".length).sort();
-    const newest = names[names.length - 1];
-    assert.ok(readme.includes(`bench/results/${newest}`), `README cites ${newest}`);
-    for (const old of names.slice(0, -1)) assert.ok(!readme.includes(old.slice(0, 10)), `README names the older bench date ${old.slice(0, 10)}`);
-    assert.ok(!readme.includes("next.8"), "README names 2.0.0-next.8");
-    const bench = JSON.parse(readRepo(`bench/results/${newest}`));
-    const version = bench.context_mode.version.split("+")[0];
-    assert.ok(readme.includes(version), `README names the bench version ${version}`);
-    const sec = readme.slice(readme.indexOf("\n## Use cases\n"), readme.indexOf("\n## Benchmarks\n"));
-    assert.ok(sec.includes("| What you do | Tool | Raw | Reaches the context | Saved |"), "Use cases has the table header");
-    // D-README-DWELL-1 (owner 2026-11-03: "use case lerde linkler vardi kaldirmissin uzuldum"): each row links its bench case,
-    // bench/<category>/README.md#<row id>, and each row matches a bench row by its numbers and its id.
-    const head = "| What you do | Tool | Raw | Reaches the context | Saved |";
-    const table = sec.slice(sec.indexOf(head));
-    const rows = table.slice(0, table.indexOf("\n\n")).split("\n").slice(2);
-    assert.ok(rows.length >= 12, `the use-case table has ${rows.length} rows`);
-    for (const row of rows) {
-      const cells = row.split("|").map((c) => c.trim());
-      assert.ok(cells[1].startsWith("[") && cells[1].includes("](bench/") && cells[1].endsWith(")"), `use-case row links its bench case: ${row.slice(0, 80)}`);
-      const target = cells[1].slice(cells[1].indexOf("](") + 2, -1);
-      const [file, anchor] = target.split("#");
-      assert.ok(readRepo(file).split("\n").includes(`## ${anchor}`), `${target}: the bench case heading exists`);
-      const r = bench.results.find((x) => x.ok && x.synthetic === false && x.metrics.raw_bytes && x.metrics.ctx_bytes &&
-        x.metrics.raw_bytes.median.toLocaleString("en-US") + " B" === cells[3] && x.metrics.ctx_bytes.median.toLocaleString("en-US") + " B" === cells[4]);
-      assert.ok(r, `${cells[1]}: no real-capture row of ${newest} has these numbers`);
-      assert.equal(anchor, r.id, `${cells[1]}: links the bench row it quotes`);
-      const raw = r.metrics.raw_bytes.median;
-      assert.equal(cells[5], (100 * (1 - r.metrics.ctx_bytes.median / raw)).toFixed(1) + "%", `${r.id} saved`);
-    }
-    const src = table.slice(table.indexOf("\n\n") + 2).split("\n")[0];
-    assert.ok(src.startsWith("Source: ") && src.includes(`](bench/results/${newest})`), `one source line under the table: ${src}`);
-    for (const tool of ["Chrome DevTools MCP", "GitHub CLI", "Context7", "Vitest", "Biome", "pnpm", "Docker", "Terraform", "git", "Read", "WebFetch"]) {
-      assert.ok(sec.includes(tool), `Use cases names ${tool}`);
-    }
-    // Headline rule: median of the rows with 10 KB or more of raw output.
-    const big = bench.results.filter((r) => r.ok && r.metrics.raw_bytes && r.metrics.ctx_bytes && r.metrics.raw_bytes.median >= 10240);
-    const s = big.map((r) => 100 * (1 - r.metrics.ctx_bytes.median / r.metrics.raw_bytes.median)).sort((a, b) => a - b);
-    const med = s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2;
-    assert.ok(readme.includes(`${big.length} bench rows with 10 KB or more`) && readme.includes(`${med.toFixed(1)}%`), `README headline is ${med.toFixed(1)}% over ${big.length} rows`);
-    devRow("D-README-USECASES-2", "playwright i silelim");
-  });
-
-  test("README Code Mode lives in How it works step 5: the real ctx_execute and ctx_batch calls in their terminal form, bytes from the evidence (D-TIC-README-2)", () => {
-    // Owner 2026-11-03: "ctx_execute ve batch tool lari icerisinde terminalde nasil gozukecek onu vermeliydin ... Bunu ayrica how its works kismina ekle en basa degil."
-    const readme = readRepo("README.md");
-    assert.ok(!readme.includes("\n## Code Mode\n"), "no top-level Code Mode section");
-    assert.ok(!readme.split("\n").find((l) => l.startsWith("**Contents:** ")).includes("Code Mode"), "Contents names the sections only");
-    const why = readme.slice(readme.indexOf("\n## Why\n"), readme.indexOf("\n## Adoption: stars and npm downloads\n"));
-    assert.ok(why.split("\n").some((l) => l.startsWith("- **Code Mode.**") && l.includes("](#code-mode)")), "a Why bullet names the principle and links it");
-    const how = readme.slice(readme.indexOf("\n## How it works\n"), readme.indexOf("\n## Tools\n"));
-    const step5 = how.slice(how.indexOf("\n5. **The sandbox.** "), how.indexOf("\n6. **Indexing.** "));
-    assert.ok(step5.includes('<a id="code-mode"></a>'), "step 5 holds the #code-mode anchor");
-    const B = (n) => `${n.toLocaleString("en-US")} B`;
-    const { exec, batch } = realCalls();
-    assert.equal(exec.tool, "ctx_execute");
-    const [f1, f2] = textFences(step5);
-    assert.equal(f1, exec.form, "the ctx_execute transcript is the stored stream, line for line");
-    assert.equal(f2, batch.form, "the ctx_batch transcript is the stored MCP reply, line for line");
-    assert.equal(batch.ev.produced_bytes, batch.produced, "produced bytes equal the input file sizes");
-    assert.equal(batch.ev.returned_bytes, batch.returned, "returned bytes equal the stored reply");
-    for (const need of [B(exec.read), B(exec.returned), `Claude Code ${exec.agent}`, exec.version, "](bench/evidence/try-it-2026-11-02/04-api-json.json)",
-      B(batch.produced), B(batch.returned), batch.ev.version, batch.ev.date, "](bench/evidence/code-mode/2026-11-03-ctx-batch.json)"]) {
-      assert.ok(step5.includes(need), `step 5 lacks ${need}`);
-    }
-    assert.ok(!how.includes("```js"), "How it works shows tool calls, not bare scripts");
-    const use = readme.slice(readme.indexOf("\n## Use cases\n"), readme.indexOf("\n## Benchmarks\n")).split("\n").filter((l) => l.startsWith("| ["));
-    for (const row of use) {
-      assert.equal(row.includes("[Code Mode](#code-mode)"), row.includes("](bench/a-sandbox/README.md#"), `mark only the sandbox script rows: ${row.slice(0, 70)}`);
-    }
-    devRow("D-TIC-README-2", "terminalde nasil gozukecek");
-  });
-
-  test("README How it works and Tools show each other tool as its real terminal call, from the stored MCP frames (D-TIC-README-3)", () => {
-    // Owner 2026-11-03: "Bu MCP olarak terminal bazli gosterme konusunu cok cok sevdim. How it works kisminda diger tool lari da gosterebilirsin."
-    const readme = readRepo("README.md");
-    const B = (n) => `${n.toLocaleString("en-US")} B`;
-    const dir = "bench/evidence/terminal-calls-2026-11-03";
-    const ev = JSON.parse(readRoot(`${dir}/calls.json`));
-    const evReadme = readRoot(`${dir}/README.md`);
-    for (const need of [ev.date, ev.version]) assert.ok(evReadme.includes(need), `evidence README names ${need}`);
-    const how = readme.slice(readme.indexOf("\n## How it works\n"), readme.indexOf("\n## Tools\n"));
-    const step = (n, title) => how.slice(how.indexOf(`\n${n}. **${title}** `), how.indexOf(`\n${n + 1}. **`));
-    const tools = readme.slice(readme.indexOf("\n## Tools\n"), readme.indexOf("\n## Security and privacy\n"));
-    const where = {
-      ctx_index: step(6, "Indexing."), ctx_search: step(7, "Search."), ctx_resume: step(9, "Journal and compaction."),
-      ctx_stats: tools, ctx_doctor: tools, ctx_purge: tools,
-    };
-    for (const [tool, part] of Object.entries(where)) {
-      const c = ev.calls.find((x) => x.tool === tool);
-      assert.ok(c, `evidence holds a ${tool} call`);
-      const form = terminalForm(tool, c.input, c.result, { lines: c.shown_lines });
-      assert.ok(textFences(part).includes(form), `${tool} shows its stored call, line for line`);
-      assert.ok(form.split("\n").length <= 9, `${tool} block is short`);
-      assert.ok(part.includes(B(Buffer.byteLength(c.result))), `${tool}: returned bytes ${B(Buffer.byteLength(c.result))}`);
-      if (c.file) {
-        assert.equal(c.produced_bytes, statSync(path.join(ROOT, c.file)).size, `${tool} produced bytes equal the file size`);
-        assert.ok(part.includes(B(c.produced_bytes)), `${tool}: produced bytes ${B(c.produced_bytes)}`);
-      }
-      assert.ok(part.includes(`](${dir}/calls.json)`) || part.includes("in the same run"), `${tool} links its evidence or names the same run`);
-    }
-    assert.ok(where.ctx_index.includes(`](${dir}/calls.json)`) && tools.includes(`](${dir}/calls.json)`), "step 6 and Tools link calls.json");
-    for (const bad of [/\bv2\b/, /\bEngine\b/]) assert.ok(!bad.test(tools), `Tools section avoids ${bad}`);
-    devRow("D-TIC-README-3", "terminal bazli gosterme");
-  });
-
-  test("README install: one collapsed block per agent, its own install command first, then update, check and remove from its page (D-README-INSTALL-2)", () => {
-    // Owner 2026-11-01: "install adimlarini collapse kullanarak yap ... README de kullanabilecegimiz tum stilleri kullan".
-    const readme = readRepo("README.md");
-    for (const id of AGENT_IDS) {
-      const start = readme.indexOf(`id="install-${id}">`);
-      assert.ok(start > 0, `README has a collapsed install block for ${id}`);
-      const block = readme.slice(start, readme.indexOf("</details>", start));
-      const page = readRepo(`docs/install/${id}.md`);
-      const pageFences = fences(page.slice(page.indexOf("\n## Install\n")));
-      const pf = pageFences[0].filter((l) => l.trim() !== "");
-      assert.deepEqual(fences(block)[0].slice(0, pf.length), pf, `${id}: the block starts with the page's install fence`);
-      const second = fences(block)[1];
-      assert.ok(second[0] === "# update" && second[1] === pageFences[1][0], `${id}: update command from the page`);
-      for (const need of ["# check", "# remove"]) assert.ok(second.includes(need), `${id}: block lacks ${need}`);
-      assert.ok(!block.includes("](docs/"), `${id}: block links a repo docs page (D-README-LINKS-2)`);
-    }
-    // D-README-DWELL-1 (owner 2026-11-03: "inline code etiketleri ile alttaki paragraflar ne kadar kullanissiz"):
-    // outside a fence, an Install line holds at most one inline-code span.
-    const inst = readme.slice(readme.indexOf("\n## Install\n"), readme.indexOf("\n## Try it\n"));
-    let inFence = false;
-    for (const line of inst.split("\n")) {
-      if (line.startsWith("```")) { inFence = !inFence; continue; }
-      if (!inFence) assert.ok(line.split("`").length - 1 < 4, `Install line holds 2 or more inline-code spans: ${line.slice(0, 100)}`);
-    }
-    assert.ok(readme.includes("\n**Contents:** "), "README has a short table of contents");
-    // No "v2" in prose: it becomes the default release.
-    // Skipped: fences and the <!-- --> note for agents in the page source (owner 2026-11-01: "markdown olarak sayfa kaynagina eklesen ai agents daha iyi okur").
+    assert.ok(!readme.includes('id="install-'), "README has no per-agent install blocks");
+    const start = readme.indexOf("\n## Published installs");
+    const sec = readme.slice(start, readme.indexOf("\n## ", start + 1));
+    assert.ok(sec.includes("not the Blood binary in this repository"), "the paragraph names the program it ships");
+    assert.ok(sec.includes("](docs/install/README.md#per-agent-install-update-check-and-remove)"), "the paragraph links the per-agent guide");
+    assert.ok(sec.includes("](https://github.com/mksglu/context-mode)"), "the paragraph links the original project");
+    assert.ok(!sec.includes("```"), "the paragraph carries no install commands");
+    const body = sec.split("\n").filter((l) => l.trim()).slice(1).join("\n");
+    assert.ok(body.length > 0 && body.split("\n").length === 1, "Published installs is one paragraph");
     let fence = false;
-    let note = false;
     for (const line of readme.split("\n")) {
       if (line.startsWith("```")) fence = !fence;
-      if (line === "<!--") note = true;
-      if (line === "-->") { note = false; continue; }
-      if (fence || note) continue;
+      if (fence) continue;
       const words = [];
       let w = "";
       for (const ch of line.toLowerCase() + " ") {
@@ -2022,160 +1810,23 @@ describe("ADR-0015 repo: README thesis, links and figures (D-README-THESIS-1)", 
       }
       assert.ok(!words.includes("v2"), `README prose says v2: ${line.slice(0, 100)}`);
     }
-    devRow("D-README-INSTALL-2", "install adimlarini collapse kullanarak yap");
   });
 
-  test("README dwell, round 2: install proof folds into one closed block; network calls are a table with file links; the Gateway says when to add it and gives its setup command first (D-README-DWELL-2)", () => {
-    // Owner 2026-11-03: "hedefin, bir user i bu sayfada 10 dakikadan fazla tutabilmek olsun"; "inline code etiketleri ile alttaki paragraflar ne kadar kullanissiz".
-    const readme = readRepo("README.md");
-    const inst = readme.slice(readme.indexOf("\n## Install\n"), readme.indexOf("\n## Try it\n"));
-    const proofAt = inst.indexOf("<details><summary><b>How we tested the install</b></summary>");
-    assert.ok(proofAt > inst.lastIndexOf('<details id="install-'), "a closed proof block after the agent blocks");
-    const proof = inst.slice(proofAt, inst.indexOf("</details>", proofAt));
-    for (const need of ["We ran the real binary", "Hooks reach each agent in one of three ways", "HOOKS-FIRE.md", "ADR-0023"]) assert.ok(proof.includes(need), `proof block lacks ${need}`);
-    const sec = readme.slice(readme.indexOf("\n## Security and privacy\n"), readme.indexOf("\n## Context Mode Gateway\n"));
-    assert.ok(sec.includes("\n| Call | When | File |\n"), "network calls are a table");
-    for (const f of ["src/core/sandbox/fetch.ts", "src/core/ops/doctor-env.ts", "src/cli/commands.ts"]) assert.ok(sec.includes(`](${f})`), `Security links ${f}`);
-    for (const line of sec.split("\n")) if (!line.startsWith("|")) assert.ok(line.split("`").length - 1 < 6, `Security line holds 3 or more inline-code spans: ${line.slice(0, 100)}`);
-    const gw = readme.slice(readme.indexOf("\n## Context Mode Gateway\n"), readme.indexOf("\n## License\n"));
-    assert.ok(gw.includes("\nAdd the Gateway when you want "), "the Gateway section says when to add it");
-    const setup = gw.indexOf("```sh\nnpx @context-mode/cli\n```");
-    assert.ok(setup > 0 && setup < gw.indexOf("<table>"), "the Gateway setup fence sits before the screens");
-    // The reviewer's pricing link stays out: D-README-GW-PROBLEM-1 and D-README-GW-CALM-1 keep price lines out of the README.
-    assert.ok(gw.includes("Gateway only"), "the cost lines say Gateway only");
-    datedRow("D-README-DWELL-2", "10 dakikadan fazla");
-  });
-
-  test("README: one rendered stargazer-companies image, light and dark, drawn from the JSON, with its source line (D-README-STARRED-1)", () => {
-    // Owner 2026-11-01: "Starred by engineers at altindaki logolari labelleri bizim design system e gore yap".
-    const readme = readRepo("README.md");
-    const data = JSON.parse(readRepo("docs/assets/readme/data/stargazer-companies.json"));
-    assert.ok(readme.includes('srcset="docs/assets/readme/stargazers-dark.png"') && readme.includes('src="docs/assets/readme/stargazers-light.png"'), "README shows the stargazers image in both themes");
-    const html = readRepo("docs/assets/readme/src/stargazers.html");
-    assert.ok(html.includes("window.COMPANIES") && !html.includes(data.companies[0].name), "the page draws the names from the JSON, none typed in");
-    assert.ok(readRepo("docs/assets/readme/src/render.mjs").includes("stargazer-companies.json"), "render.mjs feeds the JSON to the page");
-    assert.ok(readme.split("\n").some((l) => l.includes("GitHub GraphQL API") && l.includes(data.read_at.slice(0, 10))), "README names the source and the date under the image");
-    devRow("D-README-STARRED-1", "Starred by engineers at");
-  });
-
-  test("README review pass: table sums equal the headline, KB is 1,024 B, Speed rows name their bench row, hook runs name each agent (D-README-REVIEW-1)", () => {
-    // Owner 2026-11-01: "olumsuzluk eki olan olumsuz anlam tasiyan hicbir sey istemiyorum"; owner main rule on native install commands.
-    const readme = readRepo("README.md");
-    const names = readdirSync(path.join(REPO, "bench/results")).filter((f) => f.endsWith("-darwin-arm64.json") && f.length === "2026-11-01-darwin-arm64.json".length).sort();
-    const newest = names[names.length - 1];
-    const bench = JSON.parse(readRepo(`bench/results/${newest}`));
-    const med = (s) => { s = [...s].sort((a, b) => a - b); return s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2; };
-    const big = bench.results.filter((r) => r.ok && r.metrics.raw_bytes && r.metrics.ctx_bytes && r.metrics.raw_bytes.median >= 10240);
-    // Benchmarks table: one row per category of the headline rows; the Rows cells add up to the headline count.
-    const sec = readme.slice(readme.indexOf("\n## Benchmarks\n"), readme.indexOf("\n### Longer sessions\n"));
-    const cats = [...new Set(big.map((r) => r.id.split("-")[0]))].sort();
-    let sum = 0;
-    for (const c of cats) {
-      const rows = big.filter((r) => r.id.split("-")[0] === c);
-      const line = sec.split("\n").find((l) => l.startsWith(`| ${c}. `));
-      assert.ok(line, `Benchmarks table lacks category ${c}`);
-      const cells = line.split("|").map((x) => x.trim());
-      assert.equal(cells[3], String(rows.length), `${c} rows`);
-      assert.equal(cells[4], med(rows.map((r) => 100 * (1 - r.metrics.ctx_bytes.median / r.metrics.raw_bytes.median))).toFixed(1) + "%", `${c} median`);
-      sum += rows.length;
-    }
-    assert.equal(sum, big.length, "the Rows cells add up to the headline count");
-    assert.ok(sec.includes("1 KB = 1,024 B"), "the rule line says what KB means");
-    assert.ok(readme.includes(bench.context_mode.commit.slice(0, 8)), "README names the bench commit");
-    // Use-case labels that name a size use KB = 1,024 B, rounded.
-    const uc = readme.slice(readme.indexOf("\n## Use cases\n"), readme.indexOf("\n## Benchmarks\n"));
-    const kbRows = uc.split("\n").filter((l) => l.startsWith("| ") && l.split("|")[1].includes(" KB "));
-    assert.ok(kbRows.length >= 4, "use-case labels name sizes");
-    for (const row of kbRows) {
-      const cells = row.split("|").map((c) => c.trim());
-      const kb = Number(cells[1].split(" ").find((w, i, a) => a[i + 1] === "KB"));
-      const raw = Number(cells[3].split(" ")[0].split(",").join(""));
-      assert.equal(kb, Math.round(raw / 1024), `${cells[1]}: label says ${kb} KB, raw is ${raw} B`);
-    }
-    // Speed: each row links its bench row; the section points to the bench results file.
-    const speed = readme.slice(readme.indexOf("\n### Speed\n"), readme.indexOf("\n## How it works\n"));
-    // D-README-LINKS-2: Speed names its bench rows in code text, in one source line under the table, with no link.
-    assert.ok(speed.includes(`bench/results/${newest.replace(".json", ".md")}`) && !speed.includes("docs/performance.md"), "Speed names the bench results file");
-    // D-README-DWELL-1 (owner 2026-11-03: "bench dizini ... referanslari ekleyelim"): Speed links only bench files and page anchors.
-    for (const s of speed.split("](").slice(1)) assert.ok(s.startsWith("bench/") || s.startsWith("#"), `Speed links outside bench: ${s.slice(0, 60)}`);
-    for (const id of ["g-hook-kiro", "g-hook-claude-code", "g-search-latency", "g-index-per-mb"]) assert.ok(speed.includes("`" + id + "`"), `Speed names ${id}`);
-    const hooks = bench.results.filter((r) => r.id.startsWith("g-hook-")).map((r) => r.metrics.overhead_ms.median);
-    assert.ok(speed.includes(`${Math.min(...hooks).toFixed(1)} ms to ${Math.max(...hooks).toFixed(1)} ms`), "hook range from the bench rows");
-    // Hook runs: one positive line that names each agent.
-    const agents = readme.slice(readme.indexOf("\n## Install\n"), readme.indexOf("\n## Use cases\n"));
-    assert.ok(!agents.includes("For 8 agents") && !agents.includes("earlier step"), "hook runs read as a list of agents");
-    const live = agents.split("\n").find((l) => l.startsWith("We ran the real binary of each agent with the plugin hook"));
-    assert.ok(live, "README has the real-binary line");
-    for (const n of ["Claude Code", "Codex", "Gemini CLI", "Qwen Code", "Pi", "OpenCode", "Copilot CLI", "ZCode"]) assert.ok(live.includes(n), `real-binary line names ${n}`);
-    assert.ok(!live.includes("logged out") && !live.includes(" our "), "the real-binary line reads plain");
-    // Install (D-README-DWELL-1, replaces the open blocks of D-README-FIX-1): all 11 blocks closed; one short "pick your agent" line sits before them.
-    const firstBlock = readme.indexOf("<details id=\"install-");
-    assert.ok(firstBlock > 0, "the first install block is closed");
-    const head = readme.slice(readme.indexOf("\n## Install\n"), firstBlock);
-    for (const need of ["Pick your agent", "[package.json](package.json)"]) assert.ok(head.includes(need), `Install intro lacks ${need}`);
-    for (const a of ADAPTERS) assert.ok(readme.includes(`<details id="install-${a.id}">`), `${a.id} block is closed`);
-    const codex = readme.slice(readme.indexOf("<details id=\"install-codex\">"), readme.indexOf("</details>", readme.indexOf("<details id=\"install-codex\">")));
-    assert.ok(codex.includes("\ncontext-mode setup --agents codex\n```"), "the Codex block ends its install fence with the hook trust step");
-    for (const bad of ["check D11", "After v2", "Switch day", "Agent note", "<!--", "so add `@next`"]) assert.ok(!readme.includes(bad), `README has "${bad}"`);
-    datedRow("D-README-FIX-1", "tum agentlerin kendi native install commandleri");
-    for (const bad of ["old build", "old release", "rolls back", "recall block", "FAIL"]) assert.ok(!readme.includes(bad), `README has "${bad}"`);
-    // "zero" stays only in the owner's own "zero telemetry".
-    for (const line of readme.split("\n")) {
-      const rest = line.toLowerCase().split("zero telemetry").join("");
-      assert.ok(!rest.split(" ").some((w) => w.split(",").join("").split(".").join("") === "zero"), `README line has "zero": ${line.slice(0, 100)}`);
-    }
-    // Gateway: the intro names the same features as the table, in order.
-    const gw = readme.slice(readme.indexOf("\n## Context Mode Gateway\n"), readme.indexOf("\n## License\n"));
-    const ft = gw.slice(gw.indexOf("\n| Feature |") + 1);
-    const table = ft.slice(0, ft.indexOf("\n\n")).split("\n").slice(2).map((l) => l.split("|")[1].trim());
-    assert.ok(table.length >= 10, `Gateway table has ${table.length} rows`);
-    const intro = gw.split("\n").find((l) => l.startsWith("The plugin works on tool output"));
-    assert.ok(intro.includes(`Its ${table.length} features, the full list: ${table.join(", ")}.`), "the intro lists the table features, in order, and says the list is full");
-    devRow("D-README-REVIEW-1", "olumsuzluk eki olan olumsuz anlam tasiyan hicbir sey istemiyorum");
-  });
-
-  test("README holds no GitHub alert block: each note is a plain line (D-README-PLAIN-1)", () => {
-    // Owner 2026-11-02: "bu mor-yesil renklendirmeler AI-Sloppy gozukuyor ve bizim /brand design-system imimzde bu renkler bu stiller yok".
-    const readme = readRepo("README.md");
-    for (const line of readme.split("\n")) assert.ok(!line.startsWith("> [!"), `README has an alert block: ${line}`);
-    for (const kind of ["IMPORTANT", "TIP", "NOTE", "WARNING", "CAUTION"]) assert.ok(!readme.includes(`[!${kind}]`), `README has [!${kind}]`);
-    assert.ok(readme.includes("The plugin needs Node 24.15.0 or later"), "the Node line stays as a plain line");
-    datedRow("D-README-PLAIN-1", "bu mor-yesil renklendirmeler AI-Sloppy gozukuyor");
-  });
-
-  test("README How it works: the figure, then one tool call in time order, each step with its limits by name and one source link (D-README-HOW-2)", async () => {
-    // Owner 2026-11-03: "How it works u README'ye acikca algoritmasi ve kronolojik hikayesi ile yazmayi istiyorum."
+  test("README How it works: four ordered steps with limits from constants.ts, and docs/how-it-works.md engineering details", async () => {
     const C = await import("../src/core/contracts/constants.ts");
+    const B = (n) => `${n.toLocaleString("en-US")} B`;
     const readme = readRepo("README.md");
-    const sec = readme.slice(readme.indexOf("\n## How it works\n"), readme.indexOf("\n## Tools\n"));
-    assert.ok(sec.includes('srcset="docs/assets/readme/fig-flow-dark.png"'), "the figure stays");
-    assert.ok(sec.indexOf("<picture>") < sec.indexOf("\n1. "), "the figure is on top");
-    const steps = [];
-    for (let n = 1; sec.includes("\n" + n + ". "); n++) {
-      const from = sec.indexOf("\n" + n + ". ") + 1;
-      const next = sec.indexOf("\n" + (n + 1) + ". ", from);
-      steps.push(sec.slice(from, next === -1 ? sec.indexOf("\n\n", from) === -1 ? sec.length : sec.indexOf("\n\n", from) : next));
+    const sec = readme.slice(readme.indexOf("\n## How it works\n"), readme.indexOf("\n## Security and privacy\n"));
+    const steps = sec.split("\n").filter((l) => /^\d+\. /.test(l));
+    assert.equal(steps.length, 4, "README How it works has four numbered steps");
+    let orderAt = -1;
+    for (const stepStart of ["PreToolUse", "ctx_execute", "Output over", "After a compaction"]) {
+      const i = sec.indexOf(stepStart);
+      assert.ok(i > orderAt, `How it works lacks ${stepStart} after the step before it`);
+      orderAt = i;
     }
-    assert.ok(steps.length >= 9 && steps.length <= 12, `${steps.length} steps`);
-    for (const s of steps) {
-      // The step text is its first paragraph; an indented sub-part below it (step 5: Code Mode, D-TIC-README-2) is not counted.
-      const sentences = s.split("\n\n")[0].split(". ").length;
-      assert.ok(sentences >= 2 && sentences <= 6, `step has ${sentences} sentences: ${s.slice(0, 80)}`);
-      assert.ok(s.includes("](src/") || s.includes("](blood/") || s.includes("](docs/architecture/adr/") || s.includes("](docs/v2/adr/"), `step has no source or ADR link: ${s.slice(0, 80)}`);
-    }
-    const order = ["install", "SessionStart", "PreToolUse", "sandbox", "index", "PostToolUse", "compaction", "context.db", "exit 0"];
-    let at = -1;
-    for (const w of order) { const i = sec.indexOf(w, at + 1); assert.ok(i > at, `How it works lacks ${w} after the step before it`); at = i; }
-    for (const w of ["deny list", "WebFetch", "curl", "Porter", "trigram", "BM25", "Reciprocal Rank Fusion", "spelling", "ctx_resume", "WAL", "PASSIVE checkpoint", "atomic", "one log line"]) {
-      assert.ok(sec.includes(w), `How it works lacks ${w}`);
-    }
-    for (const name of ["OUTPUT_CAP", "EXEC_TIMEOUT_MS", "HOOK_TIMEOUT_MS", "MAX_CHUNK_BYTES", "SNIPPET_MAX_BYTES", "RRF_K", "REPLACE_TRIGGER_BYTES", "STATE_BUDGET", "RESUME_CAP", "DB_TIMEOUT_MS"]) {
-      assert.ok(sec.includes("`" + name + "`"), `How it works lacks ${name} by name`);
-      assert.ok(sec.includes(C[name].toLocaleString("en-US")), `How it works lacks the value of ${name}`);
-    }
-    assert.equal(sec.split("](docs/how-it-works.md").length - 1, 1, "How it works links docs/how-it-works.md once");
-    assert.ok(sec.lastIndexOf("](docs/how-it-works.md") > sec.indexOf("\n" + steps.length + ". "), "the docs link is at the end");
-    for (const bold of ["**Hooks.**", "**Sandbox execution.**", "**Index and search.**", "**Storage.**"]) assert.ok(!sec.includes(bold), `README still has ${bold}`);
+    for (const name of ["OUTPUT_CAP", "MAX_CHUNK_BYTES", "STATE_BUDGET", "RESUME_CAP"]) assert.ok(readme.includes(B(C[name])), `README lacks ${name}=${B(C[name])}`);
+    for (const need of ["ctx_resume(seq)", "Porter", "trigram", "FTS5", "](docs/how-it-works.md)"]) assert.ok(sec.includes(need), `How it works lacks ${need}`);
     const doc = readRepo("docs/how-it-works.md");
     const eng = doc.slice(doc.indexOf("\n## Engineering details\n"));
     assert.ok(doc.includes("\n## Engineering details\n"), "docs/how-it-works.md has Engineering details");
@@ -2183,110 +1834,11 @@ describe("ADR-0015 repo: README thesis, links and figures (D-README-THESIS-1)", 
       "Chunks are at most 4,096 B", "800 B", "best-matching whole chunks", "ctx_resume(seq)", "prompt match block", "node:sqlite", "PASSIVE checkpoint", "even after a crash"]) {
       assert.ok(eng.includes(fact), `Engineering details lack ${fact}`);
     }
-    datedRow("D-README-HOW-2", "kronolojik hikayesi");
   });
 
-  test("README Try it: a stats step after the prompts, each agent's own command and a real report sample with date and version (D-README-STATS-RUN-1)", () => {
-    // Owner 2026-11-03: "stats Skill ini cagirsin hemen ardindan ve sonucunu kendi gozleri ile gorsun."
+  test("README prose names the product Context Mode; context-mode stays in commands, code, URLs and link targets (D-README-NAME-1)", () => {
     const readme = readRepo("README.md");
-    const sec = readme.slice(readme.indexOf("\n## Try it\n"), readme.indexOf("\n## Use cases\n"));
-    const head = sec.indexOf("\n### See the saving\n");
-    assert.ok(head > 0, "Try it has the stats step");
-    assert.equal(sec.slice(0, head).split("```text\n").length - 1, 4, "the stats step comes after the four prompts");
-    const step = sec.slice(head);
-    for (const row of agentRows()) {
-      const line = step.split("\n").find((l) => l.startsWith("| " + row.name + " |"));
-      assert.ok(line !== undefined, `stats step lacks a row for ${row.name}`);
-    }
-    assert.ok(step.includes("`/ctx-stats`"), "the slash command");
-    const sample = step.slice(step.indexOf("```text\n") + 8, step.indexOf("\n```", step.indexOf("```text\n") + 8));
-    assert.ok(step.includes("```text\n") && sample.length > 0, "a report sample in a fence");
-    assert.ok(sample.includes("context-mode"), `the sample is the ctx_stats report: ${sample.slice(0, 80)}`);
-    const under = step.slice(step.indexOf("\n```", step.indexOf("```text\n") + 8) + 4);
-    assert.ok(under.includes("2026-") && under.includes("2.0.0-next."), "the sample names its date and version");
-    datedRow("D-README-STATS-RUN-1", "kendi gozleri ile gorsun");
-  });
-
-  test("README Try it: the live prompts in fences, each with its measured line, the stats command and the evidence folder (D-README-TRYIT-1)", () => {
-    // Owner 2026-11-02: "direkt bu sekilde use-case ler verirsen iste o zaman insanlar bunu denemeye baslarlar".
-    const readme = readRepo("README.md");
-    const sec = readme.slice(readme.indexOf("\n## Try it\n"), readme.indexOf("\n## Use cases\n"));
-    const dir = "bench/evidence/try-it-2026-11-02/";
-    for (const id of ["03-docs-page", "04-api-json", "06-large-log", "07-web-page"]) {
-      const s = JSON.parse(readRepo(dir + id + ".json")).summary;
-      assert.equal(s.verdict, "pass", id);
-      assert.ok(sec.includes("```text\n" + s.prompt + "\n```"), `${id}: prompt in a fence`);
-      const after = sec.slice(sec.indexOf(s.prompt + "\n```") + s.prompt.length + 5).split("\n").find((l) => l.trim());
-      for (const need of [s.raw_bytes.toLocaleString("en-US") + " B", s.context_bytes.toLocaleString("en-US") + " B", s.date, s.version, s.model]) {
-        assert.ok(after.includes(need), `${id}: result line lacks ${need}: ${after}`);
-      }
-    }
-    assert.ok(sec.includes("`/ctx-stats`"), "Try it names the stats command");
-    assert.ok(sec.includes("(" + dir + "README.md)"), "Try it links the evidence");
-    const ev = readRepo(dir + "README.md");
-    for (const need of ["## Rerun", "claude plugin marketplace add mksglu/context-mode#release", "claude-haiku-5-5"]) assert.ok(ev.includes(need), `evidence README lacks ${need}`);
-    const gw = readme.slice(readme.indexOf("\n## Context Mode Gateway\n"), readme.indexOf("\n## License\n"));
-    for (const q of ["Move this project from Jest to Vitest.", "Pick up where we stopped yesterday", "Which date library did we choose on Tuesday"]) {
-      assert.ok(gw.includes("```text\n" + q), `Gateway prompt in a fence: ${q}`);
-    }
-    datedRow("D-README-TRYIT-1", "insanlar bunu denemeye baslarlar");
-  });
-
-  test("README Gateway screens: the live video first, then a 2-column gallery of six screens, each with caption and docs (D-README-GW-GALLERY-1)", () => {
-    // Owner 2026-11-02: "gateway in ekran goruntulerini alt alta siraladigin icin cok scroll etmem gerekti, galeri tarzinda neden yapmadin".
-    const readme = readRepo("README.md");
-    const gw = readme.slice(readme.indexOf("\n## Context Mode Gateway\n"), readme.indexOf("\n## License\n"));
-    const table = gw.slice(gw.indexOf("<table>"), gw.indexOf("</table>"));
-    assert.ok(gw.indexOf("gateway/live.webp") > 0 && gw.indexOf("gateway/live.webp") < gw.indexOf("<table>"), "the video sits above the grid");
-    const rows = table.split("<tr>").slice(1);
-    assert.equal(rows.length, 3, "three rows");
-    for (const r of rows) assert.equal(r.split("<td").length - 1, 2, "two cells per row");
-    for (const s of ["overview", "analytics", "spend", "memory", "skills", "protect"]) {
-      const cell = table.slice(table.indexOf(`href="docs/assets/readme/gateway/${s}.webp"`)).split("</td>")[0];
-      assert.ok(cell.includes("<img ") && cell.includes("Docs: ") && cell.includes("utm_content=" + s), `${s} cell`);
-    }
-    datedRow("D-README-GW-GALLERY-1", "galeri tarzinda neden yapmadin");
-  });
-
-  test("README Use cases add the output-filter rows, and Longer sessions is a story in whole sentences (D-README-STORY-1)", () => {
-    // Owner 2026-11-02: "Longer sessions bu kismi iyilestir ... surekli yarim kalmis cumleler ve rakamlar var".
-    const readme = readRepo("README.md");
-    const uc = readme.slice(readme.indexOf("\n## Use cases\n"), readme.indexOf("\n## Benchmarks\n"));
-    const bench = JSON.parse(readRepo("bench/results/2026-11-01-darwin-arm64.json"));
-    for (const id of ["f-bash-dump-post", "d-real-git-log", "d-real-github-json", "f-read-large-file", "f-read-big-source"]) {
-      const m = bench.results.find((x) => x.id === id).metrics;
-      assert.ok(uc.includes(`| ${m.raw_bytes.median.toLocaleString("en-US")} B | ${m.ctx_bytes.median.toLocaleString("en-US")} B |`), `Use cases lack ${id}`);
-    }
-    const ls = readme.slice(readme.indexOf("\n### Longer sessions\n") + 1, readme.indexOf("\n### Speed\n"));
-    const prose = ls.split("\n").slice(1).filter((l) => l.trim() && !l.startsWith("<") && !l.startsWith(" "));
-    assert.ok(prose.length >= 3, "story paragraphs");
-    for (const l of prose) {
-      assert.ok(!l.startsWith("- "), `bullet in Longer sessions: ${l}`);
-      assert.ok(l.endsWith(".") || l.endsWith(".)") || l.endsWith(")."), `line ends mid-sentence: ${l.slice(-60)}`);
-    }
-    for (const n of ["442,893 B", "2,019 B", "666,796 B", "3,380 B", "e-long-session", "d-synth-1m", "compaction"]) assert.ok(ls.includes(n), `Longer sessions lack ${n}`);
-    datedRow("D-README-STORY-1", "Longer sessions bu kismi iyilestir");
-  });
-
-  test("README privacy: every data-stays or telemetry line before the Gateway names the plugin; the Gateway section links its privacy page (D-README-PRIVACY-2)", () => {
-    // Owner 2026-11-01: "Konu Gateway section'ina gelene kadar free, local, privacy, no telemetry, forever vs daha cok vurgulayalim".
-    // The plugin claim must read as a plugin claim: requests to the Gateway pass through its server.
-    const readme = readRepo("README.md");
-    const gwAt = readme.indexOf("\n## Context Mode Gateway\n");
-    for (const line of readme.slice(0, gwAt).split("\n")) {
-      const l = line.toLowerCase();
-      if (l.includes("telemetry") || l.includes("your data") || l.includes("all data")) assert.ok(l.includes("plugin"), `privacy line lacks "plugin": ${line.slice(0, 100)}`);
-    }
-    const gw = readme.slice(gwAt, readme.indexOf("\n## License\n"));
-    assert.ok(gw.includes("The Gateway sends your requests to its server on the way to the model."), "Gateway section says where requests go");
-    assert.ok(gw.includes("https://contextmode.ai/privacy?utm_source=github&utm_medium=readme&utm_content=privacy"), "Gateway section links its privacy page");
-    devRow("D-README-PRIVACY-2", "free, local, privacy, no telemetry");
-  });
-
-  test("README prose names the product contextmode; context-mode stays in commands, code, URLs, link targets and HTML tags (D-README-NAME-1)", () => {
-    // Owner 2026-11-03: "context-mode degil ismimiz artik contextmode buna gore guncelleyelim"; "context-mode u sadece readme de fixle simdilik".
-    // The npm package, the repo, the command and the data folder keep the name context-mode, so those places still work.
-    const readme = readRepo("README.md");
+    assert.ok(readme.includes("Context Mode"), "README prose names Context Mode");
     const drop = (s, open, close) => {
       let out = "", at = 0;
       for (let i = s.indexOf(open); i >= 0; i = s.indexOf(open, at)) {
@@ -2304,308 +1856,9 @@ describe("ADR-0015 repo: README thesis, links and figures (D-README-THESIS-1)", 
       if (line.trimStart().startsWith("```")) fence = !fence;
       else if (!fence && prose(line).includes("context-mode")) bad.push(`${i + 1}: ${line.slice(0, 120)}`);
     });
-    assert.deepEqual(bad, [], "README prose writes the product name as contextmode");
-    const install = readme.slice(readme.indexOf("\n## Install\n"), readme.indexOf("<details id=\"install-"));
-    assert.ok(install.includes("contextmode installs as the npm package and command `context-mode`."), "Install says which name npm and the shell use");
+    assert.deepEqual(bad, [], "README prose writes the product name with a hyphen outside code");
+    assert.ok(readme.includes("The npm package `context-mode` and the agent marketplaces ship the original TypeScript program"), "Published installs say which package the commands install");
     devRow("D-README-NAME-1", "ismimiz artik contextmode");
-  });
-});
-
-describe("ADR-0015 repo: README stats job and brand (D-README-STATS-1)", () => {
-  // Owner 2026-11-01: counts live in badges and in one star chart that a daily job renders; the hero holds no live count.
-  const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-  const readRepo = (rel) => readFileSync(path.join(REPO, rel), "utf8");
-  const SRC = "docs/assets/readme/src/";
-
-  test("starTimeline: one point per day from the first star day, cumulative to the end of that day; last point is the total (D-README-STAR-1)", async () => {
-    const { starTimeline } = await import("../build/readme-stats.mjs");
-    const at = ["2026-02-23T06:21:45Z", "2026-02-23T23:59:59Z", "2026-02-25T01:00:00Z", "2026-03-02T00:00:01Z", "2026-03-04T10:00:00Z"];
-    assert.deepEqual(starTimeline(at, "2026-03-05", 5), [["2026-02-23", 2], ["2026-02-24", 2], ["2026-02-25", 3], ["2026-02-26", 3], ["2026-02-27", 3],
-      ["2026-02-28", 3], ["2026-03-01", 3], ["2026-03-02", 4], ["2026-03-03", 4], ["2026-03-04", 5], ["2026-03-05", 5]]);
-    assert.deepEqual(starTimeline([], "2026-03-05", 0), [["2026-03-05", 0]]);
-    assert.deepEqual(starTimeline(at, "2026-02-25", 6), [["2026-02-23", 2], ["2026-02-24", 2], ["2026-02-25", 6]], "the read day is the total");
-  });
-
-  test("statsJson: fields named by what they count, no users label", async () => {
-    const { statsJson } = await import("../build/readme-stats.mjs");
-    assert.deepEqual(statsJson({ npmDownloads: 683261, stars: 33053, readAt: "2026-11-01" }), { npm_downloads: 683261, stars: 33053, read_at: "2026-11-01" });
-    assert.throws(() => statsJson({ npmDownloads: -1, stars: 1, readAt: "2026-11-01" }), /npm_downloads/);
-    assert.throws(() => statsJson({ npmDownloads: 1, stars: 1.5, readAt: "2026-11-01" }), /stars/);
-    assert.throws(() => statsJson({ npmDownloads: 1, stars: 1, readAt: "yesterday" }), /read_at/);
-  });
-
-  test("readmeCountsLine: the README counts line follows stats.json every day (D-README-STATS-PUSH-1)", async () => {
-    const { readmeCountsLine } = await import("../build/readme-stats.mjs");
-    const before = "# x\n\n**33K GitHub stars · 683K npm downloads** (read 2026-11-01, [stats.json](stats.json)) · on the Hacker News front page\nend\n";
-    const after = readmeCountsLine(before, { npm_downloads: 835027, stars: 34066, read_at: "2026-11-14" });
-    assert.equal(after, "# x\n\n**34K GitHub stars · 835K npm downloads** (read 2026-11-14, [stats.json](stats.json)) · on the Hacker News front page\nend\n");
-    assert.equal(readmeCountsLine(after, { npm_downloads: 835027, stars: 34066, read_at: "2026-11-14" }), after, "same counts: same bytes");
-    assert.throws(() => readmeCountsLine("no counts line\n", { npm_downloads: 1, stars: 1, read_at: "2026-11-14" }), /counts line/);
-    const y = readRepo(".github/workflows/readme-stats.yml");
-    assert.ok(y.includes("git diff --quiet -- stats.json README.md docs/assets/readme") && y.includes("git add stats.json README.md docs/assets/readme"), "the README job commits README.md too");
-  });
-
-  test("adoption history: v1 counts, traffic days, npm version split, merge by day keeps every old day (D-README-HISTORY-1)", async () => {
-    // Owner 2026-11-03: "claude code kurulumunda hic npm e gerek yoksa biz claude code kurulumunlarinin stats ini nasil alacagiz?"
-    // GitHub keeps traffic for 14 days only, so each day the job does not save is gone; the file keeps every day it ever read.
-    const H = await import("../build/readme-stats.mjs");
-    assert.equal(H.HISTORY_FILE, "docs/assets/readme/data/adoption-history.json");
-    assert.deepEqual(["63.3k+", "766.8k+", "211", "1.2M+", "2.4k", "", "{\"message\":\"Resource", undefined].map(H.v1Count), [63300, 766800, 211, 1200000, 2400, null, null, null]);
-    const body = { count: 10, uniques: 6, clones: [{ timestamp: "2026-11-02T00:00:00Z", count: 4, uniques: 3 }, { timestamp: "2026-11-01T00:00:00Z", count: 5, uniques: 2 },
-      { timestamp: "2026-11-03T00:00:00Z", count: 1, uniques: 1 }] };
-    assert.deepEqual(H.trafficDays(body, "clones", "2026-11-03"), [["2026-11-01", 5, 2], ["2026-11-02", 4, 3]], "oldest first; the read day is partial and waits for the next read");
-    assert.throws(() => H.trafficDays({}, "views", "2026-11-03"), /views/);
-    assert.deepEqual(H.trafficWindow(body, "2026-11-03"), ["2026-11-03", 10, 6], "the 14-day totals GitHub gives with the days");
-    assert.throws(() => H.trafficWindow({ count: 1 }, "2026-11-03"), /uniques/);
-    assert.deepEqual(H.versionSplit({ package: "context-mode", downloads: { "1.0.169": 30, "1.0.168": 5, "2.0.0-next.33": 4, "0.9.1": 1 } }), { v1: 35, next: 4, other: 1, versions: 4 });
-    assert.throws(() => H.versionSplit({}), /downloads/);
-    const old = { read_at: "2026-11-01", github_clones: [["2026-10-01", 7, 6], ["2026-10-31", 1, 1]], v1_marketplace: [["2026-02-25", 211, "abc"]] };
-    const fresh = { read_at: "2026-11-03", github_clones: [["2026-10-31", 9, 4], ["2026-11-02", 4, 3]], stars: [["2026-11-03", 33100]] };
-    const m = H.mergeHistory(old, fresh);
-    assert.deepEqual(m.github_clones, [["2026-10-01", 7, 6], ["2026-10-31", 9, 4], ["2026-11-02", 4, 3]], "union by day; the newer read wins its day; old days stay");
-    assert.deepEqual(m.v1_marketplace, old.v1_marketplace, "a series missing from the new read stays whole");
-    assert.deepEqual(m.stars, [["2026-11-03", 33100]]);
-    assert.equal(m.read_at, "2026-11-03");
-    for (const k of H.HISTORY_SERIES) assert.ok(typeof m.series[k] === "string" && Array.isArray(m[k]), `${k}: described and present`);
-    assert.equal(H.historyDue({ read_at: "2026-11-03" }, "2026-11-03"), false, "one read a day");
-    assert.equal(H.historyDue({ read_at: "2026-11-02" }, "2026-11-03"), true);
-    assert.equal(H.historyDue({}, "2026-11-03"), true);
-    // The v1 backfill: the 'marketplace' field of stats.json on main, one value per UTC day (the day's last commit), sha as the source.
-    const log = [{ sha: "c3", at: "2026-02-26T09:00:00+03:00" }, { sha: "c2", at: "2026-02-25T13:33:48+03:00" }, { sha: "c1", at: "2026-02-25T10:34:31+00:00" }];
-    const files = { c1: "{\"marketplace\":\"{\\\"message\\\":\\\"Resource\"}", c2: "{\"marketplace\":\"211\"}", c3: "{\"marketplace\":\"1.1k+\"}" };
-    assert.deepEqual(H.v1Series(log, (s) => files[s]), [["2026-02-25", 211, "c2"], ["2026-02-26", 1100, "c3"]], "last readable commit of each UTC day");
-  });
-
-  test("adoption history file: every series sorted by day, one row a day, 14 traffic days and the v1 backfill with commit shas (D-README-HISTORY-1)", async () => {
-    const H = await import("../build/readme-stats.mjs");
-    const h = JSON.parse(readRepo(H.HISTORY_FILE));
-    for (const k of H.HISTORY_SERIES) {
-      const days = h[k].map((r) => r[0]);
-      assert.deepEqual(days, [...new Set(days)].sort(), `${k}: sorted, one row a day`);
-    }
-    assert.ok(h.github_clones.length >= 13 && h.github_views.length >= 13, "the 14-day traffic window, less the partial read day");
-    assert.ok(h.v1_marketplace.length >= 100, "the v1 backfill");
-    assert.ok(h.github_clones_14d.length >= 1 && h.github_views_14d.length >= 1, "the 14-day windows as GitHub gives them");
-    for (const r of h.v1_marketplace) assert.ok(Number.isInteger(r[1]) && r[2].length === 40, `v1 row ${r[0]} names its commit`);
-  });
-
-  test("readme-stats.yml: capture job daily, on each v2-design push and by hand; README job main only; commits only on change (D-README-STATS-1, D-README-HISTORY-1)", () => {
-    const y = readRepo(".github/workflows/readme-stats.yml");
-    for (const need of ["schedule:", "cron:", "workflow_dispatch:", "contents: write", "secrets.GITHUB_TOKEN", "if: github.ref == 'refs/heads/main'",
-      "build/readme-stats.mjs", "render.mjs star-history", "git diff --quiet", "PLAYWRIGHT_DIR",
-      "push:", "branches: [v2-design]", "paths-ignore:", "concurrency:", "node build/readme-stats.mjs --history"]) assert.ok(y.includes(need), `readme-stats.yml lacks ${need}`);
-    assert.ok(!y.includes("curl "), "readme-stats.yml has curl");
-    const secrets = y.split("secrets.").slice(1).map((s) => s.split(" ")[0]);
-    assert.deepEqual(secrets, ["TRAFFIC_TOKEN", "GITHUB_TOKEN"], "TRAFFIC_TOKEN reads traffic; GITHUB_TOKEN reads stars for the README job");
-    const capture = y.slice(y.indexOf("\n  capture:"), y.indexOf("\n  readme-stats:"));
-    assert.ok(capture.includes("GH_TOKEN: ${{ secrets.TRAFFIC_TOKEN }}"), "gh api reads traffic with TRAFFIC_TOKEN");
-    assert.ok(capture.includes("git add \"$F\"") && !capture.includes("README") && !capture.includes("git add ."), "capture commits the history file only");
-    // D-README-STATS-PUSH-1: capture pushes first in the same run, so the README job must rebase before it pushes.
-    const readmeJob = y.slice(y.indexOf("\n  readme-stats:"));
-    assert.ok(readmeJob.includes('git pull --rebase origin "$GITHUB_REF_NAME" && git push origin "HEAD:$GITHUB_REF_NAME"'), "README job rebases on main before each push");
-    assert.ok(readmeJob.includes("for i in 1 2 3; do"), "README job retries the push 3 times");
-    const ignore = y.slice(y.indexOf("paths-ignore:"), y.indexOf("workflow_dispatch:"));
-    assert.ok(ignore.includes("docs/assets/readme/data/adoption-history.json"), "its own output starts no run");
-    assert.ok(y.split("\n").slice(0, 8).join("\n").includes("default branch"), "header: scheduled jobs run only on the default branch");
-  });
-
-  test("README npm badge reads the npm downloads API with a label that says what it counts; no users or marketplace badge, no live count in the hero (D-README-GW-CALM-1)", () => {
-    const readme = readRepo("README.md");
-    // main holds the v1 stats.json (no npm_downloads field), so a badge on stats.json@main showed "no result".
-    // The npm API answers on every branch; last-year covers every download since the package began (2026-02-23) until 2027-02-23.
-    // Owner 2026-11-02: "bunu K ekle bu rakamlar okunmuyor". shields prints the count in K.
-    // D-README-COUNT-1: npm/dt (all time) so the badge and the 683K total in the README name the same count; npm/dy (last year) differs.
-    const badge = "https://img.shields.io/npm/dt/context-mode?label=npm%20downloads";
-    assert.ok(readme.includes(badge), "npm downloads badge is shields npm/dt with the label 'npm downloads'");
-    assert.ok(!readme.includes("img.shields.io/npm/dy/"), "the last-year badge is gone (D-README-COUNT-1)");
-    assert.ok(!readme.includes("badge/dynamic/json?url=https%3A%2F%2Fapi.npmjs.org"), "the full-digit badge is gone");
-    datedRow("D-README-BADGE-K-1", "bunu K ekle bu rakamlar okunmuyor");
-    assert.ok(!readme.includes("stats.json&query"), "no badge reads stats.json");
-    for (const bad of ["query=%24.message", "query=%24.marketplace", "label=users", "747.4k", "683.2k", "64.1k", "33,053"]) assert.ok(!readme.includes(bad), `README has ${bad}`);
-    const hero = readRepo(SRC + "hero.html");
-    for (const bad of ["Users", "GitHub stars", "33,053", "747.4k", "683.2k"]) assert.ok(!hero.includes(bad), `hero.html has ${bad}`);
-  });
-
-  test("README hero: three measured outcomes from the bench file, each naming its row; agents and tools only in small text (D-README-HERO-2)", () => {
-    // Owner 2026-11-02: "image de su 99.4 rakami disindakilar business value katmiyor ... kocaman 10 yaziyor kime ne?".
-    const hero = readRepo(SRC + "hero.html");
-    const readme = readRepo("README.md");
-    const bench = JSON.parse(readRepo("bench/results/2026-11-01-darwin-arm64.json"));
-    const text = (html) => { let out = "", tag = false; for (const ch of html) { if (ch === "<") tag = true; else if (ch === ">") tag = false; else if (!tag) out += ch; } return out; };
-    const row = (id) => bench.results.find((x) => x.id === id).metrics;
-    const big = bench.results.filter((r) => r.ok && r.metrics.raw_bytes && r.metrics.ctx_bytes && r.metrics.raw_bytes.median >= 10240);
-    const s = big.map((r) => 100 * (1 - r.metrics.ctx_bytes.median / r.metrics.raw_bytes.median)).sort((a, b) => a - b);
-    const med = s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2;
-    const k = (b) => Math.round(b / 4 / 1000) + "K"; // tokens at 4 B per token, an estimate
-    const t = (b) => String(Math.round(b / 4));
-    const g = row("g-session-total"), e = row("e-long-session");
-    const tiles = hero.split('<div class="tile"').slice(1).map((x) => x.slice(0, x.indexOf("</div>\n")));
-    assert.equal(tiles.length, 3, "three tiles");
-    const nums = tiles.map((x) => text(x.slice(x.indexOf('<div class="n">'), x.indexOf("</div>", x.indexOf('<div class="n">')))).trim());
-    assert.deepEqual(nums, [med.toFixed(1) + "%", `${k(g.raw_bytes.median)} → ${t(g.ctx_bytes.median)}`, `${k(e.raw_bytes.median)} → ${t(e.resume_bytes.median)}`]);
-    for (const [i, need] of [[0, String(big.length)], [1, "g-session-total"], [1, g.raw_bytes.median.toLocaleString("en-US") + " B"], [1, g.ctx_bytes.median.toLocaleString("en-US") + " B"], [1, "4 B per token"],
-      [2, "e-long-session"], [2, e.raw_bytes.median.toLocaleString("en-US") + " B"], [2, e.resume_bytes.median.toLocaleString("en-US") + " B"], [2, "4 B per token"]]) assert.ok(text(tiles[i]).includes(need), `tile ${i + 1} lacks ${need}`);
-    for (const bad of ['<div class="k">Coding agents', '<div class="k">MCP tools', '<div class="n">10<', '<div class="n">9<']) assert.ok(!hero.includes(bad), `hero.html still has ${bad}`);
-    assert.ok(hero.includes('class="small"') && hero.includes("Claude Code") && hero.includes("9 MCP tools"), "agents and tools sit in small text");
-    const alt = readme.slice(readme.indexOf('src="docs/assets/readme/hero-light.png" alt="') + 46).split('"')[0];
-    for (const need of ["99.4%", "g-session-total", "e-long-session", "estimate"]) assert.ok(alt.includes(need), `hero alt lacks ${need}`);
-    datedRow("D-README-HERO-2", "kocaman 10 yaziyor kime ne");
-  });
-
-  test("render guard: the page must say it drew 2+ points and a non-empty path, else render.mjs exits 1 (D-README-STAR-1)", async () => {
-    const { drawProblems } = await import("../" + SRC + "render-guard.mjs");
-    assert.deepEqual(drawProblems({ points: 252, pathLength: 4100 }), []);
-    assert.deepEqual(drawProblems(undefined), ["no drawn signal from the page"], "a page script that threw never sets the signal");
-    assert.deepEqual(drawProblems({ points: 1, pathLength: 10 }), ["fewer than 2 data points: 1"]);
-    assert.deepEqual(drawProblems({ points: 30, pathLength: 0 }), ["drawn path is empty"]);
-    const r = readRepo(SRC + "render.mjs");
-    for (const need of ["waitForFunction", "__drawn", "drawProblems(", "chartInkProblems("]) assert.ok(r.includes(need), `render.mjs lacks ${need}`);
-    assert.ok(readRepo(SRC + "star-history.html").includes("window.__drawn="), "star-history.html sets the drawn signal after it draws");
-    assert.ok(readRepo(".github/workflows/readme-stats.yml").includes("node docs/assets/readme/src/render.mjs star-history"), "the daily job uses the same guarded render");
-  });
-
-  test("star chart PNGs: the chart area of both themes carries the drawn curve, not an empty band (D-README-STAR-1)", async () => {
-    const { chartInkProblems, decodePng, inkShare, STAR_CHART } = await import("../" + SRC + "render-guard.mjs");
-    for (const theme of ["dark", "light"]) {
-      const buf = readFileSync(path.join(REPO, "docs/assets/readme/star-history-" + theme + ".png"));
-      const img = decodePng(buf);
-      assert.deepEqual([img.width, img.height], [2560, 1280], theme + ": 1280x640 at 2x");
-      assert.deepEqual(chartInkProblems(buf, theme), [], theme);
-      // The lower half of the chart (where the area under the curve sits) must not be empty either.
-      const c = STAR_CHART.css;
-      const low = inkShare(img, { x: c.x * 2, y: (c.y + c.h / 2) * 2, w: c.w * 2, h: (c.h / 2) * 2 }, STAR_CHART.bg[theme], 8);
-      assert.ok(low > 0.2, theme + ": lower chart half has the filled area, share " + low.toFixed(3));
-    }
-  });
-
-  test("figure sources: 10 px card radius, 12 px eyebrows, no upper-casing, hex colors only from the brand tokens, render at 2x", () => {
-    // Palette = every "hex" in contextmode.ai/brand tokens.json (2026-10-08) that the figures may use.
-    const TOKENS = ["#0a0a0a", "#3f3f46", "#6b6b74", "#a1a1aa", "#e4e4e7", "#efeff1", "#d4d4d8", "#ffffff", "#fafafa", "#f4f4f5", "#1a56db", "#e8effc",
-      "#143faa", "#0e9f6e", "#ecfdf5", "#31c48d", "#e5484d", "#fef2f2", "#fecaca", "#bbf7d0", "#dbe7ff", "#141416", "#27272a", "#8b8b93", "#71717a",
-      "#111113", "#232326", "#18181b", "#26262a", "#93c5fd", "#fbbf24", "#6ee7b7", "#fca5a5", "#d77757", "#0b0b0c", "#4ade80", "#f87171", "#e7f5f1", "#e8eefb"];
-    const files = readdirSync(path.join(REPO, SRC)).filter((f) => f.endsWith(".html") || f.endsWith(".css"));
-    assert.ok(files.includes("cm.css") && files.includes("hero.html"));
-    for (const f of files) {
-      const t = readRepo(SRC + f);
-      assert.ok(!t.includes("text-transform"), `${f}: no text-transform`);
-      assert.ok(!t.includes("border-radius:12px"), `${f}: card radius is 10px`);
-      for (let i = t.indexOf("#"); i >= 0; i = t.indexOf("#", i + 1)) {
-        const hex = t.slice(i, i + 7).toLowerCase();
-        if (hex.length === 7 && [...hex.slice(1)].every((c) => "0123456789abcdef".includes(c))) assert.ok(TOKENS.includes(hex), `${f}: ${hex} is not a brand token`);
-      }
-    }
-    const css = readRepo(SRC + "cm.css");
-    assert.ok(css.includes(".box{") && css.includes("border-radius:10px"));
-    assert.ok(css.includes(".eyebrow{font-family:var(--mono);font-size:12px"));
-    assert.ok(readRepo(SRC + "render.mjs").includes("deviceScaleFactor: 2"));
-  });
-
-  // Owner 2026-11-02: "Star history gibi bir de npm indirme istiyorum ... haftalik gunluk ve aylik ve senelik npm indirmesini versin bana tab sekilde olsun" (D-README-NPM-1).
-  test("README Adoption sits right after Why: star chart and npm grid side by side, both linked to the interactive stats page, no npm tabs in the README (D-README-ADOPT-1)", () => {
-    // Owner 2026-11-02: "Adaption cok altlarda kalmis" and "daily, weekly diye collapse yapmamiza gerek yok tab sistemi olsa daha iyi olur".
-    const readme = readRepo("README.md");
-    const at = readme.indexOf("\n## Adoption: stars and npm downloads\n");
-    assert.ok(at > readme.indexOf("\n## Why\n") && at < readme.indexOf("\n## Install\n"), "Adoption sits between Why and Install");
-    const sec = readme.slice(at, readme.indexOf("\n## Install\n"));
-    assert.ok(!readme.includes('<details name="npm"') && !readme.includes("<details open name=\"npm\""), "no npm details blocks");
-    const table = sec.slice(sec.indexOf("<table>"), sec.indexOf("</table>"));
-    assert.equal(table.split("<td").length - 1, 2, "one row, two cells");
-    const cells = table.split("<td").slice(1);
-    assert.ok(cells[0].includes("star-history-dark.png") && cells[0].includes("star-history-light.png"), "left cell: star chart");
-    assert.ok(cells[1].includes("npm-downloads-dark.png") && cells[1].includes("npm-downloads-light.png"), "right cell: npm downloads per day");
-    assert.ok(cells[1].includes("npm downloads per day") && !cells[1].includes("2x2"), "right cell alt names the one daily chart (D-README-COUNT-1)");
-    const page = "https://contextmode.ai/open-source/stats?utm_source=github&utm_medium=readme&utm_content=adoption";
-    assert.ok(cells[0].includes('href="' + page + '#stars"') && cells[1].includes('href="' + page + '#daily"'), "both charts open the stats page on their tab");
-    assert.ok(sec.split("\n").some((l) => l.includes(page) && l.includes("interactive")), "one line points to the interactive page");
-    for (const need of ["stargazers-light.png", "**Hacker News.**", "**GitHub Trending.**"]) assert.ok(sec.includes(need), `Adoption lacks ${need}`);
-    datedRow("D-README-ADOPT-1", "Adaption cok altlarda kalmis");
-  });
-
-  test("README top: four badges, a one-line count from stats.json under them, the plugin named as the free part (D-README-COUNT-1)", async () => {
-    // Owner 2026-11-02: "Adaption cok altlarda kalmis"; "FREE'den ayri bir urun oldugunu bilmeleri gerek".
-    const readme = readRepo("README.md");
-    const lines = readme.split("\n");
-    const badges = lines.find((l) => l.startsWith("[![npm downloads]"));
-    assert.equal(badges.split("[![").length - 1, 4, "badge row: npm downloads, stars, Discord, license");
-    for (const bad of ["Hacker%20News", "GitHub-Trending"]) assert.ok(!badges.includes(bad), `badge row has ${bad}; the Adoption bullets hold it`);
-    const stats = JSON.parse(readRepo("stats.json"));
-    const { fmtK: k } = await import("../build/npm-downloads.mjs"); // the formatter build/readme-stats.mjs writes with (1M past 999,500)
-    const count = lines.find((l) => l.startsWith("**" + k(stats.stars) + " GitHub stars"));
-    assert.ok(count && lines.indexOf(count) < lines.findIndex((l) => l.startsWith("## ")), "a count line from stats.json sits above the first section");
-    for (const need of [k(stats.npm_downloads) + " npm downloads", stats.read_at, "(stats.json)", "#adoption-stars-and-npm-downloads"]) assert.ok(count.includes(need), `count line lacks ${need}`);
-    assert.ok(lines[2].includes("The plugin is free forever"), "the tagline names the plugin as the free part");
-    const why = readme.slice(readme.indexOf("\n## Why\n"), readme.indexOf("\n## Adoption"));
-    assert.ok(why.includes("The Context Mode plugin runs that work"), "Why names the plugin");
-    const install = readme.slice(readme.indexOf("\n## Install\n"), readme.indexOf("<details id=\"install-"));
-    assert.ok(!install.includes("Every command installs"), "Install intro opens with the commands, the tag line follows");
-    const gw = readme.slice(readme.indexOf("\n## Context Mode Gateway\n"), readme.indexOf("\n## License\n"));
-    assert.ok(gw.split("\n").some((l) => l.includes("npx @context-mode/cli") && l.includes("own subscription")), "the Gateway setup line names its subscription");
-    datedRow("D-README-COUNT-1", "Adaption cok altlarda kalmis");
-  });
-
-  test("npm downloads data: 500-day API chunks, ISO weeks from Monday, complete weeks and months only, year totals plus the running total (D-README-NPM-1)", async () => {
-    const { rangeChunks, weekStart, aggregate, fmtK } = await import("../build/npm-downloads.mjs");
-    assert.deepEqual(rangeChunks("2026-02-23", "2026-03-01"), [["2026-02-23", "2026-03-01"]]);
-    const long = rangeChunks("2025-01-01", "2026-11-01");
-    assert.deepEqual(long, [["2025-01-01", "2026-05-15"], ["2026-05-16", "2026-11-01"]], "500 days per call, under the 18-month API limit, joined end to end");
-    assert.equal(weekStart("2026-03-01"), "2026-02-23", "Sunday belongs to the week that starts on Monday");
-    assert.equal(weekStart("2026-02-23"), "2026-02-23");
-    const days = [];
-    for (let t = Date.parse("2026-02-23"), i = 1; t <= Date.parse("2026-04-08"); t += 86_400_000, i++) days.push([new Date(t).toISOString().slice(0, 10), i]);
-    const a = aggregate(days.filter((d) => d[0] !== "2026-03-10"), "2026-04-09");
-    assert.equal(a.first, "2026-02-23");
-    assert.equal(a.last, "2026-04-08");
-    assert.equal(a.read_at, "2026-04-09");
-    assert.equal(a.daily.length, 45, "a gap day counts as 0, so the daily list stays contiguous");
-    assert.deepEqual(a.daily.find((d) => d[0] === "2026-03-10"), ["2026-03-10", 0]);
-    assert.deepEqual(a.weekly.map((w) => w[0]), ["2026-02-23", "2026-03-02", "2026-03-09", "2026-03-16", "2026-03-23", "2026-03-30"], "the week of 2026-04-06 is not over on 04-08");
-    assert.deepEqual(a.weekly[0], ["2026-02-23", 1 + 2 + 3 + 4 + 5 + 6 + 7]);
-    assert.deepEqual(a.monthly.map((m) => m[0]), ["2026-02", "2026-03"], "April is not over on 04-08");
-    const total = days.reduce((s, d) => s + d[1], 0) - 16;
-    assert.equal(a.total, total);
-    assert.deepEqual(a.yearly, [["2026", total]]);
-    assert.deepEqual(a.running.map((r) => r[0]), ["2026-02", "2026-03", "2026-04"]);
-    assert.equal(a.running[a.running.length - 1][1], total, "the running total ends at the total");
-    const many = [];
-    for (let t = Date.parse("2026-01-01"); t <= Date.parse("2026-12-31"); t += 86_400_000) many.push([new Date(t).toISOString().slice(0, 10), 1]);
-    assert.equal(aggregate(many, "2027-01-01").daily.length, 90, "daily keeps the last 90 days");
-    const tail = aggregate([["2026-10-28", 5], ["2026-10-29", 0], ["2026-10-30", 7], ["2026-10-31", 0], ["2026-11-01", 0]], "2026-11-02");
-    assert.equal(tail.last, "2026-10-30", "the API answers 0 for days it has not counted yet; the data ends on the last day with downloads");
-    assert.deepEqual(tail.daily, [["2026-10-28", 5], ["2026-10-29", 0], ["2026-10-30", 7]], "a 0 inside the range stays");
-    assert.deepEqual([fmtK(950), fmtK(1499), fmtK(683261), fmtK(33070), fmtK(1250000)], ["950", "1K", "683K", "33K", "1.3M"]);
-  });
-
-  test("npm downloads charts: one page draws the four views as a 2x2 grid, render.mjs renders it, the daily job fetches and renders it (D-README-NPM-1, D-README-ADOPT-1)", () => {
-    const html = readRepo(SRC + "npm-downloads.html");
-    for (const need of ["npm-data.js", "window.__drawn=", "daily", "weekly", "monthly", "yearly", "api.npmjs.org"]) assert.ok(html.includes(need), `npm-downloads.html lacks ${need}`);
-    const data = readRepo(SRC + "npm-data.js");
-    assert.ok(data.startsWith("// Written by build/npm-downloads.mjs. Run that script to update it.\nvar NPM="));
-    const npm = JSON.parse(data.slice(data.indexOf("var NPM=") + 8, data.lastIndexOf(";")));
-    for (const k of ["read_at", "first", "last", "total", "daily", "weekly", "monthly", "yearly", "running"]) assert.ok(k in npm, `npm-data.js lacks ${k}`);
-    assert.equal(npm.first, "2026-02-23", "first publish day of context-mode (npm view context-mode time.created)");
-    const r = readRepo(SRC + "render.mjs");
-    // D-README-COUNT-1: the README cell is half the page wide, so it shows one chart (per day); weeks, months and years live on the stats page.
-    assert.ok(r.includes("{ name: 'npm-downloads', view: 'daily'"), "render.mjs renders the daily view for the README");
-    for (const v of ["daily", "weekly", "monthly", "yearly"]) assert.ok(!r.includes("name: 'npm-" + v + "'"), `render.mjs still renders npm-${v}`);
-    assert.ok(html.includes('VIEW==="grid"'), "npm-downloads.html draws the grid view");
-    const y = readRepo(".github/workflows/readme-stats.yml");
-    for (const need of ["node build/npm-downloads.mjs", "render.mjs star-history npm-downloads", "playwright sharp"]) assert.ok(y.includes(need), `readme-stats.yml lacks ${need}`);
-  });
-
-  test("npm downloads PNGs: one grid image per theme at 2x carries the drawn charts, the 8 single PNGs are gone, and every README figure stays under the image budget (D-README-NPM-1, D-README-ADOPT-1)", async () => {
-    const { chartInkProblems, decodePng } = await import("../" + SRC + "render-guard.mjs");
-    const { README_IMAGES_MAX_BYTES, readmeImageBytes } = await import("../build/readme-links.mjs");
-    for (const v of ["daily", "weekly", "monthly", "yearly"]) for (const theme of ["dark", "light"]) {
-      assert.ok(!existsSync(path.join(REPO, "docs/assets/readme/npm-" + v + "-" + theme + ".png")), "single npm PNG left: " + v + " " + theme);
-    }
-    for (const theme of ["dark", "light"]) {
-      const buf = readFileSync(path.join(REPO, "docs/assets/readme/npm-downloads-" + theme + ".png"));
-      const img = decodePng(buf);
-      assert.deepEqual([img.width, img.height], [2560, 1280], theme + ": 1280x640 at 2x");
-      assert.deepEqual(chartInkProblems(buf, theme), [], theme);
-      assert.ok(buf.length <= 120 * 1024, theme + ": palette PNG, " + buf.length + " bytes");
-    }
-    assert.ok(readmeImageBytes(REPO) <= README_IMAGES_MAX_BYTES, "README figures " + readmeImageBytes(REPO) + " bytes");
   });
 });
 
