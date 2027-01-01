@@ -1146,7 +1146,13 @@ pub fn shape_digest(text: str, query: str, budget: i64) -> Result<Option<str>, S
     let order: Vec<u64> = []
     let oi: u64 = 0u64
     while oi < sh.units.len() {
-        if scores[oi] > 0.0f64 { order.push(oi) }
+        // A rare line is shown because it is rare. It need not share a word with the query, which only ranks it.
+        let rare_line = match sh.units[oi].kind {
+            .Line { .. } => true,
+            .JsonRow { .. } => false,
+            .JsonExtreme { .. } => false,
+        }
+        if scores[oi] > 0.0f64 || rare_line { order.push(oi) }
         oi += 1u64
     }
     // score desc, pos asc; equal units keep their input order
