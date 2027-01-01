@@ -42,7 +42,7 @@
             packages = [
               (blood pkgs)
               (sqliteAmalgamation pkgs)
-            ] ++ lib.optional withNode pkgs.nodejs_24
+            ] ++ lib.optionals withNode [ pkgs.nodejs_24 pkgs.pnpm_12 ]
               ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.clang pkgs.lld ];
             SQLITE_AMALGAMATION = "${sqliteAmalgamation pkgs}";
           } // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {

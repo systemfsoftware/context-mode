@@ -1,0 +1,5 @@
+# Three days (minutes); the same in every systemfsoftware repository.
+minimumReleaseAge: 4320
+# esbuild finds its binary in its platform package; its install script only saves a start-up step.
+allowBuilds:
+  esbuild: false

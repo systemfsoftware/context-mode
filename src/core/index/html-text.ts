@@ -2,10 +2,14 @@
 // hook bundles never load the parser (GS6 hook budget); only tools/index.ts (ctx_index) imports this file.
 // The parser is htmlparser2 (a real HTML tokenizer and tree builder, bundled by esbuild; devDependency only, the
 // published package stays dependency-free). No regex: the walk is over the parsed tree.
-import { DomUtils, parseDocument } from "htmlparser2";
-import type { ChildNode, Element, Text } from "domhandler";
+import { DomUtils, parseDocument, type ElementType } from "htmlparser2";
 
-// Node guards on the parser's own `type` field (domhandler is a transitive dependency, so its helpers are not imported).
+// The node types come from the parser's own signature: domhandler is its dependency, not ours.
+type ChildNode = ReturnType<typeof parseDocument>["children"][number];
+type Element = Extract<ChildNode, { attribs: object }>;
+type Text = Extract<ChildNode, { type: ElementType.ElementType.Text }>;
+
+// Node guards on the parser's own `type` field.
 function isText(n: ChildNode): n is Text {
   return n.type === "text";
 }

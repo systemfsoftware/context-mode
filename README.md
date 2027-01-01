@@ -58,7 +58,7 @@ Build from a clone with Linux x64, Node 24.15.0 or later, and [Nix](https://nixo
 ```sh
 git clone https://github.com/systemfsoftware/context-mode
 cd context-mode
-npm install --no-package-lock
+nix develop -c pnpm install --frozen-lockfile
 nix develop -c node build/build.mjs --out release-out
 npm i -g ./release-out
 context-mode setup

@@ -11,7 +11,7 @@ Security problems go to https://github.com/mksglu/context-mode/security/advisori
 To build a clone on Linux x64 or macOS arm64 (not yet proven there), install Node 24.15 or newer and [Nix](https://nixos.org/download/) with flakes enabled, then run:
 
 ```sh
-npm install --no-package-lock
+nix develop -c pnpm install --frozen-lockfile
 nix develop -c node build/build.mjs --out release-out
 ```
 

@@ -1,0 +1,25 @@
+{
+  "$schema": "https://v2-11-14.turborepo.dev/schema.json",
+  "agentGuidance": false,
+  "tasks": {
+    "generate": {
+      "inputs": ["build/**", "src/**", "package.json"],
+      "outputs": ["src/prompt/_generated.ts", "blood/hook/src/prompt_gen.blood"],
+      "outputLogs": "errors-only"
+    },
+    "build:release": {
+      "dependsOn": ["generate"],
+      "inputs": ["$TURBO_DEFAULT$", "!docs/**", "!tests/**", "!e2e/**", "!bench/**"],
+      "outputs": ["release-out/**", "src/prompt/_generated.ts", "blood/hook/src/prompt_gen.blood"],
+      "env": ["BLOOD_CC", "SQLITE_AMALGAMATION", "NIX_LDFLAGS", "NIX_CFLAGS_COMPILE", "NIX_DYNAMIC_LINKER*"],
+      "passThroughEnv": ["NIX_*", "CPATH", "TMPDIR"],
+      "outputLogs": "new-only"
+    },
+    "typecheck": {
+      "dependsOn": ["generate"],
+      "inputs": ["src/**", "build/**", "tsconfig.json", "package.json"],
+      "outputs": [],
+      "outputLogs": "errors-only"
+    }
+  }
+}

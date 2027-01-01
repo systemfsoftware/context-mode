@@ -13,7 +13,8 @@ jobs:
       - env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node scripts/release/check-branch-protection.mjs   # diff against branch-protection-settings.json, §12 step 3
+      - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v4
         with: { node-version: "24.15.0" }
       # D-M6-arch-1: dev tree, runtime deps only.
-      - run: npm install && npm audit --omit=dev --audit-level=high
+      - run: pnpm audit --prod --audit-level=high

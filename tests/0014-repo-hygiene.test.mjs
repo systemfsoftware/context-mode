@@ -10,7 +10,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import ts from "typescript";
 import { HOOK_WORDS, LINE_PREFIX, agentRows, checkAgentLines, renderAgentBlocks, renderAgentLines, writeAgentLines } from "../build/readme-agents.mjs";
-import { HOST_WAITS_MS, installWithRetry, missingPackages, registryFault, retryHostInstall, ompAssetName, sha256For, installOmpFromRelease, OMP_RELEASE_BASE, addToGithubPath } from "../scripts/ci-install.mjs";
+import { HOST_WAITS_MS, registryFault, retryHostInstall } from "../scripts/ci-install.mjs";
 import { ADAPTERS } from "../src/adapters/table.ts";
 import { AGENT_IDS } from "../src/core/contracts/agents.ts";
 import { DOCTOR_CHECK_ORDER, REPORT_CAP, REPORT_SOURCE_LABEL } from "../src/core/contracts/constants.ts";
@@ -503,108 +503,18 @@ describe("ADR-0015 repo: child processes hide the Windows console", () => {
   });
 });
 
-describe("ADR-0013 repo: CI install retry", () => {
-  // D-CI-INSTALL-1: the CI dev install retries a silent npm failure, proves every declared package is on disk,
-  // and the repo-check steps do not run (and blame a missing package) after a failed install.
+describe("ADR-0013 repo: CI installs", () => {
+  // D-PNPM-TURBO-1: the repository's packages come from pnpm-lock.yaml; the repo-check steps do not run after a failed install.
 
   const root = fileURLToPath(new URL("../", import.meta.url));
 
-  function project(deps, present) {
-    const dir = mkdtempSync(path.join(tmpdir(), "cm-ci-install-"));
-    writeFileSync(path.join(dir, "package.json"), JSON.stringify({ devDependencies: deps }));
-    for (const n of present) {
-      mkdirSync(path.join(dir, "node_modules", n), { recursive: true });
-      writeFileSync(path.join(dir, "node_modules", n, "package.json"), "{}");
+  test("every workflow installs the repository's packages from the lockfile, never with npm", () => {
+    for (const f of ["ci", "release", "weekly"]) {
+      const y = readFileSync(root + `.github/workflows/${f}.yml`, "utf8");
+      assert.ok(!/- run: npm install( &&|$)/m.test(y), `${f}.yml calls npm install`);
+      const installs = y.split("- run: pnpm install").length - 1;
+      assert.equal(y.split("- run: pnpm install --frozen-lockfile\n").length - 1, installs, `${f}.yml has an install that may change the lockfile`);
     }
-    return dir;
-  }
-
-  test("missingPackages names every declared package that is not on disk", () => {
-    const dir = project({ esbuild: "0.24.0", "toml-eslint-parser": "1.0.3", "@clack/prompts": "^1" }, ["esbuild"]);
-    assert.deepEqual(missingPackages(dir), ["@clack/prompts", "toml-eslint-parser"]);
-  });
-
-  test("a silent exit 1 is retried and the second try passes", async () => {
-    const dir = project({ esbuild: "1" }, []);
-    let calls = 0;
-    const run = () => {
-      calls++;
-      if (calls === 2) project2(dir);
-      return calls === 1 ? 1 : 0;
-    };
-    const r = await installWithRetry({ root: dir, run, attempts: 3, sleep: async () => {}, log: () => {} });
-    assert.equal(r.ok, true);
-    assert.equal(calls, 2);
-  });
-
-  function project2(dir) {
-    mkdirSync(path.join(dir, "node_modules", "esbuild"), { recursive: true });
-    writeFileSync(path.join(dir, "node_modules", "esbuild", "package.json"), "{}");
-  }
-
-  test("exit 0 with a package missing is a failure, not a pass", async () => {
-    const dir = project({ esbuild: "1", "toml-eslint-parser": "1" }, ["esbuild"]);
-    const lines = [];
-    const r = await installWithRetry({ root: dir, run: () => 0, attempts: 2, sleep: async () => {}, log: (l) => lines.push(l) });
-    assert.equal(r.ok, false);
-    assert.ok(lines.join("\n").includes("toml-eslint-parser"), lines.join("\n"));
-  });
-
-  test("ci.yml: every dev install goes through scripts/ci-install.mjs, none calls npm install directly", () => {
-    const y = readFileSync(root + ".github/workflows/ci.yml", "utf8");
-    assert.ok(!/- run: npm install/.test(y));
-    // 3 dev installs; the host CLI installs use the --npm mode of the same script (D-CI-HOST-INSTALL-1).
-    assert.equal(y.split("- run: node scripts/ci-install.mjs").length - 1 - (y.split("- run: node scripts/ci-install.mjs --npm ").length - 1), 3);
-  });
-
-  // D-OMP-CI-4: OMP's install script asks build.stencil.so, which answered no_build on 2026-11-25. Both OMP jobs then
-  // take the same tag from OMP's GitHub release, SHA-256 checked, and only after OMP's own script ran.
-
-
-  test("[omp release] asset names follow OMP's release, and an unknown target gets none", () => {
-    assert.equal(ompAssetName("linux", "x64"), "omp-linux-x64");
-    assert.equal(ompAssetName("darwin", "arm64"), "omp-darwin-arm64");
-    assert.equal(ompAssetName("win32", "x64"), "omp-windows-x64.exe");
-    assert.equal(ompAssetName("freebsd", "x64"), null);
-    assert.equal(ompAssetName("linux", "ia32"), null);
-    assert.equal(OMP_RELEASE_BASE, "https://github.com/can1357/oh-my-pi/releases/download/");
-  });
-
-  test("[omp release] sha256For reads the exact name from SHA256SUMS.txt and nothing else", () => {
-    const a = "a".repeat(64), b = "B".repeat(64);
-    const sums = a + "  omp-linux-x64\n" + b + "  omp-linux-x64.sig\nshort  omp-darwin-arm64\n";
-    assert.equal(sha256For(sums, "omp-linux-x64"), a);
-    assert.equal(sha256For(sums, "omp-linux-x64.sig"), "b".repeat(64));
-    assert.equal(sha256For(sums, "omp-darwin-arm64"), null);
-    assert.equal(sha256For(sums, "omp-windows-x64.exe"), null);
-  });
-
-  test("[omp release] no target binary and no SHA-256 line both exit 1 and write no file", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "omp-rel-"));
-    const lines = [];
-    assert.equal(await installOmpFromRelease("v18.20.0", dir, { platform: "freebsd", arch: "x64", log: (l) => lines.push(l) }), 1);
-    assert.deepEqual(lines, ["ci-install: OMP ships no binary for freebsd-x64"]);
-    assert.deepEqual(readdirSync(dir), []);
-    rmSync(dir, { recursive: true, force: true });
-  });
-
-  // D-OMP-CI-6: run 45636245183 installed omp from the release, then "omp: command not found" (the timed-out step never wrote GITHUB_PATH).
-  test("[omp release] addToGithubPath appends the omp dir to GITHUB_PATH, and writes nothing without it", () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "omp-path-"));
-    const file = path.join(dir, "github_path");
-    writeFileSync(file, "/already/there\n");
-    assert.equal(addToGithubPath(path.join(dir, "omp-bin"), { GITHUB_PATH: file }), true);
-    assert.equal(readFileSync(file, "utf8"), "/already/there\n" + path.join(dir, "omp-bin") + "\n");
-    assert.equal(addToGithubPath(path.join(dir, "omp-bin"), {}), false);
-    assert.deepEqual(readdirSync(dir), ["github_path"]);
-    rmSync(dir, { recursive: true, force: true });
-  });
-
-  test("[omp release] the --omp CLI adds its dir to GITHUB_PATH only after a good install", () => {
-    const src = readFileSync(new URL("../scripts/ci-install.mjs", import.meta.url), "utf8");
-    const cli = src.slice(src.indexOf('process.argv[2] === "--omp"'));
-    assert.ok(cli.indexOf("if (code === 0) addToGithubPath(process.argv[4]);") > 0, "CLI adds the dir on exit 0");
-    assert.ok(cli.indexOf("addToGithubPath") < cli.indexOf("process.exit(code)"), "before exit");
   });
 
   // D-CI-HOST-INSTALL-1: host CLI installs (npm i -g <agent CLI>) retry with a growing wait and name a registry fault.
@@ -714,8 +624,7 @@ describe("ADR-0013 repo: scheduled workflows", () => {
     const setup = l.indexOf("- uses: actions/setup-node@v4");
     assert.ok(setup > 0);
     assert.equal(l[setup + 1], 'with: { node-version: "24.15.0" }');
-    assert.ok(l.includes("- run: npm install && npm audit --omit=dev --audit-level=high"));
-    assert.ok(!l.includes("- run: npm install && npm audit --audit-level=high"));
+    assert.ok(l.includes("- run: pnpm audit --prod --audit-level=high"));
   });
 
   test("weekly.yml: no secrets other than GITHUB_TOKEN, no npx, no publish", () => {
@@ -1703,7 +1612,7 @@ describe("ADR-0015 repo: README thesis, links and figures (D-README-THESIS-1)", 
     assert.deepEqual(fence, [
       "git clone https://github.com/systemfsoftware/context-mode",
       "cd context-mode",
-      "npm install --no-package-lock",
+      "nix develop -c pnpm install --frozen-lockfile",
       `nix develop -c ${pkg.scripts["build:release"]}`,
       "npm i -g ./release-out",
       "context-mode setup",
