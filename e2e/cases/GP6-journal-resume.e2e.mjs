@@ -282,6 +282,19 @@ test("[M4] GP6/code-echo-default", async (t) => {
   assert.ok(linesOf(state).includes("edited src/login.ts x1") && linesOf(state).includes("edited src/session.ts x1"), state);
 });
 
+// D-WRAPPED-PROMPT-1: a runtime that sends its rules in front of the message must not become what the person asked.
+test("[M4] GP6/wrapped-prompt: the state names the person's words, not the runtime's text", async (t) => {
+  const f = fixture(t);
+  const sid = "gp6-wrapped";
+  const rules = "[CURRENT DATE] today\n[RULES]\n" + "Never call the zebra tool first.\n".repeat(200);
+  const prompt = rules + "[CURRENT USER REQUEST -- respond to this]\n[from: desk]\nfix the login test";
+  await f.hook("claude-code", sid, { hook_event_name: "UserPromptSubmit", prompt });
+  const c = await f.server();
+  const state = textOf(await call(c, "ctx_resume", {}, { sessionId: sid }));
+  assert.ok(linesOf(state).includes("now: fix the login test"), state);
+  assert.ok(!state.includes("zebra") && !state.includes("CURRENT"), state);
+});
+
 // One-slot scenario: the pinned line plus exactly one of the two candidate lines fit; both together miss by
 // 1 byte. The session id pads the open tag to that size (budget = STATE_BUDGET minus the open tag, the close
 // tag, the empty more: line and their newlines; DECISIONS-r9 M12).

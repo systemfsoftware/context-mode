@@ -201,6 +201,9 @@ test "line shape finds rare lines and rejects unstructured text" {
         let .Some(out) = got else { assert false; return }
         assert out.contains("25 lines, 1 rare:")
         assert out.contains("5: ERROR disk full")
+        // A rare line that shares no word with the query is still shown, so the count in the header is the count shown.
+        let .Some(unasked) = shape_digest(doc, "Run tests", 500i64)? else { assert false; return }
+        assert unasked.contains("5: ERROR disk full")
         assert shape_digest(doc, "", 500i64)? is .None
         assert shape_digest("a\nb\nc", "a", 500i64)? is .None
     }

@@ -155,7 +155,7 @@ export const ctxSearch: ToolDef<CtxSearchInput> = { name: "ctx_search", readOnly
 
 **`sort` (ADR-0009 §8, Memory-R6):** `sort = input.sort ?? "relevance"`.
 - `"relevance"`: unchanged — ContentStore only, within `scope`, BM25-ranked, session-first tie-break (step 5 below).
-- `"timeline"`: merge ContentStore + SessionDB + auto-memory, each fetched at the full page size *before* merging (never clip a single source first), normalize every timestamp to one shape, sort ascending, tie-break by `seq` ascending, then cut the merged list to the page size. `scope` filters all three sources identically. `after` (M18: epoch-ms timestamp cursor, not a `seq` — present only in `"timeline"` mode) drops every row with timestamp ≤ `after`; a page never ends inside a group of equal timestamps, it extends to the end of that group even if the group runs past `OUTPUT_CAP`'s usual page size, so no row is ever skipped between pages.
+- `"timeline"`: merge ContentStore + SessionDB + auto-memory, each fetched at the full page size *before* merging (never clip a single source first), normalize every timestamp to one shape, sort ascending, tie-break saved text first (by id), then events by `seq`, then memory, so the event that reports a save never comes before it, then cut the merged list to the page size. `scope` filters all three sources identically. `after` (M18: epoch-ms timestamp cursor, not a `seq` — present only in `"timeline"` mode) drops every row with timestamp ≤ `after`; a page never ends inside a group of equal timestamps, it extends to the end of that group even if the group runs past `OUTPUT_CAP`'s usual page size, so no row is ever skipped between pages.
 
 **Constants used:** `OUTPUT_CAP = 16384`. Page size: `SEARCH_PAGE_SIZE = 20` hits (Assumption A4).
 
