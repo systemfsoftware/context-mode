@@ -1,3 +1,5 @@
+@repos/constitution/WORKING.md
+
 # Working in this repository
 
 context-mode is a set of `ctx_*` tools and hooks for coding agents. The code is moving from TypeScript (`src/`) to one native binary written in Blood (`blood/hook/src/`). A surface that has moved lives only in Blood; its TypeScript is deleted in the same change.
@@ -18,6 +20,7 @@ A full run creates thousands of small stores and writes hundreds of megabytes. P
 - `docs/solutions/`: documented solutions to past problems, organized by category with YAML frontmatter (`module`, `tags`, `problem_type`). Relevant when implementing or debugging in a documented area.
 - `CODING_STANDARDS.md`: the rules code here follows. Read it before you write or review code, and update it when a change establishes or retires a rule.
 - `REVIEW.md`: how review works here. Read it before you review code, and update it when a review decision changes the policy.
+- `repos/constitution/`: the rules every repository of the organization shares, vendored with `git subtree` and never edited here. Read its `CODING_STANDARDS.md` and `REVIEW.md` when you plan, write, review or propose a test, and its `GRADERS.md` when you build or change a check.
 
 `build/check-removed.mjs` lists every path the repository may track, and CI fails on any other. The repository is public: plans, run notes and private names stay out of it.
 
