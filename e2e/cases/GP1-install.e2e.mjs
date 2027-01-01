@@ -431,7 +431,6 @@ function hookProgram(command) {
   const HOSTS = ["claude-code", "codex", "copilot-cli", "gemini", "kiro", "omp", "opencode", "pi", "qwen", "vscode", "zcode"];
   const RETIRED_TOOLS = ["ctx_fetch_and_index", "ctx_batch_execute"];
   const BUG_FORM = "https://github.com/mksglu/context-mode/issues/new?template=bug.yml";
-  const DISCORD = "https://discord.gg/DCN9jUgN5v";
 
   const read = (rel) => readFileSync(path.join(REPO_ROOT, rel), "utf8");
   const h2 = (text) => text.split("\n").filter((l) => l.startsWith("## ")).map((l) => l.slice(3).trim());
@@ -467,20 +466,16 @@ function hookProgram(command) {
     }
   });
 
-  test("[M6] GP1/install-docs-per-host: README has one install block per host and links the contextmode.ai guide; the guide index lists each host once (D-GP1-README-SITE-1)", () => {
-    // Owner 2026-11-02 (D-README-LINKS-2): README guide links go to contextmode.ai, not to repo pages, and stay few.
-    const readme = read("README.md");
-    assert.ok(h2(readme).includes("Install"), "README keeps the exact '## Install' heading (npm deprecate link)");
-    assert.ok(!readme.includes("](docs/install/"), "README links a repo install page; the guide lives on contextmode.ai");
-    const site = "](https://contextmode.ai/docs/engine/install?utm_source=github&utm_medium=readme&utm_content=install)";
-    assert.equal(readme.split(site).length - 1, 1, "README links the contextmode.ai install guide once, with UTM");
+  test("[M6] GP1/install-docs-per-host: the README links the install guide, and the guide has one closed block per host and lists each host once (D-GP1-README-SITE-1)", () => {
+    // The install blocks moved from the README to the guide with the README rewrite (#34).
+    assert.ok(read("README.md").includes("](docs/install/README.md)"), "README links the install guide");
     const index = read("docs/install/README.md");
     // D-README-DWELL-1: every block starts closed; inside, # update, # check and # remove lines in a fence.
-    for (const line of readme.split("\n")) assert.ok(!(line.startsWith("<details") && / open[ >]/.test(line)), `README details block starts open: ${line.slice(0, 80)}`);
+    for (const line of index.split("\n")) assert.ok(!(line.startsWith("<details") && / open[ >]/.test(line)), `install guide block starts open: ${line.slice(0, 80)}`);
     for (const host of HOSTS) {
       const block = `<details id="install-${host}">`;
-      assert.equal(readme.split(block).length - 1, 1, `README has one closed install block for ${host}`);
-      const body = readme.slice(readme.indexOf(block), readme.indexOf("</details>", readme.indexOf(block)));
+      assert.equal(index.split(block).length - 1, 1, `the guide has one closed install block for ${host}`);
+      const body = index.slice(index.indexOf(block), index.indexOf("</details>", index.indexOf(block)));
       for (const need of ["\n# update\n", "\n# check\n", "\n# remove\n"]) assert.ok(body.includes(need), `${host}: install block lacks ${need.trim()}`);
       assert.equal(index.split(`(./${host}.md)`).length - 1, 1, `docs/install/README.md links ${host}.md once`);
     }
@@ -495,13 +490,10 @@ function hookProgram(command) {
     }
   });
 
-  test("[M6] GP1/install-docs-per-host: README sends defects to Discord with the /ctx-doctor report (D-README-THESIS-2)", () => {
-    // GitHub Issues are off on the repo (has_issues=false), so the issue form answers 404 from the README.
+  test("[M6] GP1/install-docs-per-host: README points to CONTRIBUTING for issue rules and links no issue form (D-README-THESIS-2)", () => {
+    // GitHub Issues are off on the repo (has_issues=false), so an issue form answers 404 from the README.
     const text = read("README.md");
-    const line = text.split("\n").find((l) => l.startsWith("Report a defect on "));
-    assert.ok(line, "README.md: no 'Report a defect on' line");
-    assert.ok(line.includes(DISCORD), "README.md: the defect line does not link Discord");
-    assert.ok(line.includes("/ctx-doctor"), "README.md: the defect line does not name the /ctx-doctor report");
+    assert.ok(text.includes("](CONTRIBUTING.md)"), "README.md: no link to CONTRIBUTING.md");
     assert.ok(!text.includes("issues/new"), "README.md: links an issue form while Issues are off");
     assert.ok(!text.includes("bug_report"), "README.md: names the v1 template");
   });

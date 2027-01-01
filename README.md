@@ -132,7 +132,7 @@ Limits, defaults and the source of every step: [docs/how-it-works.md](docs/how-i
 
 ## Security and privacy
 
-- **Zero telemetry.** Usage data, events and crash reports stay on your machine in `~/.context-mode`; one SQLite `context.db` per project. `ctx_purge` deletes indexed data by session, source or project.
+- **Zero telemetry.** Usage data, events and crash reports stay on your machine in `~/.context-mode`; one SQLite `context.db` per project. `ctx_purge` deletes indexed data by session, source or project. Each prompt hook and tool call also adds a local timing line to `$XDG_RUNTIME_DIR/context-mode-telemetry.ndjson`, where that variable is set: time, outcome, tool name and program path, never prompt or command text. Nothing here sends it anywhere; `CONTEXT_MODE_TELEMETRY=0` turns it off.
 
 ### Network calls
 
