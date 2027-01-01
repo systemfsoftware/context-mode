@@ -55,9 +55,9 @@ export function sandbox() {
   return { tmp, home, project, env, dispose: () => rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }) };
 }
 
-/** Newline-delimited JSON-RPC client over the built server.mjs (MCP stdio). */
+/** Newline-delimited JSON-RPC client over the built native server (MCP stdio). */
 export function mcp(bundle, sb, agent = "claude-code") {
-  const child = spawn(process.execPath, [path.join(bundle, "server.mjs"), "--agent", agent], { cwd: sb.project, env: sb.env, stdio: ["pipe", "pipe", "pipe"] });
+  const child = spawn(path.join(bundle, "hook"), ["server", "--agent", agent], { cwd: sb.project, env: sb.env, stdio: ["pipe", "pipe", "pipe"] });
   let buf = "", id = 0, err = "";
   const pending = new Map();
   child.stderr.on("data", (d) => { err += d; });
@@ -98,10 +98,10 @@ export async function startServer(bundle, sb, agent) {
   return c;
 }
 
-/** One hook process: node hook.mjs --agent <id>, the payload on stdin. */
+/** One hook process: hook --agent <id>, the payload on stdin. */
 export function runHook(bundle, sb, agent, payload) {
   const t = performance.now();
-  const r = spawnSync(process.execPath, [path.join(bundle, "hook.mjs"), "--agent", agent], { cwd: sb.project, env: sb.env, input: JSON.stringify(payload), encoding: "utf8", timeout: 30000 });
+  const r = spawnSync(path.join(bundle, "hook"), ["--agent", agent], { cwd: sb.project, env: sb.env, input: JSON.stringify(payload), encoding: "utf8", timeout: 30000 });
   const ms = performance.now() - t;
   return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "", ms };
 }
