@@ -605,10 +605,12 @@ fn handle_tools_call(
         .Some(v) => v,
         .None => "".clone(),
     }
+    telemetry_tool_start(id_raw.clone(), name.clone(), agent.clone())
     if tool_dispatch_owns(name.clone()) {
         match tool_dispatch_params_error(name.clone(), params_raw.clone()) {
             .Some(msg) => {
-                emit_error(lock, id_raw, -32602i64, msg)
+                emit_error(lock, id_raw.clone(), -32602i64, msg)
+                telemetry_tool_end(id_raw, "rejected")
                 return
             },
             .None => {}
@@ -623,7 +625,8 @@ fn handle_tools_call(
         dispatch_owned_call(lock, idx_sink, id_raw, params_raw, name, agent, server_id, forward, state)
         return
     }
-    emit_error(lock, id_raw, -32602i64, "Unknown tool. Fix: run ctx_doctor.")
+    emit_error(lock, id_raw.clone(), -32602i64, "Unknown tool. Fix: run ctx_doctor.")
+    telemetry_tool_end(id_raw, "rejected")
 }
 
 fn maybe_stop_for_marker(server_id: str, config_dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, ShimSafe, Sqlite } {
@@ -1676,7 +1679,7 @@ fn finish_fetch_call(
     server_id: str,
     config_dir: str,
     suppress: bool
-) -> () needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, ShimSafe, Sqlite } {
+) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ShimSafe, Sqlite } {
     let jb = std.bytes.of_str(job)
     let jc = std.json.Cursor.new(jb.view_of())
     let params = match raw_field(jc, "params") { .Some(v) => v, .None => "{}".clone() }
@@ -1787,11 +1790,12 @@ fn worker_store_settle(
     .Ok(())
 }
 
-fn write_tool_reply(lock: Shared<Mutex<u64>>, host_id: str, params: str, reply: IndexReply) -> () needs { std.sys.Stdio } {
+fn write_tool_reply(lock: Shared<Mutex<u64>>, host_id: str, params: str, reply: IndexReply) -> () needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let modern = params_is_modern(params.clone())
     if modern && reply.outside_root && host_wants_roots_input(params.clone()) {
         let result = "{\"resultType\":\"input_required\",\"inputRequests\":{\"roots\":{\"method\":\"roots/list\"}},$SERVER_INFO_META_JSON}"
         write_json_line(lock, "{\"jsonrpc\":\"2.0\",\"id\":$host_id,\"result\":$result}")
+        telemetry_tool_end(host_id, "input_required")
         return
     }
     let is_err = if reply.is_error { "true" } else { "false" }
@@ -1801,6 +1805,7 @@ fn write_tool_reply(lock: Shared<Mutex<u64>>, host_id: str, params: str, reply: 
         "{\"content\":[{\"type\":\"text\",\"text\":${quote_json(reply.text)}}],\"isError\":${is_err}}"
     }
     write_json_line(lock, "{\"jsonrpc\":\"2.0\",\"id\":$host_id,\"result\":$result}")
+    telemetry_tool_end(host_id, if reply.is_error { "error" } else { "ok" })
 }
 
 fn abort_fetch_slot(move slot: FetchSlot) -> () needs { std.sys.Process } {
