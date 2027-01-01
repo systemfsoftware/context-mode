@@ -319,7 +319,8 @@ ORDER BY (p.session_id = ?3) DESC, (p.worktree = ?4) DESC, p.source_id DESC, p.o
 
 const FR_TL_EVENTS: str = "
 WITH e AS (
-  SELECT seq, kind, key, path, body, created_at FROM events
+  SELECT seq, CASE WHEN kind = 'prompt' AND ok = 0 THEN 'prompt taken back' WHEN kind = 'prompt' AND tool IN ('host', 'unknown')
+    THEN 'prompt by ' || tool ELSE kind END AS kind, key, path, body, created_at FROM events
   WHERE created_at > ?5
     AND (?1 <> 'session' OR session_id = ?2)
     AND (?1 <> 'worktree' OR worktree = ?3)

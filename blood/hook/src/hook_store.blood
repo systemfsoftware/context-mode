@@ -1738,7 +1738,7 @@ pub fn hook_usage_answer(agent: str, session_id: str, cwd: str, turn: f64) -> An
     ans
 }
 
-fn hook_store_job_answer(agent: str, config_dir: str, ev: HookEvent, mut stores: Vec<StoreEntry>) -> Answer needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite } {
+fn hook_store_job_answer(agent: str, config_dir: str, ev: HookEvent, mut stores: Vec<StoreEntry>) -> Answer needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite } {
     let mut_is_sp = false
     match ev.kind {
         .SessionStart | .Prompt => { mut_is_sp = true },
@@ -1859,7 +1859,7 @@ fn hook_store_job_answer(agent: str, config_dir: str, ev: HookEvent, mut stores:
     ans
 }
 
-pub fn hook_store_job(msg: str, agent: str, config_dir: str, mut stores: Vec<StoreEntry>) -> Option<str> needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite } {
+pub fn hook_store_job(msg: str, agent: str, config_dir: str, mut stores: Vec<StoreEntry>) -> Option<str> needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite } {
     let bytes = std.bytes.of_str(msg.clone())
     let c = std.json.Cursor.new(bytes.view_of())
     let host_id = match raw_field(c, "hostIdRaw") { .Some(v) => v, .None => return .None }
