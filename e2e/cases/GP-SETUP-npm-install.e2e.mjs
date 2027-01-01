@@ -284,7 +284,10 @@ test("[M6] GP-SETUP/claude-mise-shim: setup claude-code via a mise-style symlink
     const outDir = path.join(tmp, "out");
     for (const d of [home, miseBin, shims]) mkdirSync(d, { recursive: true });
     writeFileSync(path.join(tmp, "mise.c"), MISE_STANDIN);
-    try { execFileSync("cc", ["-O2", "-o", path.join(miseBin, "mise"), path.join(tmp, "mise.c")], { stdio: "pipe" }); }
+    // The dev shell points every link at the system loader for release-out/hook. This program links the shell's own libc,
+    // so it takes that libc's loader too; a system loader with another libc ends in "symbol lookup error".
+    const ccEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("NIX_DYNAMIC_LINKER")));
+    try { execFileSync("cc", ["-O2", "-o", path.join(miseBin, "mise"), path.join(tmp, "mise.c")], { stdio: "pipe", env: ccEnv }); }
     catch (e) { t.skip(`no C compiler for the mise stand-in: ${e.message}`); return; }
     symlinkSync(path.join("..", "bin", "mise"), path.join(shims, "claude"));
     execFileSync(process.execPath, [path.join(REPO_ROOT, "build", "build.mjs"), "--out", outDir, "--version", VERSION], { cwd: REPO_ROOT, stdio: "pipe" });

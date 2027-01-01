@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // e2e/checks/setup-hook-overhead.mjs: the one timing gate for ADR-0019 D3 (hook overhead p95 <= OVERHEAD_P95_MS).
-// Overhead = hook wall minus bare `node -e ''` wall, interleaved pairs on the same host and run (D3 rule).
+// Overhead = hook wall minus the wall of starting `true`, interleaved pairs on the same host and run (D3 rule).
 // More samples than the setup verify step: BATCHES batches of SAMPLES pairs each; the gate value is the lowest of the
 // batch p95 values: noise on a shared runner only adds time, and a real overhead over budget fails every batch. Functional e2e cases record the overhead
-// and never fail on it (DEVIATIONS D-CI-PERF-1). Black box: spawns release-out/hook.mjs only, no src/ import (GS4);
+// and never fail on it (DEVIATIONS D-CI-PERF-1). Black box: spawns release-out/hook only, no src/ import (GS4);
 // the budget is read from src/setup/engine.ts as text (CI scripts may use regex, 00-architecture.md).
 // Cold first call (open item 1): before the batches the bundle dir is copied to a fresh temp dir and the first spawn of
 // that new file is timed alone (first hook wall minus the median bare wall). macOS (Gatekeeper/XProtect) and Windows
@@ -22,7 +22,7 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
-const BUNDLE = path.join(REPO_ROOT, process.argv.includes("--bundle") ? process.argv[process.argv.indexOf("--bundle") + 1] : "release-out", "hook.mjs");
+const BUNDLE = path.join(REPO_ROOT, process.argv.includes("--bundle") ? process.argv[process.argv.indexOf("--bundle") + 1] : "release-out", "hook");
 const ENGINE = path.join(REPO_ROOT, "src", "setup", "engine.ts");
 const SAMPLES = 40;
 const BATCHES = 5;
@@ -34,7 +34,7 @@ const ROUND_PAUSE_MS = 10_000;
 // codex has no replace path and still read 17), so its leg bound is 18 ms: 1 ms over the highest green value. A 2x
 // hook cost there (median 12-13 -> 24-26 ms) is over 18 in every batch, so it still fails.
 const RUNNER_BOUND_MS = { "win32 24": 18 };
-const AGENTS = ["claude-code", "codex"]; // claude-shape decode; the same hook.mjs every command-hook agent spawns
+const AGENTS = ["claude-code", "codex"]; // claude-shape decode; the same binary every command-hook agent spawns
 
 function productBudgetMs() {
   const m = readFileSync(ENGINE, "utf8").match(/export const OVERHEAD_P95_MS = (\d+);/);
@@ -52,11 +52,11 @@ function batch(agent, env, input) {
   const bare = [];
   for (let i = 0; i < WARMUP + SAMPLES; i++) {
     let t = performance.now();
-    const r = spawnSync(process.execPath, [BUNDLE, "--agent", agent], { env, input, encoding: "utf8", timeout: 10_000 });
+    const r = spawnSync(BUNDLE, ["--agent", agent], { env, input, encoding: "utf8", timeout: 10_000 });
     const w = performance.now() - t;
     if (r.status !== 0) throw new Error(`hook --agent ${agent} exited ${r.status}: ${`${r.stderr}`.trim()}`);
     t = performance.now();
-    spawnSync(process.execPath, ["-e", ""], { env, timeout: 10_000 });
+    spawnSync("true", [], { env, timeout: 10_000 });
     const b = performance.now() - t;
     if (i >= WARMUP) { wall.push(w); bare.push(b); }
   }
@@ -73,11 +73,11 @@ function coldFirstCall(agent, env, input, home) {
   const dir = mkdtempSync(path.join(home, `cold-${agent}-`));
   cpSync(path.dirname(BUNDLE), dir, { recursive: true });
   let t = performance.now();
-  const r = spawnSync(process.execPath, [path.join(dir, "hook.mjs"), "--agent", agent], { env, input, encoding: "utf8", timeout: 30_000 });
+  const r = spawnSync(path.join(dir, "hook"), ["--agent", agent], { env, input, encoding: "utf8", timeout: 30_000 });
   const firstWallMs = Math.round(performance.now() - t);
   if (r.status !== 0) throw new Error(`cold hook --agent ${agent} exited ${r.status}: ${`${r.stderr}`.trim()}`);
   const bare = [];
-  for (let i = 0; i < 5; i++) { t = performance.now(); spawnSync(process.execPath, ["-e", ""], { env, timeout: 10_000 }); bare.push(performance.now() - t); }
+  for (let i = 0; i < 5; i++) { t = performance.now(); spawnSync("true", [], { env, timeout: 10_000 }); bare.push(performance.now() - t); }
   const bareMs = Math.round(median(bare));
   return { firstWallMs, bareMs, firstOverheadMs: Math.max(0, firstWallMs - bareMs) };
 }

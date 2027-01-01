@@ -56,10 +56,7 @@ jobs:
         if: runner.os == 'Windows'
         continue-on-error: true
       # Viet report 1 (https://github.com/mksglu/context-mode/blob/274600e2ffab843e89c1dfa09b0d649e650c962f/docs/v2/review/viet/README.md): ctx_stats / ctx_search after ctx_index took 1.45 s on Windows, all in
-      # PRAGMA wal_checkpoint(TRUNCATE). Per-call latency of the tester's repro on all 3 OS; the trace run prints the checkpoint ms (info).
-      - run: node e2e/checks/checkpoint-latency.mjs --trace
-        name: ckpt latency, trace of wal_checkpoint ms (info)
-        continue-on-error: true
+      # PRAGMA wal_checkpoint(TRUNCATE). Per-call latency of the tester's repro on every OS.
       - run: node e2e/checks/checkpoint-latency.mjs
         name: ckpt latency, per-call budget after ctx_index (D-CKPT-LAT-1)
       - run: node e2e/checks/checkpoint-latency.mjs --crash
@@ -69,11 +66,6 @@ jobs:
       # D-CI-D3-ROUNDS-1: over the bound after one round, one more round after a 10 s pause; the Windows node 24 leg bound is 18 ms.
       - run: node e2e/checks/setup-hook-overhead.mjs
         name: D3 hook overhead p95 <= 15 ms (perf check; cold first call is info)
-      # Viet round (Windows Claude Desktop): ctx_doctor D5 FAIL 72 ms and 58 ms against 40 ms. Info only: splits the claude-code hook wall
-      # into bare node, empty module, hook bundle, idle and under load, sync and async spawn, so the Windows cost is read from numbers.
-      - run: node e2e/checks/hook-phase-profile.mjs
-        name: hook phase profile (info only)
-        continue-on-error: true
       - run: node build/prompt-lint.mjs --out release-out
         name: prompt lint, bundle mode (impl/13 §7; gate layer prompt-lint from M2, D-M0-1)
       - run: node e2e/cases/run.mjs --milestone "$GATE_MILESTONE"
