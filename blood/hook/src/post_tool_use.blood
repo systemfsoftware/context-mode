@@ -139,7 +139,7 @@ fn pc_label_stem(ev: PcEvent) -> str {
 
 fn pc_first_line(s: str) -> str {
     match pt_find_opt(s.clone(), "\n") {
-        .Some(nl) => pt_str_slice(s, 0u64, nl),
+        .Some(nl) => shell_reader.pt_str_slice(s, 0u64, nl),
         .None => s,
     }
 }
@@ -148,7 +148,7 @@ fn pc_truncate_80(s: str) -> str {
     if s.len() <= PC_SOURCE_LABEL_MAX_CHARS {
         return s.clone()
     }
-    pt_str_slice(s, 0u64, PC_SOURCE_LABEL_MAX_CHARS)
+    shell_reader.pt_str_slice(s, 0u64, PC_SOURCE_LABEL_MAX_CHARS)
 }
 
 fn pc_turn_or_call(ev: PcEvent) -> str {
@@ -214,7 +214,7 @@ fn pc_exit_code_of(text: str) -> Option<i64> {
     if !first.starts_with(prefix.clone()) {
         return .None
     }
-    let rest = pt_str_slice(first.clone(), prefix.len(), first.len())
+    let rest = shell_reader.pt_str_slice(first.clone(), prefix.len(), first.len())
     let mut_n: i64 = 0i64
     let digits: u64 = 0u64
     let i: u64 = 0u64
@@ -508,7 +508,7 @@ fn pc_host_tool_result(file: str, session_id: str) -> bool needs { std.sys.Env, 
     if !abs.starts_with(prefix.clone()) {
         return false
     }
-    let rel = pt_str_slice(abs.clone(), prefix.len(), abs.len())
+    let rel = shell_reader.pt_str_slice(abs.clone(), prefix.len(), abs.len())
     let parts = rel.split("/")
     if parts.len() != 4u64 {
         return false
@@ -667,8 +667,8 @@ fn pc_write_decisions(rec: HookStoreRef, db: u64, ev: PcEvent, worktree: str, pa
             .Some(v) => v,
             .None => 0u64,
         }
-        let question = pt_str_slice(entry.clone(), 0u64, tab)
-        let body = pt_str_slice(entry, tab + 1u64, entry.len())
+        let question = shell_reader.pt_str_slice(entry.clone(), 0u64, tab)
+        let body = shell_reader.pt_str_slice(entry, tab + 1u64, entry.len())
         let now = std.time.wall_ns() / 1_000_000i64
         let row = HookRow {
             session_id: ev.session_id.clone(),

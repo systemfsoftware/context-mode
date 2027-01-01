@@ -1,4 +1,4 @@
-namespace context_mode_hook
+namespace shell_reader
 
 // Shell parser: token stream to simple commands, a port of src/core/policy/parse.ts.
 

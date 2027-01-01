@@ -1216,7 +1216,7 @@ fn idx_parse_rule(raw: str, base: Vec<str>) -> Option<IdxRule> {
         mut_end = mut_end - 1u64
     }
     if mut_end < line_bytes.len() {
-        mut_line = pt_str_slice(mut_line.clone(), 0u64, mut_end)
+        mut_line = shell_reader.pt_str_slice(mut_line.clone(), 0u64, mut_end)
     }
     if mut_line == "" || mut_line.starts_with("#") {
         return .None
@@ -1224,19 +1224,19 @@ fn idx_parse_rule(raw: str, base: Vec<str>) -> Option<IdxRule> {
     let mut_negate = false
     if mut_line.starts_with("!") {
         mut_negate = true
-        mut_line = pt_str_slice(mut_line.clone(), 1u64, mut_line.len())
+        mut_line = shell_reader.pt_str_slice(mut_line.clone(), 1u64, mut_line.len())
     } else if mut_line.starts_with("\\#") || mut_line.starts_with("\\!") {
-        mut_line = pt_str_slice(mut_line.clone(), 1u64, mut_line.len())
+        mut_line = shell_reader.pt_str_slice(mut_line.clone(), 1u64, mut_line.len())
     }
     let mut_dir_only = false
     if mut_line.ends_with("/") && mut_line.len() > 0u64 {
         mut_dir_only = true
-        mut_line = pt_str_slice(mut_line.clone(), 0u64, mut_line.len() - 1u64)
+        mut_line = shell_reader.pt_str_slice(mut_line.clone(), 0u64, mut_line.len() - 1u64)
     }
     let mut_anchored = false
     if mut_line.starts_with("/") {
         mut_anchored = true
-        mut_line = pt_str_slice(mut_line.clone(), 1u64, mut_line.len())
+        mut_line = shell_reader.pt_str_slice(mut_line.clone(), 1u64, mut_line.len())
     }
     let parts: Vec<str> = []
     for p in mut_line.split("/") {

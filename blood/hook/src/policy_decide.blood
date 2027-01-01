@@ -181,25 +181,25 @@ pub fn pd_is_shell_language(lang: Option<str>) -> bool {
     }
     let name0 = std.text.lower(language)
     let mut_slash: i64 = -1
-    match pt_rfind_opt(name0.clone(), "/") {
+    match shell_reader.pt_rfind_opt(name0.clone(), "/") {
         .Some(v) => if v.to_i64() > mut_slash {
             mut_slash = v.to_i64()
         },
         .None => {},
     }
-    match pt_rfind_opt(name0.clone(), "\\") {
+    match shell_reader.pt_rfind_opt(name0.clone(), "\\") {
         .Some(v) => if v.to_i64() > mut_slash {
             mut_slash = v.to_i64()
         },
         .None => {},
     }
     let name1 = if mut_slash >= 0 {
-        pt_str_slice(name0, mut_slash.to_u64() + 1, name0.len())
+        shell_reader.pt_str_slice(name0, mut_slash.to_u64() + 1, name0.len())
     } else {
         name0
     }
     let name = if name1.ends_with(".exe") {
-        pt_str_slice(name1, 0, name1.len() - 4)
+        shell_reader.pt_str_slice(name1, 0, name1.len() - 4)
     } else {
         name1
     }
@@ -277,11 +277,11 @@ fn pd_shell_hit(cmd: str, rules: Vec<str>) -> Option<str> needs { std.sys.Env, s
         .Some(h) => return .Some(h),
         .None => {},
     }
-    let parsed = pt_parse_shell(cmd)
+    let parsed = shell_reader.pt_parse_shell(cmd)
     if !parsed.ok {
         return pd_could_match_rule(cmd, rules)
     }
-    let cmds = pt_unwrap(parsed.commands)
+    let cmds = shell_reader.pt_unwrap(parsed.commands)
     let i: u64 = 0
     while i < cmds.len() {
         match pd_segment_hit(cmds[i], rules.clone()) {
@@ -293,7 +293,7 @@ fn pd_shell_hit(cmd: str, rules: Vec<str>) -> Option<str> needs { std.sys.Env, s
     .None
 }
 
-fn pd_segment_hit(c: PSimple, rules: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+fn pd_segment_hit(c: shell_reader.PSimple, rules: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     if rules.len() == 0 {
         return .None
     }
@@ -469,7 +469,7 @@ fn pd_count_flag(a: str) -> i64 {
     if a.starts_with("-n") || a.starts_with("-c") {
         return 0
     }
-    if a.starts_with("-") && pd_all_digits(pt_str_slice(a, 1, a.len())) {
+    if a.starts_with("-") && pd_all_digits(shell_reader.pt_str_slice(a, 1, a.len())) {
         return 0
     }
     -1
@@ -483,12 +483,12 @@ fn pd_sed_script(script: str) -> i32 {
     if !script.ends_with("p") {
         return 0
     }
-    let body = pt_str_slice(script, 0, script.len() - 1)
+    let body = shell_reader.pt_str_slice(script, 0, script.len() - 1)
     match pt_find_opt(body, ",") {
         .None => if pd_all_digits(body) { 1 } else { 0 },
         .Some(comma) => {
-            let left = pt_str_slice(body, 0, comma)
-            let right = pt_str_slice(body, comma + 1, body.len())
+            let left = shell_reader.pt_str_slice(body, 0, comma)
+            let right = shell_reader.pt_str_slice(body, comma + 1, body.len())
             if pd_all_digits(left) && pd_all_digits(right) { 1 } else { 0 }
         },
     }
@@ -634,7 +634,7 @@ fn pd_read(agent: str, cwd: str, input: PInput, project: PProject) -> PDecision 
     pd_allow()
 }
 
-fn pd_shell_dump(agent: str, cwd: str, cmds: Vec<PSimple>, project: PProject) -> Option<PDecision> needs { std.sys.Env, std.sys.Fs } {
+fn pd_shell_dump(agent: str, cwd: str, cmds: Vec<shell_reader.PSimple>, project: PProject) -> Option<PDecision> needs { std.sys.Env, std.sys.Fs } {
     if pd_has_native_read(agent) && pd_dump_runs_then_replaces(agent) {
         return .None
     }
@@ -721,7 +721,7 @@ fn pd_quiet(name: str, args: Vec<str>) -> bool {
     silent
 }
 
-fn pd_body_reaches_output(name: str, c: PSimple) -> bool {
+fn pd_body_reaches_output(name: str, c: shell_reader.PSimple) -> bool {
     if c.redirects_to_file {
         return !pd_quiet(name, c.args)
     }
@@ -766,7 +766,7 @@ fn pd_starts_with_at_byte(s: str, at: u64, needle: str) -> bool {
     std.text.matches_at(s, at, needle)
 }
 
-fn pd_deny_kind(c: PSimple) -> Option<str> {
+fn pd_deny_kind(c: shell_reader.PSimple) -> Option<str> {
     let name = std.text.lower(c.argv0)
     if (name == "curl" || name == "wget") && pd_body_reaches_output(name.clone(), c.clone()) {
         return .Some("curl")
@@ -785,7 +785,7 @@ fn pd_bash(agent: str, cwd: str, input: PInput, rules: Vec<str>, project: PProje
         .Some(v) => v,
         .None => "",
     }
-    let parsed = pt_parse_shell(cmd)
+    let parsed = shell_reader.pt_parse_shell(cmd)
     if !parsed.ok {
         if pd_could_match(cmd, rules) {
             return pd_deny(pd_with_prefix(PD_PARSE_ERROR_DENY_LINE, agent))
@@ -795,7 +795,7 @@ fn pd_bash(agent: str, cwd: str, input: PInput, rules: Vec<str>, project: PProje
             .None => return pd_allow(),
         }
     }
-    let cmds = pt_unwrap(parsed.commands)
+    let cmds = shell_reader.pt_unwrap(parsed.commands)
     let i: u64 = 0
     while i < cmds.len() {
         match pd_segment_hit(cmds[i], rules.clone()) {

@@ -460,7 +460,7 @@ fn perm_shell_request(commands: Vec<str>) -> str {
     let resources: Vec<str> = []
     let i: u64 = 0
     while i < commands.len() {
-        let parsed = pt_parse_shell(commands[i].clone())
+        let parsed = shell_reader.pt_parse_shell(commands[i].clone())
         let raws: Vec<str> = []
         if parsed.ok {
             let j: u64 = 0

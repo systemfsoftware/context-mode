@@ -39,6 +39,7 @@ Owner column = module id (§2).
 | `src/core/sandbox/cap.ts` | `capBytes()` code-point safe cut at `OUTPUT_CAP` | sandbox |
 | `src/core/sandbox/fetch.ts` | `safeFetch()` proxy + SSRF per hop | sandbox |
 | `src/core/tools/registry.ts` | `TOOLS` array, fixed order of 9 | server |
+| `blood/shell/src/` | shell reader: a line of shell into its commands; no host access, also builds to WebAssembly | policy |
 | `blood/hook/src/execute.blood` | `ctx_execute` | tools-exec |
 | `blood/hook/src/batch.blood` | `ctx_batch` | tools-exec |
 | `blood/hook/src/run.blood` | subagent case-B `hook run` and `hook search` commands | tools-exec |
