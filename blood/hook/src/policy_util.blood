@@ -476,25 +476,6 @@ pub fn pt_prefix_components(root: Vec<str>, target: Vec<str>) -> bool {
     true
 }
 
-pub fn pt_has_parent_step(cwd: str, p: str) -> bool {
-    let parts = if pt_is_abs(p) {
-        pt_components(p)
-    } else {
-        let v = pt_components(cwd)
-        let q = pt_components(p)
-        for x in q {
-            v.push(x.clone())
-        }
-        v
-    }
-    for part in parts {
-        if part == ".." {
-            return true
-        }
-    }
-    false
-}
-
 /// realpathSync.native: only exists for paths that exist.
 pub fn pt_real_existing(p: str) -> Option<str> needs { std.sys.Fs } {
     match stat_follow(p) {
@@ -530,37 +511,6 @@ pub fn pt_is_inside_any(roots: Vec<str>, p: str) -> bool needs { std.sys.Fs } {
                 }
             },
             .None => {}
-        }
-    }
-    false
-}
-
-/// TS isLexicallyInsideAny (no realpath; a ".." in p rejects).
-pub fn pt_is_lexically_inside_any(roots: Vec<str>, p: str) -> bool needs { std.sys.Fs } {
-    if roots.len() == 0 {
-        return false
-    }
-    let raw = pt_components(p)
-    for part in raw {
-        if part == ".." {
-            return false
-        }
-    }
-    let qc = if pt_is_abs(p) {
-        let v: Vec<str> = []
-        for c in pt_components(p) {
-            if c != "." {
-                v.push(c.clone())
-            }
-        }
-        v
-    } else {
-        pt_components(pt_path_resolve("", p))
-    }
-    for root in roots {
-        let rc = pt_components(pt_path_resolve("", root))
-        if qc.len() >= rc.len() && pt_prefix_components(rc, qc) {
-            return true
         }
     }
     false
@@ -621,20 +571,6 @@ pub fn pt_list_names(dir: str) -> Option<Vec<str>> needs { std.sys.Fs } {
         },
         .Err(_) => .None,
     }
-}
-
-// ---------- own files / media ----------
-
-pub fn pt_is_own_file(agent: str, cwd: str, p: str) -> bool needs { std.sys.Env, std.sys.Fs } {
-    if !eq_ci(pt_extname(p), ".md") {
-        return false
-    }
-    let dirs = own_dirs(agent)
-    let abs = pt_path_resolve(cwd, p)
-    if !pt_has_parent_step(cwd, p) && (is_flag_skill_file(agent, abs) || pt_is_lexically_inside_any(dirs.clone(), abs)) {
-        return true
-    }
-    pt_is_inside_any(dirs, abs)
 }
 
 // ---------- URL host ----------

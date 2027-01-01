@@ -94,6 +94,33 @@ pub fn has_parent_step(cwd: str, p: str) -> bool {
     }
 }
 
+/// The file the OS opens for p: a ".." after a link leaves the link's target, where resolve_path folds it to the
+/// link's own folder. None when a step or the file does not exist.
+fn walked_path(cwd: str, p: str) -> Option<str> needs { std.sys.Fs } {
+    let steps: Vec<str> = if std.path.is_abs(p) {
+        components(p)
+    } else {
+        let all = components(if std.path.is_abs(cwd) { cwd } else { resolve_path("", cwd)? })
+        for part in components(p) {
+            all.push(part.clone())
+        }
+        all
+    }
+    let at = "/"
+    for step in steps {
+        if step == ".." {
+            at = std.path.normalize(std.path.join(at, ".."))
+            continue
+        }
+        let next = std.path.join(at, step)
+        if stat_follow(next) is .None {
+            return .None
+        }
+        at = realpath(next)?
+    }
+    .Some(at)
+}
+
 pub fn is_inside_any(roots: Vec<str>, p: str) -> bool needs { std.sys.Fs } {
     if roots.len() == 0 {
         return false
@@ -280,10 +307,11 @@ pub fn is_own_file(agent: str, cwd: str, p: str) -> bool needs { std.sys.Env, st
         .Some(v) => v,
         .None => return false,
     }
-    if !has_parent_step(cwd, p) {
-        if is_flag_skill_file(agent, abs) || is_lexically_inside_any(dirs, abs) {
-            return true
+    if has_parent_step(cwd, p) {
+        return match walked_path(cwd, p) {
+            .Some(real) => is_inside_any(dirs, real),
+            .None => false,
         }
     }
-    is_inside_any(dirs, abs)
+    is_flag_skill_file(agent, abs) || is_lexically_inside_any(dirs, abs) || is_inside_any(dirs, abs)
 }

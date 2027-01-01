@@ -21,8 +21,9 @@ function parseMilestoneArg(argv) {
 }
 
 // [M0]..[Mn] tag prefix match: a test named "[M0] foo" is included for
-// --milestone M0..Mn where n >= 0 (DEVIATIONS D-M0-2).
+// --milestone M0..Mn where n >= 0 (DEVIATIONS D-M0-2). An [R<n>] case guards a reported bug and runs at every milestone.
 export function milestoneAtOrBelow(testName, milestone) {
+  if (/^\[R\d+\]/.test(testName)) return true;
   const m = /^\[M(\d+)\]/.exec(testName);
   if (!m) return false;
   const target = /^M(\d+)$/.exec(milestone);
@@ -48,14 +49,14 @@ export async function runAll(opts = {}) {
   }
 
   const testFiles = files.map((f) => path.join(dir, f));
-  // --milestone Mn: only tests tagged [M0]..[Mn] run at all, so a lower milestone never waits on
+  // --milestone Mn: only tests tagged [M0]..[Mn] or [R<n>] run at all, so a lower milestone never waits on
   // a higher milestone's idle windows (D-M0-2, D-M1-F1-2). CI tool code: regex allowed.
   const target = milestone ? /^M(\d+)$/.exec(milestone) : null;
   const tags = target ? Array.from({ length: Number(target[1]) + 1 }, (_, k) => `M${k}`).join("|") : "";
   const stream = run({
     files: testFiles,
     concurrency: 1,
-    testNamePatterns: target ? [new RegExp(`^\\[(${tags})\\]`)] : undefined,
+    testNamePatterns: target ? [new RegExp(`^\\[(${tags}|R\\d+)\\]`)] : undefined,
   });
 
   const results = new Map(); // gp id -> { pass, fail }
