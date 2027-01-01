@@ -295,6 +295,23 @@ test("[M4] GP6/wrapped-prompt: the state names the person's words, not the runti
   assert.ok(!state.includes("zebra") && !state.includes("CURRENT"), state);
 });
 
+// D-SAVE-SHOWN-WHOLE-1: what the agent got whole must still be found after the conversation is summarized.
+test("[M4] GP6/shown-whole-is-saved: a 6 KB result is not shortened and is found again after compaction", async (t) => {
+  const f = fixture(t);
+  const sid = "gp6-shown-whole";
+  await f.hook("claude-code", sid, { hook_event_name: "UserPromptSubmit", prompt: "run the tests" });
+  const stdout = "ok a suite that passes\n".repeat(250) + "quokka suite: 4 failed\n" + "ok one more suite\n".repeat(20);
+  assert.ok(B(stdout) > 4096 && B(stdout) < 8192, String(B(stdout)));
+  const shown = await f.hook("claude-code", sid, { hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: { command: "npm test" }, tool_response: { stdout, stderr: "", interrupted: false } });
+  assert.equal(shown, null, "the agent gets the whole result");
+  await f.hook("claude-code", sid, { hook_event_name: "SessionStart", source: "compact" });
+  const recall = await f.hook("claude-code", sid, { hook_event_name: "UserPromptSubmit", prompt: "what did the quokka suite say" });
+  assert.ok(recall.includes("quokka suite: 4 failed"), recall);
+  const c = await f.server();
+  const hit = textOf(await call(c, "ctx_search", { queries: ["quokka"] }, { sessionId: sid }));
+  assert.ok(hit.includes("4 failed"), hit);
+});
+
 // One-slot scenario: the pinned line plus exactly one of the two candidate lines fit; both together miss by
 // 1 byte. The session id pads the open tag to that size (budget = STATE_BUDGET minus the open tag, the close
 // tag, the empty more: line and their newlines; DECISIONS-r9 M12).
