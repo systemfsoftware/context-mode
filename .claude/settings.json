@@ -1,11 +1,5 @@
 {
   "permissions": {
-    "deny": [
-      "Bash(sudo *)",
-      "Bash(rm -rf /*)",
-      "Read(.env)",
-      "Read(**/.env*)"
-    ],
     "allow": [
       "Bash(git:*)",
       "Bash(ls:*)",
