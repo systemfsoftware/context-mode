@@ -650,7 +650,7 @@ describe("GP11 v1 upgrade against main", () => {
     assert.ok(want.startsWith("2."), want);
     const rel = path.join(tmp, "release-out");
     execFileSync(process.execPath, [path.join(ROOT, "build", "build.mjs"), "--out", rel, "--version", want], { cwd: ROOT, encoding: "utf8", stdio: "pipe" });
-    const tgz = Object.values(JSON.parse(npm(["pack", "--json", "--pack-destination", pack], rel)))[0].filename;
+    const tgz = JSON.parse(npm(["pack", "--json", "--pack-destination", pack], rel))[0].filename;
     npm(["i", "-g", "--prefix", prefix, path.join(pack, tgz)]);
     assert.equal(path.basename(realpathSync(bin)), "cli.mjs");
     assert.ok(execFileSync(bin, ["--version"], { env, encoding: "utf8" }).includes(want));
