@@ -31,6 +31,8 @@ export const SYNC_INDEX_MAX_BYTES = 65536; // DECISIONS-r9 F1
 // A stored output reads back whole through ctx_search. REPLACE_TRIGGER_ENV is the retired env name: doctor reads it
 // only to tell the user it is no longer read (D-REPLACE-TRIGGER-CONST-1); nothing else reads it.
 export const REPLACE_TRIGGER_BYTES = 8192;
+// D-SAVE-SHOWN-WHOLE-1: a result over this size is saved. Up to REPLACE_TRIGGER_BYTES the agent still gets all of it.
+export const SAVE_TRIGGER_BYTES = 4096;
 export const REPLACE_TRIGGER_ENV = "CTX_REPLACE_TRIGGER_BYTES";
 // D-R41-READ-OFFSET-1 (#1314): a read-like tool (canonical name) called with a range key is the user's own window:
 // PostToolUse lets it through whole. Claude Code, Pi, Gemini: offset/limit; VS Code read_file and Copilot view map to them.
@@ -850,7 +852,7 @@ export const OMP_IMPORT_INFO = (claude: string, mcp: string): string =>
 // D-REPLACE-TRIGGER-CONST-1: the doctor info line when the retired CTX_REPLACE_TRIGGER_BYTES is still set (`where` is a
 // settings file path or "the process env"). Positive wording; never a WARN or FAIL row.
 export const REPLACE_TRIGGER_RETIRED_INFO = (where: string): string =>
-  `${REPLACE_TRIGGER_ENV} in ${where} is no longer read: context-mode stores every tool output over ${REPLACE_TRIGGER_BYTES} B whole and ctx_search reads it back. You can remove that line from ${where}.`;
+  `${REPLACE_TRIGGER_ENV} in ${where} is no longer read: context-mode stores every tool output over ${SAVE_TRIGGER_BYTES} B whole and ctx_search reads it back. You can remove that line from ${where}.`;
 export const PI_CURRENT_MAJOR = 2; // an installed context-mode at this major or later is the current Pi package
 export const V1_OPENCODE_PLUGIN_SPEC = "context-mode"; // bare npm spec in .plugin[]
 export const V1_TMP_PREFIX = "context-mode-"; // <os tmp>/context-mode-*
