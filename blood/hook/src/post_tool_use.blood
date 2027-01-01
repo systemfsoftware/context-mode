@@ -3,6 +3,9 @@ namespace context_mode_hook
 // PostToolUse decision, journal, and encode, a port of src/core/hooks/dispatch.ts + adapters.
 
 const PC_REPLACE_TRIGGER_BYTES: i64 = 8192i64
+/// D-SAVE-SHOWN-WHOLE-1: a result over this size is saved. Between the two sizes the agent still gets all of it: after a summary only the
+/// saved copy is left to search.
+const PC_SAVE_TRIGGER_BYTES: i64 = 4096i64
 const PC_REPLACE_RETURN_BYTES: i64 = 1024i64
 const PC_REPLACE_CHUNK_BYTES: i64 = 256i64
 const PC_SHAPE_RETURN_BYTES: i64 = 1024i64
@@ -1088,7 +1091,7 @@ fn pc_post_replace(rec: HookStoreRef, db: u64, ev: PcEvent, worktree: str, bytes
     if pc_bounded_read(ev.clone()) {
         return pc_allow()
     }
-    if bytes <= PC_REPLACE_TRIGGER_BYTES {
+    if bytes <= PC_SAVE_TRIGGER_BYTES {
         return pc_allow()
     }
     if pc_own_read(ev.clone()) {
@@ -1137,7 +1140,7 @@ fn pc_post_replace(rec: HookStoreRef, db: u64, ev: PcEvent, worktree: str, bytes
     let mut_handle_label = mut_label.clone()
     let source_id_opt = pc_write_source_or_spool(rec, db, ev.clone(), worktree.clone(), mut_handle_label.clone(), text.clone())
     let _ = mut_handle_label
-    if pc_is_plugin_mcp_call(ev.clone()) {
+    if bytes <= PC_REPLACE_TRIGGER_BYTES || pc_is_plugin_mcp_call(ev.clone()) {
         return pc_allow()
     }
     let handle = match source_id_opt {
