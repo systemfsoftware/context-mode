@@ -547,6 +547,9 @@ describe("PRD-v2 section 10: seeded hook fuzz on every host", () => {
       ["claude-code", put("added", ".claude", "skills", "x", "state.json"), false],
       ["claude-code", put("added", ".claude", "skills", "loose.md"), false],
       ["claude-code", base + "/added/.claude/skills/linked/../sub/x.md", false],
+      ["claude-code", base + "/added/.claude/skills/./loose.md", false],
+      ["claude-code", base + "/added/.claude/skills//loose.md", false],
+      ["claude-code", base + "/added/.claude//skills/sub/x.md", true],
       ["codex", plugin, false],
     ];
     const answer = (agent, event, file) => {
