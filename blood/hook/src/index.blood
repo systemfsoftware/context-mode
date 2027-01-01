@@ -50,11 +50,12 @@ fn idx_user_label(label: str) -> str {
     }
 }
 
-fn idx_hex16(digest: [u8; 32]) -> str {
+// The first `n` bytes of a digest as lowercase hex.
+pub fn idx_hex(digest: [u8; 32], n: u64) -> str {
     let hex = "0123456789abcdef"
     let out = std.bytes.Bytes.new()
     let i: u64 = 0u64
-    while i < 8u64 {
+    while i < n {
         let b = digest[i]
         out.push_byte(hex.byte((b >> 4u8).to_u64()))
         out.push_byte(hex.byte((b & 0x0Fu8).to_u64()))
@@ -65,7 +66,7 @@ fn idx_hex16(digest: [u8; 32]) -> str {
 
 pub fn idx_sha256_prefix16(s: str) -> str {
     let bs = std.bytes.of_str(s)
-    idx_hex16(std.crypto.sha256(bs.view_of()))
+    idx_hex(std.crypto.sha256(bs.view_of()), 8u64)
 }
 
 // ---- project resolution -------------------------------------------------------------

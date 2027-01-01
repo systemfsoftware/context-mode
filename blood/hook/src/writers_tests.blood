@@ -1,0 +1,20 @@
+namespace context_mode_hook
+
+test "writers: words are cut at whole characters, in order, inside the text" {
+    let text = "ab☃cd"
+    assert wr_words(text, [[0u64, 2u64], [5u64, 7u64]]) == .Some("ab\ncd")
+    assert wr_words(text, [[2u64, 5u64]]) == .Some("☃")
+    assert wr_words(text, [[7u64, 7u64]]) == .Some("")
+    assert wr_words(text, [[0u64, 3u64]]) == .None
+    assert wr_words(text, [[4u64, 7u64]]) == .None
+    assert wr_words(text, [[0u64, 8u64]]) == .None
+    assert wr_words(text, [[5u64, 7u64], [0u64, 2u64]]) == .None
+}
+
+test "writers: a line with a wrong shape is left out and the next still counts" {
+    let lines = "[]\n{\"v\":2,\"chat\":\"a\",\"id\":\"x\",\"ranges\":[]}\n{\"v\":1,\"chat\":\"a\",\"id\":\"n\",\"ranges\":[{\"start\":-1,\"end\":2}]}\n{\"v\":1,\"chat\":\"a\",\"id\":\"r\",\"ranges\":7}\n{\"v\":1,\"chat\":\"a\",\"of\":\"m1\",\"state\":\"new\"}\n{\"v\":1,\"chat\":\"a\",\"id\":\"m1\",\"writer\":\"host\",\"ranges\":[{\"start\":0,\"end\":2}]}\n"
+    let t = wr_read(std.bytes.of_str(lines).view_of(), "a")
+    assert t.sent.len() == 1u64
+    assert t.sent[0u64].id == "m1"
+    assert t.states.len() == 0u64
+}

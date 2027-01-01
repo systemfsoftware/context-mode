@@ -826,10 +826,12 @@ fn pc_ask_detached(rec: HookStoreRef, db: u64, ev: PcEvent, worktree: str, text:
         .Ok(v) => v,
         .Err(e) => return .Some(pc_store_err_text(e)),
     }
-    if prompts.len() == 0u64 || ev.session_id == "" {
+    let at = prompts.len()
+    while at > 0u64 && !wr_is_request(prompts[at - 1u64]) { at -= 1u64 }
+    if at == 0u64 || ev.session_id == "" {
         return .None
     }
-    let last = prompts[prompts.len() - 1u64].clone()
+    let last = prompts[at - 1u64].clone()
     let b = std.bytes.Bytes.new()
     b.push_str("{\"seq\":${last.seq},\"labels\":[")
     let i: u64 = 0u64

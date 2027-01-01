@@ -28,6 +28,9 @@ struct SpState {
     is_prompt: bool
     turn: f64
     prompt_body: str
+    writer: Option<str>
+    record: Option<str>
+    withdrawn: bool
     config_ok: bool
     config_dir: str
     config_err: HookStoreError
@@ -314,8 +317,14 @@ fn sp_compact_text(db: u64, sp: SpState) -> Result<str, HookStoreError> needs { 
     .Ok(render_state(rows, sp.turn.to_i64(), .None, tool_prefix(sp.agent.clone())))
 }
 
-fn sp_dispatch_session(mut sp: SpState) -> Result<Option<str>, HookStoreError> needs { std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite } {
+fn sp_dispatch_session(mut sp: SpState, turns: Option<WrTurns>) -> Result<Option<str>, HookStoreError> needs { std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite, std.sys.Stdio } {
     let delivery = sp_compact_delivery(sp.agent.clone())
+    match turns {
+        .Some(t) => {
+            let _rows = sp_settle(mut sp, t)
+        },
+        .None => {},
+    }
     if sp.compact {
         if sp_has_recall(sp.agent.clone()) {
             let db = sp_ensure_db(mut sp)?
@@ -410,10 +419,10 @@ fn sp_append_prompt(mut sp: SpState) needs { std.sys.Fs, std.sys.Clock, ShimSafe
         worktree: sp.worktree.clone(),
         agent: sp.agent.clone(),
         kind: "prompt".clone(),
-        tool: .None,
+        tool: sp.writer.clone(),
         key: .None,
         path: .None,
-        ok: 1i64,
+        ok: if sp.withdrawn { 0i64 } else { 1i64 },
         exit_code: .None,
         bytes: body.len().to_i64(),
         body,
@@ -421,7 +430,7 @@ fn sp_append_prompt(mut sp: SpState) needs { std.sys.Fs, std.sys.Clock, ShimSafe
         sandbox_bytes: 0i64,
         returned_bytes: 0i64,
         subagent: .None,
-        call_id: .None,
+        call_id: sp.record.clone(),
     }
     let op = SpoolOp.Row { row, at: .Some(at) }
     sp_write_detached(mut sp, op, "journal".clone())
@@ -695,11 +704,17 @@ fn sp_recall(mut sp: SpState) -> Result<Option<str>, HookStoreError> needs { std
     .Ok(.Some(picked.text.clone()))
 }
 
-fn sp_dispatch_prompt(mut sp: SpState) -> Result<Option<str>, HookStoreError> needs { std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite, std.sys.Stdio } {
+fn sp_dispatch_prompt(mut sp: SpState, turns: Option<WrTurns>) -> Result<Option<str>, HookStoreError> needs { std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite, std.sys.Stdio } {
+    if turns is .None { sp.prompt_body = sp_person_words(sp.prompt_body.clone()) }
     if sp.agent == "claude-code" && sp_only_task_notices(sp.prompt_body.clone()) {
         return .Ok(.None)
     }
+    let asked = sp_take_mark(mut sp, turns)
     let resume = sp_first_turn_resume(mut sp)?
+    if !asked {
+        if js_trim(sp.prompt_body.clone()) != "" { sp_append_prompt(mut sp) }
+        return .Ok(resume)
+    }
     sp_append_prompt(mut sp)
     sp_echo(mut sp)
     if sp_compact_delivery(sp.agent.clone()) == "pending-flag" {
@@ -718,6 +733,68 @@ fn sp_dispatch_prompt(mut sp: SpState) -> Result<Option<str>, HookStoreError> ne
         .None => {},
     }
     sp_recall(mut sp)
+}
+
+// D-WRITERS-1. Who wrote this prompt, and which words are theirs. False when it is not a request: a notice of the host, or a text the
+// host should have marked and did not. That one is kept, and the fault is logged.
+fn sp_take_mark(mut sp: SpState, turns: Option<WrTurns>) -> bool needs { std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite, std.sys.Stdio } {
+    let t = match turns {
+        .Some(t) => t,
+        .None => return true,
+    }
+    let found = wr_mark(sp.prompt_body.clone(), t, sp_settle(mut sp, t))
+    match found {
+        .Some(m) => {
+            if m.writer == WRITER_UNKNOWN {
+                sp_log(sp.clone(), "writer".clone(), "UNKNOWN_WRITER".clone(), "the host's file ${TURNS_ENV} names a writer this version does not know".clone())
+            }
+            let asked = m.writer == WRITER_PERSON && !m.withdrawn && js_trim(m.words.clone()) != ""
+            sp.writer = .Some(m.writer.clone())
+            sp.record = .Some(m.id.clone())
+            sp.withdrawn = m.withdrawn
+            sp.prompt_body = m.words.clone()
+            asked
+        },
+        .None => {
+            sp_log(sp.clone(), "writer".clone(), "NO_TURN_RECORD".clone(), "the host's file ${TURNS_ENV} has no usable line for this message, so its writer is not known".clone())
+            sp.writer = .Some(WRITER_UNKNOWN.clone())
+            sp.prompt_body = sp_person_words(sp.prompt_body.clone())
+            false
+        },
+    }
+}
+
+// Marks the saved messages that were taken back or stopped, and gives the chat's saved messages. The message at hand must
+// be saved whatever happens here: when the store is busy the marks wait for the next hook, and the message goes to the spool.
+fn sp_settle(mut sp: SpState, t: WrTurns) -> Map<str, WrRow> needs { std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite, std.sys.Stdio } {
+    let db = match sp_ensure_db(mut sp) {
+        .Ok(db) => db,
+        .Err(_) => return Map.new<str, WrRow>(),
+    }
+    // A message still in the spool has used its line too.
+    if hook_drain(sp.rec.clone(), db) { sp.busy_until = sp_wall_ms() + SP_HOOK_BUSY_MS }
+    let rows = match wr_rows(db, sp.session_id.clone()) {
+        .Ok(rows) => rows,
+        .Err(e) => {
+            sp_settle_failed(mut sp, e)
+            return Map.new<str, WrRow>()
+        },
+    }
+    if sp_wall_ms() < sp.busy_until { return rows }
+    match wr_settle(db, t, rows) {
+        .Ok(_) => {},
+        .Err(e) => sp_settle_failed(mut sp, e),
+    }
+    rows
+}
+
+fn sp_settle_failed(mut sp: SpState, e: StoreError) needs { std.sys.Fs, std.sys.Clock } {
+    let he = hook_store_error(e)
+    if he.busy {
+        sp.busy_until = sp_wall_ms() + SP_HOOK_BUSY_MS
+    } else {
+        sp_log(sp.clone(), "writer".clone(), he.label.clone(), he.message.clone())
+    }
 }
 
 /// Crew runtimes send their own rules and notes in front of the person's message. The saved prompt, the recall query and
@@ -777,7 +854,7 @@ pub fn sp_run(
     log_root: str,
     fault_env: str,
     kiro_env: Option<str>,
-) -> Answer needs { std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite, std.sys.Stdio } {
+) -> Answer needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite, std.sys.Stdio } {
     let is_prompt = match ev.kind {
         .Prompt => true,
         _ => false,
@@ -804,7 +881,10 @@ pub fn sp_run(
         compact: ev.compact,
         is_prompt,
         turn: ev.turn,
-        prompt_body: sp_person_words(prompt_body),
+        prompt_body,
+        writer: .None,
+        record: .None,
+        withdrawn: false,
         config_ok,
         config_dir: config_dir.clone(),
         config_err: hook_store_err_clone(config_err),
@@ -823,10 +903,11 @@ pub fn sp_run(
         host_session: if ev.host_session == "" { ev.session_id.clone() } else { ev.host_session.clone() },
         fresh: ev.fresh,
     }
+    let turns = wr_turns(agent, sp.session_id.clone())
     let result = if is_prompt {
-        sp_dispatch_prompt(mut sp)
+        sp_dispatch_prompt(mut sp, turns)
     } else {
-        sp_dispatch_session(mut sp)
+        sp_dispatch_session(mut sp, turns)
     }
     let hint_opt = match result {
         .Ok(h) => h,
