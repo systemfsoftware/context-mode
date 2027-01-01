@@ -743,7 +743,7 @@ pub fn sp_run(
     }
     let prompt_body = if is_prompt {
         match ev.prompt.clone() {
-            .Some(p) => sp_person_words(p),
+            .Some(p) => p.clone(),
             .None => if ev.prompt_env {
                 match kiro_env {
                     .Some(v) => v.clone(),
@@ -763,7 +763,7 @@ pub fn sp_run(
         compact: ev.compact,
         is_prompt,
         turn: ev.turn,
-        prompt_body,
+        prompt_body: sp_person_words(prompt_body),
         config_ok,
         config_dir: config_dir.clone(),
         config_err: hook_store_err_clone(config_err),
