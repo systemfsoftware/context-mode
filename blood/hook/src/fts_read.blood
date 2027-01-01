@@ -986,24 +986,23 @@ pub fn fts_list_source(
     .Ok(out)
 }
 
-/// Within one millisecond saved text comes first: the event that reports a save is written after it.
 fn fr_timeline_cmp(a: TimelineRow, b: TimelineRow) -> std.Ordering {
     if a.ts != b.ts { return a.ts.cmp(b.ts) }
-    let ca: i64 = match a.source_id {
+    let ca: i64 = match a.seq {
         .Some(_) => 0i64,
-        .None => match a.seq { .Some(_) => 1i64, .None => 2i64 },
+        .None => match a.source_id { .Some(_) => 1i64, .None => 2i64 },
     }
-    let cb: i64 = match b.source_id {
+    let cb: i64 = match b.seq {
         .Some(_) => 0i64,
-        .None => match b.seq { .Some(_) => 1i64, .None => 2i64 },
+        .None => match b.source_id { .Some(_) => 1i64, .None => 2i64 },
     }
     if ca != cb { return ca.cmp(cb) }
-    if ca == 1i64 {
+    if ca == 0i64 {
         let sa = match a.seq { .Some(v) => v, .None => 0i64 }
         let sb = match b.seq { .Some(v) => v, .None => 0i64 }
         return sa.cmp(sb)
     }
-    if ca == 0i64 {
+    if ca == 1i64 {
         let sa = match a.source_id { .Some(v) => v, .None => 0i64 }
         let sb = match b.source_id { .Some(v) => v, .None => 0i64 }
         return sa.cmp(sb)

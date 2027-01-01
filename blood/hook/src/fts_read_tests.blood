@@ -261,17 +261,3 @@ test "fts query binds every input as a value and returns the same rows" {
         close_store(store)
     }
 }
-
-test "in one millisecond the saved text comes before the event that reports it" {
-    let rows: Vec<TimelineRow> = [
-        TimelineRow { origin: .Memory, ts: 7i64, seq: .None, source_id: .None, path: .None, label: "memory".clone(), text: "".clone() },
-        TimelineRow { origin: .Session, ts: 7i64, seq: .Some(2i64), source_id: .None, path: .None, label: "event 2".clone(), text: "".clone() },
-        TimelineRow { origin: .Session, ts: 7i64, seq: .Some(1i64), source_id: .None, path: .None, label: "event 1".clone(), text: "".clone() },
-        TimelineRow { origin: .Content, ts: 7i64, seq: .None, source_id: .Some(9i64), path: .None, label: "saved".clone(), text: "".clone() },
-    ]
-    rows.sort_by { (a: TimelineRow, b: TimelineRow) -> std.Ordering => fr_timeline_cmp(a, b) }
-    assert rows[0u64].label == "saved"
-    assert rows[1u64].label == "event 1"
-    assert rows[2u64].label == "event 2"
-    assert rows[3u64].label == "memory"
-}

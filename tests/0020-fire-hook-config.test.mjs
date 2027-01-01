@@ -124,7 +124,7 @@ describe("ADR-0020 fire, hook-config hosts", { concurrency: CONC }, () => {
     // a large-file cat; our built hook must deny it with the ctx_execute redirect and Codex must pass the deny back.
     // Skipped when codex is not on PATH. Temp HOME and CODEX_HOME only.
 
-    const HOOK = resolve("release-out/hook");
+    const HOOK = resolve(import.meta.dirname, "..", "release-out/hook");
     // D-C166-WIN-FIRE-1: found the way setup finds it (npm installs codex.cmd on Windows, which spawn("codex") cannot run).
     const CODEX = whichBin("codex", process.env);
     const hasCodex = CODEX !== undefined && spawnSync(spawnForm(CODEX, ["--version"], process.env).command, spawnForm(CODEX, ["--version"], process.env).args, { stdio: "ignore", windowsVerbatimArguments: spawnForm(CODEX, ["--version"], process.env).windowsVerbatimArguments }).status === 0;

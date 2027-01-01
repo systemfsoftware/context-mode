@@ -536,14 +536,14 @@ describe("ADR-0020 Windows hook shell command", { concurrency: CONC }, () => {
     try {
       const dir = path.join(root, "pkg dir");
       mkdirSync(dir, { recursive: true });
-      writeFileSync(path.join(dir, "hook.mjs"), "process.stdout.write('ran:' + process.argv.slice(2, 4).join(' '));\n");
+      writeFileSync(path.join(dir, "hook.mjs"), "process.stdout.write('ran:' + process.argv.slice(2).join(' '));\n");
       writeHookBinary(dir);
       const reg = buildRegistry({ home: root, pkgDir: dir, env: {}, platform: "win32" });
       for (const id of ["copilot-cli", "vscode"]) {
         const entry = hookEntries(reg.find((r) => r.id === id))[0];
         const run = spawnSync(PWSH, ["-NoProfile", "-Command", entry.powershell], { encoding: "utf8", windowsHide: true, env: { ...process.env, PATH: path.dirname(process.execPath) + path.delimiter + process.env.PATH } });
         assert.equal(run.status, 0, id + ": " + run.stderr);
-        assert.equal(run.stdout.trim(), "ran:--agent " + id);
+        assert.equal(run.stdout.trim(), `ran:--agent ${id} --node ${process.execPath}`);
       }
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
