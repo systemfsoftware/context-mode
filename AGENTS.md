@@ -2,7 +2,7 @@
 
 # Working in this repository
 
-context-mode is a set of `ctx_*` tools and hooks for coding agents. The code is moving from TypeScript (`src/`) to one native binary written in Blood (`blood/hook/src/`). A surface that has moved lives only in Blood; its TypeScript is deleted in the same change.
+context-mode is a set of `ctx_*` tools and hooks for coding agents. The code is moving from TypeScript (`src/`) to one native binary written in Blood (`blood/hook/src/`, with the shell reader in `blood/shell/`). A surface that has moved lives only in Blood; its TypeScript is deleted in the same change.
 
 ## Commands
 

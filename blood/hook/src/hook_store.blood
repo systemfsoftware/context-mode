@@ -62,7 +62,7 @@ fn hs_first_line(file: str) -> Option<str> needs { std.sys.Fs } {
                 .Some(v) => v,
                 .None => text.len(),
             }
-            let line = pt_str_slice(text, 0u64, nl).trim()
+            let line = shell_reader.pt_str_slice(text, 0u64, nl).trim()
             if line == "" { .None } else { .Some(line) }
         },
     }
@@ -76,7 +76,7 @@ fn hs_git_dir_at(dot_git: str) -> Option<str> needs { std.sys.Fs } {
         } else {
             match hs_first_line(dot_git) {
                 .Some(line) => if line.starts_with("gitdir: ") {
-                    let rest = pt_str_slice(line, 8u64, line.len())
+                    let rest = shell_reader.pt_str_slice(line, 8u64, line.len())
                     let d0 = pt_dirname(dot_git)
                     pt_path_resolve(d0.clone(), rest)
                 } else {
@@ -404,7 +404,7 @@ fn hs_ev_precompact(agent: str, session_id: str, cwd: str, compact: bool, prompt
 }
 
 fn hs_js_string_depth(c: std.json.Cursor, depth: u64) -> str {
-    if depth > PT_MAX_NEST_DEPTH {
+    if depth > shell_reader.PT_MAX_NEST_DEPTH {
         return ""
     }
     match pt_jc_kind(c) {

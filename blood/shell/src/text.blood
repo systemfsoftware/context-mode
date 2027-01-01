@@ -1,0 +1,40 @@
+namespace shell_reader
+
+pub const PT_MAX_NEST_DEPTH: u64 = 32
+
+pub fn pt_rfind_opt(s: str, needle: str) -> Option<u64> {
+    let r: Option<u64> = try {
+        .Some(s.rfind(needle)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    r
+}
+
+pub fn pt_str_slice(s: str, a: u64, b: u64) -> str {
+    let bs = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    out.push_bytes(bs.view_of()[a..b])
+    out.to_str() ?? ""
+}
+
+pub fn pt_contains(list: [str], v: str) -> bool {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i] == v {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn pt_clone_strs(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < items.len() {
+        out.push(items[i].clone())
+        i += 1
+    }
+    out
+}

@@ -42,7 +42,7 @@ Status: accepted 2026-10-30, move done. Decision record: [ADR-0024](adr/0024-tes
 | prd8-index-search | PRD-v2 section 8, GP5 | `tests/prd8-index-search.test.mjs` | chunking, index, FTS search, fetch, snippets | 201 | 8.3 |
 | prd9-sandbox | PRD-v2 section 9, GP4 | `tests/prd9-sandbox.test.mjs` | execute, batch, runtimes, env, cap, kill, spawn | 91 | 11.3 |
 | prd12-stats-purge | PRD-v2 sections 8 and 12, GP10 | `tests/prd12-stats-purge.test.mjs` | stats and purge tools | 21 | 5.8 |
-| 0008-enforcement | ADR-0001, ADR-0008, PRD-v2 section 10, GP3 | `tests/0008-enforcement.test.mjs` | policy: lexer, parse, decide, deny rules, unwrap, external MCP | 176 | 1.4 |
+| 0008-enforcement | ADR-0001, ADR-0008, PRD-v2 section 10, GP3 | `tests/0008-enforcement.test.mjs` | the shell reader (`blood/shell`) built alone to WebAssembly: no import, and how it reads a line. Deny rules run in the hook tests (`tests/prd10-hook-fuzz.test.mjs`) | 8 | 6 |
 | 0016-subagent | ADR-0016 | `tests/0016-subagent.test.mjs` | subagent context protection, run wrapper, VS Code tools | 56 | 1.9 |
 | prd10-hooks-runtime | PRD-v2 section 10, GP3, GP6, GP7 | `tests/prd10-hooks-runtime.test.mjs` | hook process: stdin, entry, dispatch, saving, errors, throttle | 280 | 23.0 |
 | prd10-hook-fuzz | PRD-v2 section 10 | `tests/prd10-hook-fuzz.test.mjs` | seeded hook fuzz on every host (the long pole; one file on purpose) | 22 | 51.1 |

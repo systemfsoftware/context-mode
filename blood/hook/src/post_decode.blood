@@ -716,7 +716,7 @@ pub fn pc_detect_post(agent: str, root: std.json.Cursor) -> bool {
 
 fn pc_canonical_claude(agent: str, name: str, prefix: str) -> str {
     if name.starts_with(prefix.clone()) {
-        return pt_str_slice(name, prefix.len(), name.len())
+        return shell_reader.pt_str_slice(name, prefix.len(), name.len())
     }
     if !name.starts_with("mcp__") {
         if agent == "codex" && name == "apply_patch" {
@@ -727,13 +727,13 @@ fn pc_canonical_claude(agent: str, name: str, prefix: str) -> str {
         }
         return name.clone()
     }
-    let rest = pt_str_slice(name.clone(), 5u64, name.len())
+    let rest = shell_reader.pt_str_slice(name.clone(), 5u64, name.len())
     let sep = match pt_find_opt(rest.clone(), "__") {
         .Some(v) => v,
         .None => return name.clone(),
     }
-    let server = pt_str_slice(rest.clone(), 0u64, sep)
-    let tool = pt_str_slice(rest, sep + 2u64, rest.len())
+    let server = shell_reader.pt_str_slice(rest.clone(), 0u64, sep)
+    let tool = shell_reader.pt_str_slice(rest, sep + 2u64, rest.len())
     "mcp:${server}:${tool}"
 }
 
@@ -951,7 +951,7 @@ fn pc_decode_event(agent: str, root: std.json.Cursor) -> Option<PcEvent> needs {
         let tool_name = match pc_str_field(root, "tool_name") { .Some(v) => v, .None => "".clone() }
         let mut_canonical = tool_name.clone()
         if tool_name.starts_with("mcp_context-mode_") {
-            mut_canonical = pt_str_slice(tool_name.clone(), "mcp_context-mode_".len(), tool_name.len())
+            mut_canonical = shell_reader.pt_str_slice(tool_name.clone(), "mcp_context-mode_".len(), tool_name.len())
         } else if tool_name == "run_shell_command" {
             mut_canonical = "Bash".clone()
         } else if tool_name == "read_file" {
@@ -1030,7 +1030,7 @@ fn pc_decode_event(agent: str, root: std.json.Cursor) -> Option<PcEvent> needs {
         let tool_name = match pc_str_field(root, tool_key) { .Some(v) => v, .None => "".clone() }
         let mut_canonical = tool_name.clone()
         if tool_name.starts_with("context-mode-") {
-            mut_canonical = pt_str_slice(tool_name.clone(), "context-mode-".len(), tool_name.len())
+            mut_canonical = shell_reader.pt_str_slice(tool_name.clone(), "context-mode-".len(), tool_name.len())
         } else if tool_name == "bash" || tool_name == "powershell" {
             mut_canonical = "Bash".clone()
         }
@@ -1091,7 +1091,7 @@ fn pc_decode_event(agent: str, root: std.json.Cursor) -> Option<PcEvent> needs {
         let tool_name = match pc_str_field(root, tool_key) { .Some(v) => v, .None => "".clone() }
         let mut_canonical = tool_name.clone()
         if tool_name.starts_with("context-mode-") {
-            mut_canonical = pt_str_slice(tool_name.clone(), "context-mode-".len(), tool_name.len())
+            mut_canonical = shell_reader.pt_str_slice(tool_name.clone(), "context-mode-".len(), tool_name.len())
         } else if tool_name == "run_in_terminal" || tool_name == "runTerminalCommand" || tool_name == "bash" || tool_name == "powershell" {
             mut_canonical = "Bash".clone()
         } else if tool_name == "read_file" || tool_name == "view" {
@@ -1147,18 +1147,18 @@ fn pc_decode_event(agent: str, root: std.json.Cursor) -> Option<PcEvent> needs {
         let tool_name = match pc_str_field(root, "tool_name") { .Some(v) => v, .None => "".clone() }
         let mut_canonical = tool_name.clone()
         if tool_name.starts_with("mcp_context_mode_") {
-            mut_canonical = pt_str_slice(tool_name.clone(), "mcp_context_mode_".len(), tool_name.len())
+            mut_canonical = shell_reader.pt_str_slice(tool_name.clone(), "mcp_context_mode_".len(), tool_name.len())
         } else if tool_name.starts_with("mcp_context-mode_") {
-            mut_canonical = pt_str_slice(tool_name.clone(), "mcp_context-mode_".len(), tool_name.len())
+            mut_canonical = shell_reader.pt_str_slice(tool_name.clone(), "mcp_context-mode_".len(), tool_name.len())
         } else if tool_name == "execute_bash" || tool_name == "execute_pwsh" || tool_name == "shell" {
             mut_canonical = "Bash".clone()
         } else if tool_name.starts_with("mcp_") {
-            let rest = pt_str_slice(tool_name.clone(), 4u64, tool_name.len())
+            let rest = shell_reader.pt_str_slice(tool_name.clone(), 4u64, tool_name.len())
             match pt_find_opt(rest.clone(), "_") {
                 .Some(sep) => {
                     if sep > 0u64 && sep + 1u64 < rest.len() {
-                        let server = pt_str_slice(rest.clone(), 0u64, sep)
-                        let tool = pt_str_slice(rest, sep + 1u64, rest.len())
+                        let server = shell_reader.pt_str_slice(rest.clone(), 0u64, sep)
+                        let tool = shell_reader.pt_str_slice(rest, sep + 1u64, rest.len())
                         mut_canonical = "mcp:${server}:${tool}"
                     }
                 },
@@ -1192,7 +1192,7 @@ fn pc_decode_event(agent: str, root: std.json.Cursor) -> Option<PcEvent> needs {
         let tool_name = match pc_str_field(root, "tool") { .Some(v) => v, .None => "".clone() }
         let mut_canonical = tool_name.clone()
         if tool_name.starts_with("context-mode_") {
-            mut_canonical = pt_str_slice(tool_name.clone(), "context-mode_".len(), tool_name.len())
+            mut_canonical = shell_reader.pt_str_slice(tool_name.clone(), "context-mode_".len(), tool_name.len())
         } else if tool_name == "webfetch" {
             mut_canonical = "WebFetch".clone()
         } else if tool_name == "read" {
