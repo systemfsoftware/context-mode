@@ -32,7 +32,7 @@ MCP server process can both read and write it without stepping on each other (`0
 
 - **Journal rows** (`events` table): one row per tool call — session, tool, path, byte count, exit code.
   Used to rebuild state after a context compaction (`docs/algorithms.md` §3).
-- **Content rows**: chunked, FTS5-indexed text from tool output over `REPLACE_TRIGGER_BYTES`, searchable later by
+- **Content rows**: chunked, FTS5-indexed text from tool output over `SAVE_TRIGGER_BYTES` (4,096), searchable later by
   `ctx_search` (`docs/algorithms.md` §7).
 
 ## The three-step pattern on one tool call
@@ -47,8 +47,8 @@ MCP server process can both read and write it without stepping on each other (`0
    This is called Code Mode: the agent writes a script that prints only the answer, instead of reading the data
    ([tools.md](tools.md#ctx_execute)).
 3. **After the call** (`PostToolUse`): if the real output from a host tool (not `ctx_*`) is over
-   `REPLACE_TRIGGER_BYTES` (4,096), the hook chunks it, indexes it whole, and replaces what the agent sees with
-   the best-matching whole chunks (at most `REPLACE_RETURN_BYTES`, 1024) plus a line it can run to search for more.
+   `SAVE_TRIGGER_BYTES` (4,096), the hook chunks it and indexes it whole. Over `REPLACE_TRIGGER_BYTES` (8,192) it
+   also replaces what the agent sees with the best-matching whole chunks (at most `REPLACE_RETURN_BYTES`, 1024) plus a line it can run to search for more.
    Chunks are ranked by BM25 against the tool intent and the session's last user prompt. Nothing is cut and no
    regex filters the text (`docs/algorithms.md` §7). There are no size hints: a Bash call is not denied for a size
    guess, because the real size is known after the run (DECISIONS-r10).
