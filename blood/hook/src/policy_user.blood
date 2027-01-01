@@ -286,11 +286,11 @@ fn pu_parse_pattern(pattern: str) -> Option<PPattern> {
     if open_pos < 1 {
         return .None
     }
-    let glob = pt_str_slice(pattern, open_pos + 1, pattern.len() - 1)
+    let glob = shell_reader.pt_str_slice(pattern, open_pos + 1, pattern.len() - 1)
     if glob == "" {
         return .None
     }
-    .Some(PPattern { tool: pt_str_slice(pattern, 0, open_pos), glob })
+    .Some(PPattern { tool: shell_reader.pt_str_slice(pattern, 0, open_pos), glob })
 }
 
 fn pu_command_starts(glob: str, text: str) -> Vec<u8> {
@@ -313,13 +313,13 @@ fn pu_command_starts(glob: str, text: str) -> Vec<u8> {
         }
         k += 1
     }
-    let body = pt_str_slice(glob, 0, glob.len() - 2)
+    let body = shell_reader.pt_str_slice(glob, 0, glob.len() - 2)
     pu_match_starts(pu_tokenize(body, false), text, false, ends)
 }
 
 fn pu_literals_present(glob: str, text: str) -> bool {
     let body = if glob.ends_with(":*") {
-        pt_str_slice(glob, 0, glob.len() - 2)
+        shell_reader.pt_str_slice(glob, 0, glob.len() - 2)
     } else {
         glob.clone()
     }
@@ -411,17 +411,17 @@ fn pu_match_path(glob: str, abs_path: str, project_dir: Option<str>) -> bool nee
         if rel == "" || rel == ".." || rel.starts_with("../") || pt_is_abs(rel) {
             return false
         }
-        return pu_glob_match(pt_str_slice(glob, 2, glob.len()), pu_to_slash(rel), true)
+        return pu_glob_match(shell_reader.pt_str_slice(glob, 2, glob.len()), pu_to_slash(rel), true)
     }
     let target = pu_to_slash(abs_path)
     if glob.starts_with("//") {
-        let g = pu_to_slash(pt_str_slice(glob, 1, glob.len()))
+        let g = pu_to_slash(shell_reader.pt_str_slice(glob, 1, glob.len()))
         return pu_glob_match(g, target, true)
     }
     if glob.starts_with("~/") {
         match home_dir() {
             .Some(home) => {
-                let pat = std.text.concat(pu_to_slash(home), pt_str_slice(glob, 1, glob.len()))
+                let pat = std.text.concat(pu_to_slash(home), shell_reader.pt_str_slice(glob, 1, glob.len()))
                 return pu_glob_match(pat, target, true)
             },
             .None => return false,

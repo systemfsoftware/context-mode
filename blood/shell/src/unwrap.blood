@@ -1,4 +1,4 @@
-namespace context_mode_hook
+namespace shell_reader
 
 // Wrapper unwrapping: sudo/env/time/nice/timeout/command/xargs/rtk, shells -c, substitutions.
 // Port of src/core/policy/unwrap.ts.

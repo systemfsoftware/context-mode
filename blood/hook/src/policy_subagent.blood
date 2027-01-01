@@ -29,7 +29,7 @@ fn psa_unquote(s: str) -> str {
     if n > 1 {
         let first = s.byte(0)
         if (first == '"' || first == '\'') && s.byte(n - 1) == first {
-            return pt_str_slice(s, 1, n - 1)
+            return shell_reader.pt_str_slice(s, 1, n - 1)
         }
     }
     s.clone()
@@ -44,7 +44,7 @@ fn psa_read_list(body: Vec<str>, key: str) -> Option<Vec<str>> {
             i += 1
             continue
         }
-        let rest = pt_str_slice(line, prefix.len(), line.len())
+        let rest = shell_reader.pt_str_slice(line, prefix.len(), line.len())
         let value = rest.trim()
         let items: Vec<str> = []
         if value == "" {
@@ -54,7 +54,7 @@ fn psa_read_list(body: Vec<str>, key: str) -> Option<Vec<str>> {
                 if !t.starts_with("-") {
                     break
                 }
-                let tail = pt_str_slice(t, 1, t.len()).trim()
+                let tail = shell_reader.pt_str_slice(t, 1, t.len()).trim()
                 let item = psa_unquote(tail)
                 if item != "" {
                     items.push(item)
@@ -64,7 +64,7 @@ fn psa_read_list(body: Vec<str>, key: str) -> Option<Vec<str>> {
             return .Some(items)
         }
         let val2 = if value.starts_with("[") && value.ends_with("]") {
-            pt_str_slice(value, 1, value.len() - 1)
+            shell_reader.pt_str_slice(value, 1, value.len() - 1)
         } else {
             value.clone()
         }
@@ -85,7 +85,7 @@ fn psa_parse_frontmatter(text: str) -> Option<PAgentDef> {
     let lines: Vec<str> = []
     for l in raw_lines {
         if l.ends_with("\r") {
-            lines.push(pt_str_slice(l, 0, l.len() - 1))
+            lines.push(shell_reader.pt_str_slice(l, 0, l.len() - 1))
         } else {
             lines.push(l.clone())
         }
@@ -184,7 +184,7 @@ fn psa_installed_plugin_agent(claude_dir: str, plugin: str, agent: str) -> Optio
             .Some(v) => v,
             .None => key.len(),
         }
-        let key_plugin = pt_str_slice(key, 0, at)
+        let key_plugin = shell_reader.pt_str_slice(key, 0, at)
         if key_plugin != plugin {
             ki += 1
             continue
@@ -299,8 +299,8 @@ fn psa_plugin_agent(claude_dir: str, type: str) -> Option<PAgentDef> needs { std
         .Some(v) => v,
         .None => return .None,
     }
-    let plugin = pt_str_slice(type, 0, cut)
-    let agent = pt_str_slice(type, cut + 1, type.len())
+    let plugin = shell_reader.pt_str_slice(type, 0, cut)
+    let agent = shell_reader.pt_str_slice(type, cut + 1, type.len())
     if agent.contains(":") {
         return .None
     }
@@ -468,7 +468,7 @@ fn psa_gemini_valid(s: str) -> str {
 fn psa_norm(agent: str, raw: str) -> str {
     let p = pt_find_opt(raw, "(")
     let name_part = match p {
-        .Some(v) => pt_str_slice(raw, 0, v),
+        .Some(v) => shell_reader.pt_str_slice(raw, 0, v),
         .None => raw.clone(),
     }
     let name = name_part.trim()
@@ -484,7 +484,7 @@ fn psa_grants(entry: str, name: str) -> bool {
     }
     let wild = "__*"
     let end = if entry.ends_with(wild) { entry.len() - 3 } else { entry.len() }
-    let server = pt_str_slice(entry, 5, end)
+    let server = shell_reader.pt_str_slice(entry, 5, end)
     if server == "" || server.contains("*") || server.contains("__") {
         return false
     }
@@ -493,13 +493,13 @@ fn psa_grants(entry: str, name: str) -> bool {
 
 fn psa_denies(rule: str, name: str) -> bool {
     if rule.ends_with("*") {
-        return name.starts_with(pt_str_slice(rule, 0, rule.len() - 1))
+        return name.starts_with(shell_reader.pt_str_slice(rule, 0, rule.len() - 1))
     }
     if rule == name {
         return true
     }
     if rule.starts_with("mcp__") {
-        let server = pt_str_slice(rule, 5, rule.len())
+        let server = shell_reader.pt_str_slice(rule, 5, rule.len())
         if server != "" && !server.contains("__") {
             return name.starts_with(std.text.concat(rule.clone(), "__"))
         }
