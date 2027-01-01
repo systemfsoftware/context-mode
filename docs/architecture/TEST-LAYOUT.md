@@ -47,6 +47,7 @@ Status: accepted 2026-10-30, move done. Decision record: [ADR-0024](adr/0024-tes
 | prd10-hooks-runtime | PRD-v2 section 10, GP3, GP6, GP7 | `tests/prd10-hooks-runtime.test.mjs` | hook process: stdin, entry, dispatch, saving, errors, throttle | 280 | 23.0 |
 | prd10-hook-fuzz | PRD-v2 section 10 | `tests/prd10-hook-fuzz.test.mjs` | seeded hook fuzz on every host (the long pole; one file on purpose) | 22 | 51.1 |
 | hook-telemetry | D-HOOK-TELEMETRY-1 | `tests/hook-telemetry.test.mjs` | start and end line of every prompt hook and tool call | 5 | 4.0 |
+| hook-disk-wait | D-HOOK-NO-DISK-WAIT-1 | `tests/hook-disk-wait.test.mjs` | a hook leaves its rows in the WAL file, and none is lost | 1 | 4.0 |
 | retention-limits | D-RETENTION-LIMITS-1 | `tests/retention-limits.test.mjs` | saved text kept 30 days and 2 GiB a project, both settable | 14 | 1.4 |
 | 0009-compaction-memory | ADR-0009, PRD-v2 section 11, GP6 | `tests/0009-compaction-memory.test.mjs` | compaction, journal, resume, recall, search decision | 81 | 3.7 |
 | 0020-adapters | ADR-0020, PRD-v2 section 3 | `tests/0020-adapters.test.mjs` | agent adapters and the host table | 182 | 2.8 |

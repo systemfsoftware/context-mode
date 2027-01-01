@@ -44,6 +44,11 @@ int32_t cm_sqlite_close(uint64_t handle) {
     return sqlite3_close(cm_db(handle));
 }
 
+int32_t cm_sqlite_keep_wal_on_close(uint64_t handle) {
+    if (handle == 0) return SQLITE_MISUSE;
+    return sqlite3_db_config(cm_db(handle), SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, (int *)0);
+}
+
 int32_t cm_sqlite_busy_timeout(uint64_t handle, int32_t ms) {
     if (handle == 0) return SQLITE_MISUSE;
     return sqlite3_busy_timeout(cm_db(handle), ms);
