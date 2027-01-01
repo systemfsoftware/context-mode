@@ -166,7 +166,7 @@ createInterface({ input: process.stdin }).on("line", (l) => {
 });
 
 // Independent blocks (own temp dirs, no process-wide state). At most 2 blocks run at once, and the Copilot block runs its tests one after another:
-// its host stubs answer under the 10 s verify timeout of src/setup/engine.ts, and 7 blocks at once starved them on a loaded machine (D-TEST-LAYOUT-1).
+// its host stubs answer under the verify timeout of src/setup/engine.ts, and 7 blocks at once starved them on a loaded machine (D-TEST-LAYOUT-1).
 describe("ADR-0020 gates (concurrent blocks)", { concurrency: CONC === true ? 2 : 1 }, () => {
   describe("ADR-0020 Copilot CLI hooks enabled", { concurrency: 1 }, () => {
     // D-HF-COPILOT-ENABLED-1: Copilot CLI 1.0.105 does not run a hook whose key is in settings.json `disabledHooks`
