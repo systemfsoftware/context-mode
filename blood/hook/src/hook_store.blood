@@ -385,6 +385,9 @@ pub struct HookEvent {
     pub compact: bool
     pub prompt_env: bool
     pub prompt: Option<str>
+    /// The host's own session id, when the chat goes by another name.
+    pub host_session: str = ""
+    pub fresh: bool = false
 }
 
 fn hs_ev_precompact(agent: str, session_id: str, cwd: str, compact: bool, prompt: Option<str>, prompt_env: bool, turn: f64) -> HookEvent {
@@ -495,6 +498,7 @@ pub fn hook_decode_event(agent: str, root: std.json.Cursor) -> Option<HookEvent>
                 compact: ev.compact,
                 prompt_env: ev.prompt_env,
                 prompt: ev.prompt,
+                fresh: ev.fresh,
             })
         },
         .None => {}

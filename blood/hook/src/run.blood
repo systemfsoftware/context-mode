@@ -179,6 +179,9 @@ pub fn run_wrapper_main(argv: Vec<str>) -> Option<u8> needs {
     if command == "search" {
         return Option.Some(search_wrapper_main(argv.slice(1u64, argv.len())))
     }
+    if command == "report" {
+        return Option.Some(report_main(argv.slice(1u64, argv.len())))
+    }
     if command == "run" {
         return Option.Some(run_wrapper_main_inner(argv.slice(1u64, argv.len()), self_path))
     }

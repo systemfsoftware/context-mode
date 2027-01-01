@@ -162,6 +162,15 @@ pub struct SpDecoded {
     pub prompt_env: bool
     pub prompt: Option<str>
     pub turn: f64
+    /// The host starts with an empty conversation, so nothing saved earlier is in front of the model.
+    pub fresh: bool = false
+}
+
+fn sp_src_fresh(root: std.json.Cursor) -> bool {
+    match hs_field_str(root, "source") {
+        .Some(v) => v == "startup" || v == "clear",
+        .None => false,
+    }
 }
 
 fn sp_src_compact(root: std.json.Cursor) -> bool {
@@ -192,6 +201,7 @@ pub fn sp_decode(agent: str, root: std.json.Cursor) -> Option<SpDecoded> {
                 prompt_env: false,
                 prompt: .None,
                 turn: 0.0,
+                fresh: sp_src_fresh(root),
             })
         }
         if name == "UserPromptSubmit" {

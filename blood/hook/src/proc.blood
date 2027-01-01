@@ -55,7 +55,7 @@ fn split_env(line: str) -> Option<(str, str)> {
 
 fn is_stripped(key: str) -> bool {
     let name = ascii_upper(key)
-    if name == "NODE_OPTIONS" || name == "NODE_REPL_EXTERNAL_MODULE" || name == "NODE_V8_COVERAGE" || name == "BUN_OPTIONS" || name == "DENO_OPTIONS" {
+    if name == "NODE_OPTIONS" || name == "NODE_REPL_EXTERNAL_MODULE" || name == "NODE_V8_COVERAGE" || name == "BUN_OPTIONS" || name == "DENO_OPTIONS" || name == CHAT_ID_ENV {
         return true
     }
     name.starts_with("NODE_") && name.ends_with("_OPTIONS")
@@ -76,7 +76,7 @@ fn set_env_line(mut lines: Vec<str>, key: str, value: str) {
     lines.push("${key}=${value}")
 }
 
-/// Parent environment as `NAME=value` lines with the preload variables removed and
+/// Parent environment as `NAME=value` lines with the preload variables and the chat's name removed and
 /// `PYTHONUTF8=1` added when absent, then `extra` (also `NAME=value` lines) applied last.
 pub fn build_child_env(parent: Vec<std.bytes.Bytes>, extra: Vec<str>) -> Vec<str> {
     let lines = Vec.new<str>()
