@@ -162,7 +162,7 @@ const historyLine = (id, input, more = {}) =>
   JSON.stringify({ type: "assistant", isSidechain: false, message: { id, model: "claude-x", usage: { input_tokens: 1, cache_read_input_tokens: input - 1, cache_creation_input_tokens: 0 } }, ...more });
 const report = (...args) => spawnSync(HOOK_BINARY, ["report", ...args], { encoding: "utf8" });
 
-test("[M7] GP10/report-one-chat: calls, summaries, results and message blocks, with no message text", (t) => {
+test("[M5] GP10/report-one-chat: calls, summaries, results and message blocks, with no message text", (t) => {
   const { home } = fixture(t);
   const file = path.join(home, "chat.jsonl");
   const secret = "zanzibar-quokka";
@@ -203,7 +203,7 @@ test("[M7] GP10/report-one-chat: calls, summaries, results and message blocks, w
   assert.ok(!(json.stdout + text.stdout).includes(secret), "the report never holds message text");
 });
 
-test("[M7] GP10/report-runs: the middle run is scored, a run without a call is named as broken, a missing file fails", (t) => {
+test("[M5] GP10/report-runs: the middle run is scored, a run without a call is named as broken, a missing file fails", (t) => {
   const { home } = fixture(t);
   const write = (name, lines) => {
     writeFileSync(path.join(home, name), lines.join("\n"));
@@ -215,6 +215,8 @@ test("[M7] GP10/report-runs: the middle run is scored, a run without a call is n
   const out = JSON.parse(r.stdout);
   assert.deepEqual(out.runs, { scored: 3, broken: 1, medianInputTokens: 300, lowestInputTokens: 100, highestInputTokens: 900 });
   assert.deepEqual(out.chats.map((c) => c.broken), [false, false, false, true]);
+  const many = write("many.jsonl", [historyLine("m", 5), JSON.stringify({ type: "user", isSidechain: false, message: { content: Array.from({ length: 15 }, (_, i) => `[BLOCK ${i}]\n`).join("") } })]);
+  assert.match(report(many).stdout, /and 3 smaller ones; --json lists them all\n$/);
   const missing = report(path.join(home, "none.jsonl"));
   assert.deepEqual([missing.status, missing.stdout], [1, ""]);
   assert.match(missing.stderr, /cannot read .*none\.jsonl/);
