@@ -44,7 +44,9 @@ function overheadBudgetMs(env: SetupContext["env"]): number {
 const HOOK_SAMPLES = 9;
 const HOOK_ROUNDS = 5; // noise only adds time: a real overhead over budget fails every round
 const P95 = 0.95;
-const VERIFY_TIMEOUT_MS = 10_000;
+// The longest wait for an answer, never a speed check: a busy machine starts a host or the server late, and a short limit
+// then rolls back a good install. A check that gets its answer never waits this long.
+const VERIFY_TIMEOUT_MS = 30_000;
 const INSTALL_TIMEOUT_MS = 120_000; // D-SETUP-SLOW-1: a first run of an agent CLI can unpack its own package before `mcp add` answers
 const MANIFEST = SETUP_MANIFEST_FILE;
 const MANIFEST_DONE = "manifest.removed.json";
