@@ -45,7 +45,7 @@ Context Mode keeps large tool output out of an AI coding agent's context window:
 
 - **Every tool call waits for this program.** A `PreToolUse` deny takes 1.3 ms median, 2.1 ms at the slowest tenth, through `release-out/hook` ([Measured](#measured)).
 - **The binary is the MCP server.** `release-out/hook server` speaks MCP on stdio; warm round trips take 2.3 ms median (6.3 ms slowest tenth) for `ctx_index` and 3.1 ms median (4.1 ms slowest tenth) for `ctx_search`, over 25 runs.
-- **Big output gets small.** A `Read` over 16,384 B is denied, and `ctx_execute` on `seq 1 20000` returns 2,477 B of 108,894 B; tool output over 4,096 B is indexed whole and only matching chunks come back.
+- **Big output gets small.** A `Read` over 16,384 B is denied, and `ctx_execute` on `seq 1 20000` returns 2,477 B of 108,894 B; tool output over 8,192 B is indexed whole and only matching chunks come back.
 
 ## From source
 
@@ -125,7 +125,7 @@ Nine MCP tools, in fixed order. Inputs, defaults and byte caps: [docs/tools.md](
 
 1. `PreToolUse` checks the user's deny list, WebFetch, curl and wget, HTTP and build commands, then a full-file `Read` over 16,384 B or a shell dump such as `cat`. A match is denied with the exact `ctx_*` call to use instead.
 2. `ctx_execute` writes the script to a temp folder and runs it in the project folder; only what it prints comes back, up to 16,384 B.
-3. Output over 4,096 B is chunked and indexed in SQLite FTS5, with a Porter-stemmed table for words and a trigram table for paths and partial words. The agent gets the best-matching chunks and a `ctx_search` line for the rest.
+3. Output over 8,192 B is chunked and indexed in SQLite FTS5, with a Porter-stemmed table for words and a trigram table for paths and partial words; `ctx_index` chunks are at most 4,096 B. The agent gets the best-matching chunks and a `ctx_search` line for the rest.
 4. After a compaction, a state block of at most 2,048 B comes from the session journal; long lines become `ctx_resume(seq)` pointers that return the whole row.
 
 Limits, defaults and the source of every step: [docs/how-it-works.md](docs/how-it-works.md). Algorithms: [docs/algorithms.md](docs/algorithms.md).
