@@ -631,7 +631,7 @@ pub fn pt_is_own_file(agent: str, cwd: str, p: str) -> bool needs { std.sys.Env,
     }
     let dirs = own_dirs(agent)
     let abs = pt_path_resolve(cwd, p)
-    if !pt_has_parent_step(cwd, p) && pt_is_lexically_inside_any(dirs.clone(), abs) {
+    if !pt_has_parent_step(cwd, p) && (is_flag_skill_file(agent, abs) || pt_is_lexically_inside_any(dirs.clone(), abs)) {
         return true
     }
     pt_is_inside_any(dirs, abs)

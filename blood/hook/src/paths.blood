@@ -247,6 +247,29 @@ pub fn own_dirs(agent: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
     out
 }
 
+/// D-OWN-SKILL-ROOT-1: Claude Code also loads skills from `--add-dir <d>/.claude/skills/<name>/` and
+/// `--plugin-dir <p>/skills/<name>/`, and no hook field or environment value carries those roots. They are
+/// recognised by their layout: a `skills` folder whose parent is `.claude` or holds `.claude-plugin/plugin.json`.
+/// `abs` is the resolved path of a path with no ".." step.
+pub fn is_flag_skill_file(agent: str, abs: str) -> bool needs { std.sys.Fs } {
+    if agent != "claude-code" {
+        return false
+    }
+    let parts = abs.split("/")
+    let root = ""
+    let i: u64 = 1u64
+    while i + 2u64 < parts.len() {
+        if parts[i] == "skills" {
+            if parts[i - 1u64] == ".claude" || is_file("${root}/.claude-plugin/plugin.json") {
+                return true
+            }
+        }
+        root = "${root}/${parts[i]}"
+        i += 1u64
+    }
+    false
+}
+
 /// True when p (relative to cwd) is a markdown file inside an agent's own instruction or skill dirs.
 pub fn is_own_file(agent: str, cwd: str, p: str) -> bool needs { std.sys.Env, std.sys.Fs } {
     if !file_ext_is(p, "md") {
@@ -258,7 +281,7 @@ pub fn is_own_file(agent: str, cwd: str, p: str) -> bool needs { std.sys.Env, st
         .None => return false,
     }
     if !has_parent_step(cwd, p) {
-        if is_lexically_inside_any(dirs, abs) {
+        if is_flag_skill_file(agent, abs) || is_lexically_inside_any(dirs, abs) {
             return true
         }
     }

@@ -524,5 +524,50 @@ describe("PRD-v2 section 10: seeded hook fuzz on every host", () => {
     });
   }
 
-  void writeFileSync;
+  // D-OWN-SKILL-ROOT-1: Claude Code loads skills from `--add-dir` and `--plugin-dir` roots, and no hook field names them.
+  test("D-OWN-SKILL-ROOT-1: a skill file under an added or plugin dir is read whole; data and other Markdown are not", () => {
+    const base = join(root, "skill-roots");
+    const big = "a line of skill text\n".repeat(1500);
+    const put = (...parts) => {
+      const file = join(base, ...parts);
+      mkdirSync(join(file, ".."), { recursive: true });
+      writeFileSync(file, big);
+      return file;
+    };
+    const plugin = put("plugin", "skills", "y", "SKILL.md");
+    put("plugin", ".claude-plugin", "plugin.json");
+    put("added", ".claude", "skills", "sub", "x.md");
+    mkdirSync(join(base, "added", ".claude", "skills", "linked"));
+    const home = join(base, "home");
+    mkdirSync(home);
+    const cases = [
+      ["claude-code", put("added", ".claude", "skills", "x", "references", "a.md"), true],
+      ["claude-code", plugin, true],
+      ["claude-code", put("plain", "skills", "z", "SKILL.md"), false],
+      ["claude-code", put("added", ".claude", "skills", "x", "state.json"), false],
+      ["claude-code", put("added", ".claude", "skills", "loose.md"), false],
+      ["claude-code", base + "/added/.claude/skills/linked/../sub/x.md", false],
+      ["codex", plugin, false],
+    ];
+    const answer = (agent, event, file) => {
+      const r = spawnSync(bundle, ["--agent", agent], {
+        encoding: "utf8",
+        env: { PATH: process.env.PATH, HOME: home },
+        input: JSON.stringify({
+          session_id: "skill-roots", cwd: repoDir, hook_event_name: event, tool_name: "Read", tool_use_id: "t1",
+          tool_input: { file_path: file },
+          tool_response: { type: "text", file: { filePath: file, content: big, numLines: 1500, startLine: 1, totalLines: 1500 } },
+        }),
+      });
+      assert.equal(r.status, 0, r.stderr);
+      return r.stdout.trim();
+    };
+    for (const [agent, file, whole] of cases) {
+      assert.equal(answer(agent, "PreToolUse", file).includes('"permissionDecision":"deny"'), !whole, `${agent} PreToolUse ${file}`);
+      if (agent === "claude-code") {
+        assert.equal(answer(agent, "PostToolUse", file).includes("updatedToolOutput"), !whole, `${agent} PostToolUse ${file}`);
+      }
+    }
+  });
+
 });
