@@ -1,0 +1,43 @@
+# Mergify: policy lives in systemfsoftware/.github (.mergify.yml). This file holds this repo's queues and CI checks.
+extends: .github
+queue_rules:
+  # Checked on the PR itself before it enters the queue.
+  - name: subtree
+    merge_method: merge
+    queue_conditions:
+      # Org convention (systemfsoftware/.github README, "Subtree PRs"): one commit
+      # carries both trailers, and the PR history is not linear.
+      - or:
+          - check-success = harness / review-gate
+          - approved-reviews-by = ryanleecode
+      - 'commits[*].commit_message ~= (?ms)\A(?=.*^git-subtree-dir: \S+$)(?=.*^git-subtree-split: [0-9a-f]{40}$)'
+      - -linear-history
+    # Checked on Mergify's queue draft PR (mergify/merge-queue/*), the only place ci.yml runs.
+    merge_conditions: &linux_checks
+      - check-success = ci (ubuntu-latest, node 24.15.0)
+      - check-success = ci (ubuntu-latest, node 26)
+      - check-success = setup e2e (ubuntu-latest)
+      - check-success = windows hosts (ubuntu-latest)
+
+  - name: default
+    # Checked on the PR itself before it enters the queue.
+    queue_conditions:
+      # Subtree PRs merge via the subtree queue above; a subtree
+      # claim without trailers matches no queue and cannot merge at all. The claim is
+      # the org definition (systemfsoftware/.github README, "Subtree PRs").
+      - or:
+          - check-success = harness / review-gate
+          - approved-reviews-by = ryanleecode
+      - "-commits[*].commit_message ~= (?m)^git-subtree-dir: \\S+$"
+      - not:
+          and:
+            - 'title ~= (?i)(?<![\w.-])(add|pull|update|sync|vendor|vendored|vendoring|refresh|import|bump|upgrade)(?!\.?[\w-])'
+            - 'title ~= (?i)(?<![\w.-])subtrees?(?!\.?[\w-])'
+            - or:
+                - "added-files ~= ^(vendor|vendored|third[_-]party|external|repos|subtrees?)/"
+                - "modified-files ~= ^(vendor|vendored|third[_-]party|external|repos|subtrees?)/"
+      # This repo's subtree prefix: hand edits without trailers cannot merge.
+      - -added-files ~= ^repos/constitution/
+      - -modified-files ~= ^repos/constitution/
+      - -removed-files ~= ^repos/constitution/
+    merge_conditions: *linux_checks

@@ -140,7 +140,7 @@ const ALLOWED_FILES = [
   "docs/how-it-works.md", "docs/tools.md", "docs/algorithms.md", "docs/performance.md", "docs/UPSTREAM-CREDITS.md", "docs/measurements.md",
   // Root files.
   "README.md", "CONTRIBUTING.md", "LICENSE", "package.json", "tsconfig.json", ".gitignore", ".gitattributes",
-  ".fdignore", ".rgignore", "flake.nix", "flake.lock",
+  ".fdignore", ".rgignore", "flake.nix", "flake.lock", ".mergify.yml",
   ROOT_AGENTS_FILE, "CODING_STANDARDS.md", "REVIEW.md",
   ...MAIN_TREE_FILES,
 ];

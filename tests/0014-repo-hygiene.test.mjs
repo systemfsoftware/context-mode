@@ -747,12 +747,26 @@ describe("ADR-0013 repo: scheduled workflows", () => {
     assert.ok(!y.includes("npm publish"));
   });
 
-  test("ci.yml: push branches include v2-design and impl/**, no pull_request (ADR-0014 5)", () => {
-    const y = read(".github/workflows/ci.yml");
-    const l = lines(y);
-    const b = l.find((x) => x.startsWith("branches: ["));
-    assert.ok(b && b.includes("v2-design") && b.includes('"impl/**"'), b);
+  // D-MERGE-QUEUE-1: a job the queue waits for and ci.yml never reports holds every pull request; a Linux job it does not
+  // wait for lets a broken change in.
+  test("the merge queue runs ci.yml on its draft branch, and both queues wait for exactly its Linux jobs", () => {
+    const ci = read(".github/workflows/ci.yml");
+    const l = lines(ci);
+    assert.deepEqual(l.filter((x) => x.startsWith("branches: [")), ['branches: ["mergify/merge-queue/**"]']);
     assert.ok(!l.some((x) => x.startsWith("pull_request")));
+    const linuxJobs = ci.split("\n    name: ").slice(1).flatMap((job) => {
+      const name = job.slice(0, job.indexOf("\n"));
+      const node = job.split("\n").map((x) => x.trim()).find((x) => x.startsWith("node: ["));
+      assert.ok(job.includes("os: [macos-latest, ubuntu-latest]"), name);
+      const linux = name.replace("${{ matrix.os }}", "ubuntu-latest");
+      return name.includes("matrix.node") ? JSON.parse(node.slice("node: ".length)).map((v) => linux.replace("${{ matrix.node }}", v)) : [linux];
+    });
+    assert.ok(linuxJobs.length >= 4, String(linuxJobs));
+    const queues = read(".mergify.yml").split("\n  - name: ").slice(1);
+    assert.deepEqual(queues.map((q) => q.split("\n")[0]), ["subtree", "default"]);
+    const after = (q) => q.slice(q.indexOf("\n    merge_conditions:")).trim();
+    assert.equal(after(queues[0]), ["merge_conditions: &linux_checks", ...linuxJobs.map((j) => "      - check-success = " + j)].join("\n"));
+    assert.equal(after(queues[1]), "merge_conditions: *linux_checks");
   });
 
   test("ci.yml: windows-only T-F5 step runs the check (DECISIONS-r9 F5)", () => {
