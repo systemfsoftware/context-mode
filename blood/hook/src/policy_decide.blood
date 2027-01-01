@@ -591,7 +591,7 @@ pub fn pd_is_subagent_call(agent_id: Option<str>) -> bool {
 }
 
 fn pd_big_deny(agent: str, cwd: str, p: str, size: u64, project: PProject) -> Option<PDecision> needs { std.sys.Env, std.sys.Fs } {
-    if size <= PT_OUTPUT_CAP || pt_is_own_file(agent, cwd, p) {
+    if size <= PT_OUTPUT_CAP || is_own_file(agent, cwd, p) {
         return .None
     }
     let abs = pt_path_resolve(cwd, p)
