@@ -9,6 +9,8 @@ buildNpmPackage {
   nodejs = nodejs_24;
 
   # npm is dev-only here and the repository commits no package-lock.json, so the build brings its own.
+  # When package.json's dependencies change: `npm install --package-lock-only --ignore-scripts`, move the result to
+  # nix/npm-deps-lock.json, then set npmDepsHash to the output of `prefetch-npm-deps nix/npm-deps-lock.json`.
   postPatch = ''
     cp ${./npm-deps-lock.json} package-lock.json
   '';

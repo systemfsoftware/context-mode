@@ -98,6 +98,7 @@ jobs:
           NIX_CACHE_R2_ENDPOINT: ${{ secrets.NIX_CACHE_R2_ENDPOINT }}
         run: |
           set -euo pipefail
+          trap 'rm -f "$RUNNER_TEMP/signing-key"' EXIT
           echo "::add-mask::${NIX_CACHE_R2_ENDPOINT#https://}"
           mapfile -t outs < "$RUNNER_TEMP/out-paths"
           if [ "${#outs[@]}" -eq 0 ]; then
@@ -118,6 +119,7 @@ jobs:
           EOF
           failed=0
           if nix copy --to "s3://systemfsoftware-nix-cache?endpoint=${NIX_CACHE_R2_ENDPOINT#https://}&region=auto&scheme=https&compression=zstd&multipart-upload=true&secret-key=${RUNNER_TEMP}/signing-key" "${outs[@]}" 2> "$RUNNER_TEMP/copy.err"; then
+            rm -f "$RUNNER_TEMP/signing-key"
             export NIX_CACHE_URL MISSES="$RUNNER_TEMP/cache-misses"
             : > "$MISSES"
             nix-store --query --requisites "${outs[@]}" > "$RUNNER_TEMP/pushed-paths"
