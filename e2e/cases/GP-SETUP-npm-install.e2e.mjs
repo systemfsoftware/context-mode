@@ -7,7 +7,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -179,7 +179,8 @@ test("[M6] GP-SETUP/npm-pack-install-setup-twice-remove: the packed npm bin sets
   // D4: the v1 hook command became the absolute form; no v1 command remains.
   const codexHooks = readFileSync(path.join(home, ".codex", "hooks.json"), "utf8");
   assert.ok(!codexHooks.includes("context-mode hook"), "codex v1 hook form rewritten");
-  const hookPath = JSON.stringify(path.join(pkgDir, "hook"));
+  // The binary reports its real path; on macOS the temp folder is a link (/tmp to /private/tmp).
+  const hookPath = JSON.stringify(realpathSync(path.join(pkgDir, "hook")));
   const hookCommands = [];
   const collect = (v) => { if (typeof v === "string") { if (v.includes(" --agent ")) hookCommands.push(v); } else if (Array.isArray(v)) v.forEach(collect); else if (v && typeof v === "object") Object.values(v).forEach(collect); };
   collect(JSON.parse(codexHooks));
