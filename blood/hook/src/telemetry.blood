@@ -1,0 +1,102 @@
+namespace context_mode_hook
+
+// One JSON line per start and per end, appended to a file in the user's own runtime directory. Something else on the
+// machine may read and remove that file; when nothing does, the size limit stops it growing. Nothing leaves the
+// machine from here, no line holds prompt, command or project text, and a failed write never changes an answer.
+//   prompt hooks:  {"k":"S"} then {"k":"E"}    an S with no E is a hook the host killed
+//   tool calls:    {"k":"TS"} then {"k":"TE"}  paired by id; the same start and end, for a server that runs long
+
+pub const TELEMETRY_ENV: str = "CONTEXT_MODE_TELEMETRY"
+pub const TELEMETRY_FILE: str = "context-mode-telemetry.ndjson"
+const TELEMETRY_MAX_BYTES: u64 = 16777216u64
+
+fn telemetry_path() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(TELEMETRY_ENV) {
+        .Some(v) => if v == "0" { return .None },
+        .None => {},
+    }
+    match env_nonempty("XDG_RUNTIME_DIR") {
+        .Some(dir) => if std.path.is_abs(dir) { .Some(std.path.join(dir, TELEMETRY_FILE)) } else { .None },
+        .None => .None,
+    }
+}
+
+fn telemetry_append(line: str) needs { std.sys.Env, std.sys.Fs } {
+    let file = match telemetry_path() {
+        .Some(p) => p,
+        .None => return,
+    }
+    let st: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file))
+    match st {
+        .Ok(s) => if s.len >= TELEMETRY_MAX_BYTES { return },
+        .Err(_) => {},
+    }
+    let _ = try {
+        let fd: std.os.Fd = std.sys.Fs.open(file, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, "${line}\n")?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+fn telemetry_now_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000i64
+}
+
+/// The running program's own path. Under Nix this is the store path, so it names the exact build.
+fn telemetry_exe() -> str needs { std.sys.Process } {
+    let r: Result<str, std.sys.IoError> = try std.sys.Process.self_path()
+    r.ok() ?? ""
+}
+
+/// The failure class in a hook's stderr text: "store failed" from "hooks: store failed: <message>", or "other" when
+/// the text names no class. Empty means ok.
+pub fn telemetry_error_class(stderr: str) -> str {
+    let prefix = "hooks: "
+    if !stderr.starts_with(prefix) {
+        return ""
+    }
+    let i = prefix.len()
+    let start = i
+    while i < stderr.len() && stderr.byte(i) != ':' {
+        i = i + 1u64
+    }
+    if i == stderr.len() { "other" } else { stderr[start..i].clone() }
+}
+
+pub struct HookRun {
+    pub id: str
+    pub start_ms: i64
+}
+
+pub fn telemetry_hook_start(agent: str) -> HookRun needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let now = telemetry_now_ms()
+    let pid = std.sys.Process.pid()
+    let id = "$pid-${std.time.wall_ns()}"
+    telemetry_append("{\"k\":\"S\",\"id\":\"$id\",\"pid\":$pid,\"ts\":$now,\"agent\":${std.json.encode<str>(agent)},\"exe\":${std.json.encode<str>(telemetry_exe())}}")
+    HookRun { id, start_ms: now }
+}
+
+pub fn telemetry_hook_end(run: HookRun, agent: str, stderr: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let now = telemetry_now_ms()
+    let total = now - run.start_ms
+    let error = telemetry_error_class(stderr)
+    let status = if error == "" { "ok" } else { "error" }
+    telemetry_append("{\"k\":\"E\",\"id\":\"${run.id}\",\"ts\":$now,\"total_ms\":$total,\"status\":\"$status\",\"error\":${std.json.encode<str>(error)},\"agent\":${std.json.encode<str>(agent)},\"exe\":${std.json.encode<str>(telemetry_exe())}}")
+}
+
+/// The id is the server's process and the host's own request id, so the start and the end need no shared state.
+fn telemetry_tool_id(host_id_raw: str) -> str needs { std.sys.Process } {
+    let pid = std.sys.Process.pid()
+    std.json.encode<str>("$pid-$host_id_raw")
+}
+
+pub fn telemetry_tool_start(host_id_raw: str, tool: str, agent: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    telemetry_append("{\"k\":\"TS\",\"id\":${telemetry_tool_id(host_id_raw)},\"ts\":${telemetry_now_ms()},\"tool\":${std.json.encode<str>(tool)},\"agent\":${std.json.encode<str>(agent)},\"exe\":${std.json.encode<str>(telemetry_exe())}}")
+}
+
+/// `status` is ok, error (the tool answered with a failure) or rejected (the call was refused before a tool ran).
+pub fn telemetry_tool_end(host_id_raw: str, status: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    telemetry_append("{\"k\":\"TE\",\"id\":${telemetry_tool_id(host_id_raw)},\"ts\":${telemetry_now_ms()},\"status\":\"$status\"}")
+}
