@@ -3,7 +3,7 @@
 //   cd bench && node run.mjs                 all scenarios, 3 runs each
 //   node run.mjs a-sandbox                   one group (folder name) or one scenario id (prefix match)
 //   node run.mjs --runs 5                    n runs per scenario (the median, min, max and sigma are over these)
-//   node run.mjs --bundle <dir>              built bundle dir (default ../release-out; built if missing)
+//   node run.mjs --bundle <dir>              built bundle dir (default release-out of the repository; built if missing)
 //   node run.mjs --no-write                  print the tables, write nothing
 //   node run.mjs --pages                     rebuild the group READMEs from the newest results file and its -replies.json
 //   node run.mjs --save-replies <id...>      run cases once, store their reply text in the newest -replies.json, then rebuild pages
@@ -20,7 +20,7 @@ import { groupPage } from "./suite/pages.mjs";
 const argv = process.argv.slice(2);
 const opt = (name, d) => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : d; };
 const RUNS = Number(opt("--runs", "3"));
-const BUNDLE = path.resolve(BENCH, opt("--bundle", "../release-out"));
+const BUNDLE = path.resolve(opt("--bundle", path.join(REPO, "release-out")));
 const WRITE = !argv.includes("--no-write");
 const skip = new Set(["--runs", "--bundle"].flatMap((f) => (argv.includes(f) ? [argv[argv.indexOf(f) + 1]] : [])));
 const filters = argv.filter((a) => !a.startsWith("--") && !skip.has(a));
@@ -43,7 +43,7 @@ function writePages(file) {
 }
 if (PAGES) { writePages(newestResults()); process.exit(0); }
 
-if (!existsSync(path.join(BUNDLE, "server.mjs"))) {
+if (!existsSync(path.join(BUNDLE, "hook"))) {
   execFileSync(process.execPath, [path.join(REPO, "build", "build.mjs"), "--out", BUNDLE], { cwd: REPO, stdio: "inherit" });
 }
 const git = (...a) => { try { return execFileSync("git", a, { cwd: REPO, encoding: "utf8" }).trim(); } catch { return null; } };
