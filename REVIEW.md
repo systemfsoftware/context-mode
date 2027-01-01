@@ -1,8 +1,10 @@
 # Review policy
 
+@repos/constitution/CODING_STANDARDS.md
+@repos/constitution/REVIEW.md
 @CODING_STANDARDS.md
 
-This file holds how review works in this repository.
+This file holds how review works in this repository. Where it and the shared rules disagree, this file decides.
 
 ## What blocks a merge
 
