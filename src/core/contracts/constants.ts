@@ -173,8 +173,7 @@ export const MS_PER_DAY = 86400000; // DEVIATIONS D-M1-3: day-to-ms factor for t
 export const PROJECT_KEY_HEX_LEN = 16; // impl/00 A5: first 16 hex chars of sha256(git common dir realpath)
 export const SCHEMA_VERSION = 9; // ADR-0002 decision 2: PRAGMA user_version; 2 = cost dedup index (D-M5-arch-2); 3 = chunks title + porter (D-SEARCH-3); 4 = trigram table + vocab (D-SEARCH-4); 5 = line_units (r3-ledger); 6 = path labels with forward slashes (D-PATH-LABEL-1); 7 = per-source line unit rowid span (D-1401-UNITS-SPAN-1); 8 = events.subagent (D-1437-STATS-ROW-1); 9 = events.call_id (D-1440-CC-SUBAGENT-1)
 export const RETENTION_IDLE_DAYS = 30; // impl/02 A-S1: row-level, age since last access
-export const RETENTION_SIZE_CAP_BYTES = 524288000; // impl/02 A-S2 (Q7b): 500 MB per project
-export const PROJECT_DEAD_IDLE_DAYS = 14; // DECISIONS-r9 V22 (#1024): project-level sweep, dead owner
+export const RETENTION_SIZE_CAP_BYTES = 2147483648; // impl/02 A-S2 (Q7b): 2 GiB per project
 export const PROJECTS_DIR_NAME = "projects"; // PRD §4: <DATA_ROOT>/projects/<projectKey>/
 export const DB_FILE_NAME = "context.db"; // PRD §4: one SQLite file per project
 export const OWNERS_DIR_NAME = "owners"; // impl/02 §7, DEVIATIONS D-M1-T6-1: <projectDir>/owners/<serverId>.pid

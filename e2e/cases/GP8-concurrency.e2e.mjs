@@ -87,7 +87,7 @@ test("[M1] GP8/four-writers-one-db: 0 busy errors reach the tool result, integri
   checkGolden("GP8", "four-writers-one-db", normalize({ resultsCount: results.length, busyErrors: busyErrors.length, texts, integrity, eventRows: events.length }));
 });
 
-test("[M1] GP8/cleanup-live-owner-kept (V22): a live owner PID + last access > 14 days is not deleted", async (t) => {
+test("[M1] GP8/cleanup-live-owner-kept (V22): a live owner PID + last access > 30 days is not deleted", async (t) => {
   const f = fixture(t);
   // Server A owns project P and stays open (live owner).
   const owner = f.spawnOne();
@@ -95,8 +95,8 @@ test("[M1] GP8/cleanup-live-owner-kept (V22): a live owner PID + last access > 1
   await owner.request("tools/call", { name: "ctx_stats", arguments: {} });
   const dbPath = onlyProjectDb(f.projectsDir);
   const projectDir = path.dirname(dbPath);
-  // Age every row of P past PROJECT_DEAD_IDLE_DAYS (14 d): 15 days in ms, e2e literal (D-M0-4).
-  const old = Date.now() - 15 * 86_400_000;
+  // Age every row of P past the retention limit (30 d): 31 days in ms, e2e literal (D-M0-4).
+  const old = Date.now() - 31 * 86_400_000;
   const w = new DatabaseSync(dbPath, { timeout: 5000 });
   try {
     w.prepare("UPDATE events SET created_at = ?, accessed_at = ?").run(old, old);
@@ -117,7 +117,7 @@ test("[M1] GP8/cleanup-live-owner-kept (V22): a live owner PID + last access > 1
   checkGolden("GP8", "cleanup-live-owner-kept", normalize({ liveOwnerProjectKept: kept, projectCount: readdirSync(f.projectsDir).length }));
 });
 
-test("[M1] GP8/cleanup-dead-owner-old-deleted (V22): a dead PID + last access older than 14 days is deleted", async (t) => {
+test("[M1] GP8/cleanup-dead-owner-old-deleted (V22): a dead PID + last access older than 30 days is deleted", async (t) => {
   const f = fixture(t);
   // A stale, owner-less project dir (empty DB = last access 0), then a fresh server for a
   // DIFFERENT project; its first resolution runs the sweep (D-M1-11).

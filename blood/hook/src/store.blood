@@ -56,7 +56,7 @@ const SQLITE_ROW: i32 = 100i32
 const SQLITE_DONE: i32 = 101i32
 const MS_PER_DAY: i64 = 86_400_000i64
 const RETENTION_IDLE_DAYS: i64 = 30i64
-const RETENTION_SIZE_CAP_MIB: i64 = 2048i64
+const RETENTION_SIZE_CAP_BYTES: i64 = 2147483648i64
 
 const PRAGMAS: str = r#"PRAGMA busy_timeout = 5000;
 PRAGMA journal_mode = WAL;
@@ -1355,7 +1355,7 @@ fn retention_idle_ms() -> i64 needs { std.sys.Env } {
 
 /// Saved bytes one project may hold before its least recently used sources are deleted.
 fn retention_size_cap() -> i64 needs { std.sys.Env } {
-    retention_limit(std.sys.Env.var("CONTEXT_MODE_RETENTION_MAX_MIB"), RETENTION_SIZE_CAP_MIB) * 1_048_576i64
+    retention_limit(std.sys.Env.var("CONTEXT_MODE_RETENTION_MAX_MIB"), RETENTION_SIZE_CAP_BYTES / 1_048_576i64) * 1_048_576i64
 }
 
 fn cleanup_project_tx(db: u64, config_dir: str, project_key: str, now_ms: i64, idle_ms: i64, size_cap: i64) -> Result<i64, StoreError> needs { Sqlite, std.sys.Fs, ShimSafe } {

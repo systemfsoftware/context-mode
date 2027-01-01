@@ -27,12 +27,12 @@ import { dumpDb } from "../harness/db-dump.mjs";
 // (tests/store/fts.test.mjs). Black-box only: calls release-out/server.mjs over MCP, no src/
 // import, per docs/architecture/modules/14-tests.md §4/§5 and docs/architecture/modules/05-tools-index.md.
 // Constants cited below (MAX_CHUNK_BYTES=4096, SNIPPET_MAX_BYTES=800, OUTPUT_CAP=16384,
-// RETENTION_SIZE_CAP_BYTES=524288000) are src/core/contracts/constants.ts values repeated as
+// BATCH_RETENTION_BUDGET=524288000) are src/core/contracts/constants.ts and blood/hook/src/batch.blood values repeated as
 // literals here, per the e2e/ never-imports-src/ rule (same pattern as D-M0-4's CLOSE_TIMEOUT_MS).
 const MAX_CHUNK_BYTES = 4096;
 const SNIPPET_MAX_BYTES = 800;
 const OUTPUT_CAP = 16384;
-const RETENTION_SIZE_CAP_BYTES = 524288000;
+const BATCH_RETENTION_BUDGET = 524288000;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
@@ -176,7 +176,7 @@ test("[M2] GP5/batch-execute-dedup-section", async () => {
   golden("batch-execute-dedup-section", reply);
 });
 
-// D-M2-R4-1: one batch call ingests up to RETENTION_SIZE_CAP_BYTES (the real per-project cap);
+// D-M2-R4-1: one batch call ingests up to BATCH_RETENTION_BUDGET (the real per-project cap);
 // no test-only budget knob exists through MCP, so this case runs at the real 500 MB scale (slow:
 // generating and ingesting 500 MB can take minutes). DEVIATIONS M2-C1 (commit body): at this
 // scale the EXEC_TIMEOUT_MS deadline (600 s, shared by exec + index) may end the ingest before the
@@ -187,7 +187,7 @@ test("[M2] GP5/batch-index-byte-budget", { timeout: 580_000 }, async () => {
   // fs.writeSync(1, ...) (not process.stdout.write, which buffers and can outrun the pipe at this
   // scale) so the whole 500 MB+ writes in well under a second, leaving the EXEC_TIMEOUT_MS budget
   // for indexing rather than for generating the fixture.
-  const cmd = `node -e "const B=Buffer.from(('row needle '+'x'.repeat(40)+String.fromCharCode(10)).repeat(20000));const fs=require('fs');const need=Math.ceil((${RETENTION_SIZE_CAP_BYTES}+2000000)/B.length);for(let n=0;n<need;n++)fs.writeSync(1,B)"`;
+  const cmd = `node -e "const B=Buffer.from(('row needle '+'x'.repeat(40)+String.fromCharCode(10)).repeat(20000));const fs=require('fs');const need=Math.ceil((${BATCH_RETENTION_BUDGET}+2000000)/B.length);for(let n=0;n<need;n++)fs.writeSync(1,B)"`;
   const reply = await withClient((c) => c.request("tools/call", { name: "ctx_batch", arguments: { commands: [cmd], queries: ["needle"] } }));
   const text = reply.content?.[0]?.text ?? "";
   assert.equal(reply.isError, false, text);
@@ -197,8 +197,8 @@ test("[M2] GP5/batch-index-byte-budget", { timeout: 580_000 }, async () => {
   assert.ok(m, line);
   const indexed = Number.parseInt(m[1], 10);
   const total = Number.parseInt(m[2], 10);
-  assert.ok(indexed > 0 && indexed <= RETENTION_SIZE_CAP_BYTES, `indexed ${indexed} <= ${RETENTION_SIZE_CAP_BYTES}`);
-  assert.ok(total > RETENTION_SIZE_CAP_BYTES);
+  assert.ok(indexed > 0 && indexed <= BATCH_RETENTION_BUDGET, `indexed ${indexed} <= ${BATCH_RETENTION_BUDGET}`);
+  assert.ok(total > BATCH_RETENTION_BUDGET);
   assert.ok(Buffer.byteLength(text) <= OUTPUT_CAP);
   golden("batch-index-byte-budget", { isError: reply.isError, cutByDeadline: line.includes("Timed out") });
 });

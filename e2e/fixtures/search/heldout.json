@@ -430,7 +430,7 @@
    "kind": "identifier",
    "query": "RETENTION_SIZE_CAP_BYTES",
    "expect": [
-    "524_288_000"
+    "2_147_483_648"
    ]
   },
   {

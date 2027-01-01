@@ -17,10 +17,9 @@ All constants below are names from `src/core/contracts/constants.ts`. All error 
 | `INDEX_WRITE_BATCH_BYTES` | `1_000_000` | ADR-0002 decision 2 ("chunks of about 1 MB") |
 | `MAX_CHUNK_BYTES` | `4096` | ADR-0002 r3 Q7, v1 per-chunk cap |
 | `RETENTION_IDLE_DAYS` | `30` | Assumption A-S1 below |
-| `RETENTION_SIZE_CAP_MIB` | `2048` (2 GiB a project), or `CONTEXT_MODE_RETENTION_MAX_MIB` | Assumption A-S2 below (Q7b) |
+| `RETENTION_SIZE_CAP_BYTES` | `2_147_483_648` (2 GiB) | Assumption A-S2 below (Q7b) |
 | `OUTPUT_CAP` | `16384` | ADR-0008/ADR-0016 Q2 (store only reads this; owned by `sandbox`) |
 | `OWNER_PID_STALE_CHECK_MS` | `0` (no wait; liveness is checked at call time, never polled) | ADR-0002 decision 4 |
-| `PROJECT_DEAD_IDLE_DAYS` | `14` | DECISIONS-r9 V22 (Q8 #1024): project-level sweep threshold, distinct from the row-level `RETENTION_IDLE_DAYS` (30) |
 
 ## 1. `src/core/contracts/errors.ts` additions (store's entries)
 
@@ -294,7 +293,7 @@ Steps:
 1. `readdir(<configDir>/projects)`.
 2. For each `projectKey` directory, acquire an exclusive lock scoped to that directory: open (or create) `<dir>/.cleanup.lock` with `O_CREAT | O_EXCL`-then-retry semantics is not used — instead, open `context.db` with `openDb`-equivalent access and run the live-PID check and the delete **inside the same `withWrite` transaction** (ADR-0002 decision 4: "the live-PID check runs inside the same transaction/lock as the delete itself, not as a separate step").
 3. Inside that transaction: call `listLiveOwners`. GP8 named case (DECISIONS-r9 V22, Q8 #1024): a live owner PID, whatever the age of `accessed_ts`, is never deleted — `ROLLBACK` (via returning early so `withWrite` commits a no-op) and skip this project. This is the whole rule; there is no separate age check when an owner is live.
-4. If `listLiveOwners` is empty: GP8's other named case — a dead PID (no live owner) with the project's most recent `accessed_ts` older than `PROJECT_DEAD_IDLE_DAYS` (14 days) is deleted. A dead PID whose project was touched inside that window is not deleted (skip this project, same as step 3). When both conditions hold (dead PID, past the window): `closeDb`, then delete the whole `<configDir>/projects/<projectKey>` directory (`context.db`, `-wal`, `-shm`, `owners/`) recursively.
+4. If `listLiveOwners` is empty: GP8's other named case — a dead PID (no live owner) with the project's most recent `accessed_ts` older than `RETENTION_IDLE_DAYS` (30 days) is deleted. A dead PID whose project was touched inside that window is not deleted (skip this project, same as step 3). When both conditions hold (dead PID, past the window): `closeDb`, then delete the whole `<configDir>/projects/<projectKey>` directory (`context.db`, `-wal`, `-shm`, `owners/`) recursively.
 5. A project can never be deleted between step 3's check and step 4's delete because no other process can open a write transaction on the same file while this one holds `BEGIN IMMEDIATE` — step 3 and step 4 run in the same critical section, not two.
 6. Return the list of deleted `projectKey`s.
 
@@ -394,12 +393,12 @@ E2E: GP6 (`ctx_resume(seq: N)` resumes from a given pointer). `covers`: `src/cor
 ## Assumptions
 
 - A-S1: `RETENTION_IDLE_DAYS = 30`. ADR-0002 Q7/PRD §4 require "age since last access" but name no number; 30 days matches the owner's existing session-TTL lineage cited in DECISIONS-r4 I2-14 (939c5ca8) and is written here so `cleanup.ts` has a concrete cutoff. `CONTEXT_MODE_RETENTION_DAYS` changes it. The same limit decides when a whole unused project is deleted.
-- A-S2: `RETENTION_SIZE_CAP_MIB = 2048` (2 GiB of saved text a project); `CONTEXT_MODE_RETENTION_MAX_MIB` changes it. It replaces the earlier fixed 500 MB. A value that is not a whole number of at least 1 leaves the default in force, so a mistyped limit never deletes text.
+- A-S2: `RETENTION_SIZE_CAP_BYTES = 2_147_483_648` (2 GiB of saved text a project); `CONTEXT_MODE_RETENTION_MAX_MIB` changes it. It replaces the earlier fixed 500 MB. A value that is not a whole number of at least 1 leaves the default in force, so a mistyped limit never deletes text.
 - A-S3: `ctx_doctor`'s lossless `healLossless` (`VACUUM INTO` before rename-and-recreate) described in ADR-0010 D8 and PRD-v2.md:122 is **not** implemented in this module. ADR-0002 §3 and DECISIONS-r4 A57 state the named decision as hard-error + rename-aside only, with no mid-session self-heal; D8's `healLossless` branch belongs to `tools-ops`'s `ctx_doctor` file (`00-architecture.md` owner column), not `store`, and is out of scope for this spec. `store/db.ts` only ever renames-aside-and-fails-over to `ctx_doctor`; it never runs `VACUUM INTO` itself.
 - A-S4: `events.turn` and `sources.accessed_ts`/`created_ts` are stored as integer Unix milliseconds (`Date.now()`), matching ADR-0009's "age = current turn − item turn" integer arithmetic; no ADR states the unit explicitly.
 - A-S5: `owners/<serverId>.pid` liveness check uses `process.kill(pid, 0)` (signal-0 probe), not a `ps` spawn, to satisfy PRD P5 (idle server/liveness checks must not spawn processes); ADR-0002 names the file but not the liveness mechanism.
 - A-S6 (intern M0 Q3): "CJK stays open" means issue #1295 stays open. `chunks` uses `unicode61 remove_diacritics 2` and nothing else; there is no CJK code path. GP5 asserts Cyrillic and accented Latin only, no CJK case.
-- A-S7 (intern M0 Q9): the two thresholds are independent. `cleanupProject` (rows, `RETENTION_IDLE_DAYS`) runs on the open project; `sweepDeadProjects` (whole project, dead owner and last access older than `PROJECT_DEAD_IDLE_DAYS`) runs on the others. A dead project goes whole, young rows too. Caller and "last access": DEVIATIONS D-M1-11.
+- A-S7 (intern M0 Q9): one threshold, `RETENTION_IDLE_DAYS`, serves both. `cleanupProject` (rows) runs on the open project; `sweepDeadProjects` (whole project, dead owner) runs on the others. The sweep had its own 14 days until D-RETENTION-LIMITS-1.
 - A-S8: names, signatures, error keys and DDL columns in this file are reconciled with `00-architecture.md` in DEVIATIONS D-M1-1 to D-M1-9; where they differ, those rows win.
 - A-S9 (intern M1 Q1-Q3): every path the store canonicalizes uses `realpathSync.native` (D-M1-R1). `withWrite` runs `COMMIT` inside its `try`; any catch (also in `applyMigrations`) runs `ROLLBACK` only while `db.isTransaction` is true, then re-throws the first error (D-M1-T5-1, review-M1 #2-#3).
 - A-S10 (intern M1 Q4-Q5; Q5 tokenizer: A-S6): `sources.id` is `INTEGER PRIMARY KEY AUTOINCREMENT` (D-M1-4), never a caller string. From M2, `ftsInsert` takes the row without `id` and returns the new id (D-M2-1).
