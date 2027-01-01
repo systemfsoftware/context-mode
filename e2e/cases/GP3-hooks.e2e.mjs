@@ -511,6 +511,7 @@ process.stdout.write(JSON.stringify({ loaded, out }));
     // The path folded as text names this own file, but the OS still opens dotfiles/skills/outside.md.
     writeFileSync(path.join(root, ".claude", "skills", "outside.md"), content);
     assert.ok(read("dotdot-decoy", [root, ".claude", "skills", "python3", "..", "outside.md"].join(path.sep)).includes("updatedToolOutput"), "the OS's file decides, not the folded path");
+    assert.ok(read("dotdot-file", [root, ".claude", "skills", "python3", "references", "api.md", "..", "api.md"].join(path.sep)).includes("updatedToolOutput"), "a .. step after a file opens nothing, so it names no own file");
   });
 }
 
