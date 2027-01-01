@@ -71,7 +71,7 @@ function fixture(t) {
   };
   const projectsDir = path.join(home, ".context-mode", "projects");
   const dbPath = () => path.join(projectsDir, readdirSync(projectsDir)[0], "context.db");
-  return { repo, home, server, hook, dbPath };
+  return { repo, home, env, server, hook, dbPath };
 }
 
 const call = (c, name, args, meta) => c.request("tools/call", { name, arguments: args, ...(meta ? { _meta: meta } : {}) });
@@ -309,7 +309,25 @@ test("[M4] GP6/shown-whole-is-saved: a 6 KB result is not shortened and is found
   assert.ok(recall.includes("quokka suite: 4 failed"), recall);
   const c = await f.server();
   const hit = textOf(await call(c, "ctx_search", { queries: ["quokka"] }, { sessionId: sid }));
-  assert.ok(hit.includes("4 failed"), hit);
+  assert.ok(hit.includes("quokka suite: 4 failed"), hit);
+});
+
+test("[M4] GP6/save-and-shorten-sizes: a result is saved once over 4,096 bytes and shortened over 8,192", async (t) => {
+  for (const [size, saved, shortened] of [[4096, 0, false], [4097, 1, false], [8192, 1, false], [8193, 1, true]]) {
+    const f = fixture(t);
+    const line = "a line of the build log\n";
+    const stdout = (line.repeat(400) + "x".repeat(size)).slice(-size);
+    const payload = { session_id: "gp6-size", cwd: f.repo, hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: { command: "make" }, tool_response: { stdout, stderr: "", interrupted: false } };
+    const r = await runHook(HOOK_BUNDLE, { agent: "claude-code", event: "PostToolUse", payload, env: f.env });
+    assert.equal(r.stdout !== "", shortened, `${size} bytes: shortened`);
+    const db = new DatabaseSync(f.dbPath(), { readOnly: true });
+    try {
+      assert.equal(db.prepare("SELECT count(*) AS n FROM sources").get().n, saved, `${size} bytes: saved`);
+      assert.deepEqual({ ...db.prepare("SELECT kind, bytes FROM events").get() }, { kind: "cmd", bytes: size });
+    } finally {
+      db.close();
+    }
+  }
 });
 
 // One-slot scenario: the pinned line plus exactly one of the two candidate lines fit; both together miss by
