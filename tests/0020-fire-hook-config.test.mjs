@@ -124,7 +124,7 @@ describe("ADR-0020 fire, hook-config hosts", { concurrency: CONC }, () => {
     // a large-file cat; our built hook must deny it with the ctx_execute redirect and Codex must pass the deny back.
     // Skipped when codex is not on PATH. Temp HOME and CODEX_HOME only.
 
-    const HOOK = resolve("src/entries/hook.ts");
+    const HOOK = resolve(import.meta.dirname, "..", "release-out/hook");
     // D-C166-WIN-FIRE-1: found the way setup finds it (npm installs codex.cmd on Windows, which spawn("codex") cannot run).
     const CODEX = whichBin("codex", process.env);
     const hasCodex = CODEX !== undefined && spawnSync(spawnForm(CODEX, ["--version"], process.env).command, spawnForm(CODEX, ["--version"], process.env).args, { stdio: "ignore", windowsVerbatimArguments: spawnForm(CODEX, ["--version"], process.env).windowsVerbatimArguments }).status === 0;
@@ -166,7 +166,7 @@ describe("ADR-0020 fire, hook-config hosts", { concurrency: CONC }, () => {
       writeFileSync(join(d, "log.mjs"), `import{appendFileSync}from"node:fs";let b="";process.stdin.on("data",c=>b+=c).on("end",()=>appendFileSync(${JSON.stringify(logFile)},JSON.stringify(JSON.parse(b))+"\\n"));`);
       const nodeWord = process.platform === "win32" ? "node" : `"${process.execPath}"`; // D-C166-WIN-FIRE-2: 0.166 runs hooks in PowerShell on Windows
       const logger = { type: "command", command: `${nodeWord} "${join(d, "log.mjs")}"`, timeout: 20 };
-      const ours = { type: "command", command: `${nodeWord} "${HOOK}" --agent codex`, timeout: 20 }; // D-C166-WIN-FIRE-2: 0.166 runs hooks in PowerShell on Windows
+      const ours = { type: "command", command: `"${HOOK}" --agent codex`, timeout: 20 };
       const events = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"];
       writeFileSync(join(home, "hooks.json"), JSON.stringify({ hooks: Object.fromEntries(events.map((e) => [e, [{ matcher: ".*", hooks: e === "PreToolUse" ? [logger, ours] : [logger] }]])) }));
       const env = { ...process.env, HOME: home, USERPROFILE: home, CODEX_HOME: home };
@@ -241,7 +241,7 @@ describe("ADR-0020 fire, hook-config hosts", { concurrency: CONC }, () => {
 
 
     const REPO = resolve(import.meta.dirname, "..");
-    const HOOK = join(REPO, "src/entries/hook.ts");
+    const HOOK = join(REPO, "release-out/hook");
     const SKILLS = ["ctx-doctor", "ctx-stats", "ctx-upgrade"];
     let hasCopilot = true;
     try { execFileSync("copilot", ["--version"], { stdio: "ignore" }); } catch { hasCopilot = false; }
@@ -282,8 +282,7 @@ describe("ADR-0020 fire, hook-config hosts", { concurrency: CONC }, () => {
     process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result }) + "\\n");
   });
   `);
-      writeFileSync(join(dir, "hook.mjs"), `import ${JSON.stringify(HOOK)};\n`); // the real hook entry, run through the setup-written command
-      writeHookBinary(dir);
+      cpSync(HOOK, join(dir, "hook")); // the real hook, run through the setup-written command
       writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "context-mode", version: "2.0.0" }));
       generateManifests(dir);
       for (const s of SKILLS) cpSync(join(REPO, "skills", s), join(dir, "skills", s), { recursive: true });
@@ -320,7 +319,7 @@ describe("ADR-0020 fire, hook-config hosts", { concurrency: CONC }, () => {
       } else {
         // hook file exists, key disabled: the gate. Setup is not run here.
         mkdirSync(join(copilotHome, "hooks"), { recursive: true });
-        const cmd = `"${process.execPath}" "${HOOK}" --agent copilot-cli`;
+        const cmd = `"${HOOK}" --agent copilot-cli`;
         writeFileSync(hookFile, JSON.stringify({ version: 1, hooks: { preToolUse: [{ type: "command", command: cmd, timeoutSec: 20 }] } }));
         writeFileSync(join(copilotHome, "settings.json"), JSON.stringify({ disabledHooks: [await keyOf()] }));
       }
