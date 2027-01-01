@@ -59,6 +59,10 @@ pub struct RpReport {
     pub unread_helpers: u64
     seen: Map<str, bool>
     index: Map<str, u64>
+    // Several files counted as one. A resumed chat's file starts with a copy of the old one, which must not count again.
+    together: bool
+    at: str
+    after_summary: bool
 }
 
 fn rp_new(file: str) -> RpReport {
@@ -83,7 +87,18 @@ fn rp_new(file: str) -> RpReport {
         unread_helpers: 0u64,
         seen: Map.new(),
         index: Map.new(),
+        together: false,
+        at: "",
+        after_summary: false,
     }
+}
+
+// Whether a part of the line at hand is new. A copied line gets a new id, but keeps its time and the ids inside it.
+fn rp_new_part(mut r: RpReport, key: str) -> bool {
+    if !r.together { return true }
+    if r.seen.lookup(key.clone()) is .Some(_) { return false }
+    r.seen.insert(key.clone(), true)
+    true
 }
 
 fn rp_count(c: std.json.Cursor, key: str) -> u64 {
@@ -128,9 +143,8 @@ fn rp_call(mut r: RpReport, message: std.json.Cursor, helper: bool) {
     if input > RP_LEVEL_A { r.over_a += input - RP_LEVEL_A }
     if input > RP_LEVEL_B { r.over_b += input - RP_LEVEL_B }
     let n = r.summaries.len()
-    if n > 0u64 && r.summaries[n - 1u64].next == 0u64 {
-        r.summaries[n - 1u64].next = input
-    }
+    if n > 0u64 && r.after_summary { r.summaries[n - 1u64].next = input }
+    r.after_summary = false
 }
 
 /// The name of a header line such as `[RUNTIME] …` or `[MEMORY -- …`: capitals, digits and spaces after the bracket.
@@ -219,6 +233,7 @@ pub fn rp_shortened(text: str) -> bool {
 }
 
 fn rp_result(mut r: RpReport, part: std.json.Cursor) {
+    if !rp_new_part(mut r, "result ${str_field(part, "tool_use_id") ?? r.at}") { return }
     r.results += 1u64
     let content = match pt_jc_field(part, "content") {
         .Some(c) => c,
@@ -244,6 +259,10 @@ fn rp_result(mut r: RpReport, part: std.json.Cursor) {
     if cut { r.cut_results += 1u64 }
 }
 
+fn rp_text_part(mut r: RpReport, first: str, text: str) {
+    if rp_new_part(mut r, "text ${r.at} ${text.len()}") { rp_message(mut r, first, text) }
+}
+
 fn rp_user(mut r: RpReport, message: std.json.Cursor, first: str) {
     let content = match pt_jc_field(message, "content") {
         .Some(c) => c,
@@ -251,7 +270,7 @@ fn rp_user(mut r: RpReport, message: std.json.Cursor, first: str) {
     }
     match pt_jc_as_str(content) {
         .Some(text) => {
-            rp_message(mut r, first, text)
+            rp_text_part(mut r, first, text)
             return
         },
         .None => {},
@@ -261,7 +280,7 @@ fn rp_user(mut r: RpReport, message: std.json.Cursor, first: str) {
         while (parts.next_elem()?) is .Some(part) {
             let kind = str_field(part, "type") ?? ""
             if kind == "text" {
-                rp_message(mut r, first, str_field(part, "text") ?? "")
+                rp_text_part(mut r, first, str_field(part, "text") ?? "")
             } else if kind == "tool_result" {
                 rp_result(mut r, part)
             }
@@ -280,14 +299,16 @@ pub fn rp_line(mut r: RpReport, line: [u8]) {
         },
     }
     let kind = str_field(root, "type") ?? ""
+    r.at = str_field(root, "timestamp") ?? ""
     if kind == "system" {
-        if (str_field(root, "subtype") ?? "") == "compact_boundary" {
+        if (str_field(root, "subtype") ?? "") == "compact_boundary" && rp_new_part(mut r, "summary ${r.at}") {
             let meta = match pt_jc_field(root, "compactMetadata") {
                 .Some(m) => m,
                 .None => root,
             }
             let manual = (str_field(meta, "trigger") ?? "") == "manual"
             r.summaries.push(RpSummary { manual, before: rp_count(meta, "preTokens"), next: 0u64 })
+            r.after_summary = true
         }
         return
     }
@@ -306,6 +327,19 @@ pub fn rp_line(mut r: RpReport, line: [u8]) {
 
 pub fn rp_read(file: str, data: [u8]) -> RpReport {
     let r = rp_new(file)
+    rp_add(mut r, data)
+    r
+}
+
+/// Every chat added to it as one: what all of them cost, with copied history counted once.
+pub fn rp_together() -> RpReport {
+    let r = rp_new("")
+    r.together = true
+    r
+}
+
+pub fn rp_add(mut r: RpReport, data: [u8]) {
+    r.after_summary = false
     let from: u64 = 0u64
     let i: u64 = 0u64
     while i <= data.len() {
@@ -315,7 +349,6 @@ pub fn rp_read(file: str, data: [u8]) -> RpReport {
         }
         i += 1u64
     }
-    r
 }
 
 // Claude Code keeps each helper's history in `<history file without .jsonl>/subagents/agent-….jsonl`.
@@ -511,12 +544,19 @@ pub fn report_main(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         return RW_FAIL_EXIT
     }
     let reports: Vec<RpReport> = []
+    let together = rp_together()
     let k: u64 = 0u64
     while k < files.len() {
         match pt_read_bytes(files[k].clone()) {
             .Some(data) => {
                 let r = rp_read(files[k].clone(), data.view_of())
+                let calls = r.helper_calls
+                let input = r.helper_input
                 rp_helpers(mut r)
+                if json || files.len() > 1u64 { rp_add(mut together, data.view_of()) }
+                together.helper_calls += r.helper_calls - calls
+                together.helper_input += r.helper_input - input
+                together.unread_helpers += r.unread_helpers
                 reports.push(r)
             },
             .None => {
@@ -535,9 +575,10 @@ pub fn report_main(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         n += 1u64
     }
     if json {
-        out.push_str("],\"runs\":${rp_runs_json(reports.view_of())}}\n")
+        out.push_str("],\"runs\":${rp_runs_json(reports.view_of())},\"together\":${rp_json(together)}}\n")
     } else if reports.len() > 1u64 {
         out.push_str("\n${rp_runs_text(reports.view_of())}")
+        rp_row(mut out, "input tokens, all, copies once", rp_num(together.input))
     }
     rw_stdout(out.to_str() ?? "")
     0u8

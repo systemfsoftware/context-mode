@@ -203,6 +203,27 @@ test("[M5] GP10/report-one-chat: calls, summaries, results and message blocks, w
   assert.ok(!(json.stdout + text.stdout).includes(secret), "the report never holds message text");
 });
 
+test("[M5] GP10/report-together: a resumed chat's file starts with a copy of the old one, and the sum of both counts it once", (t) => {
+  const { home } = fixture(t);
+  const at = (timestamp, line) => JSON.stringify({ uuid: Math.random(), timestamp, ...JSON.parse(line) });
+  const user = (content) => JSON.stringify({ type: "user", isSidechain: false, message: { role: "user", content } });
+  const old = () => [
+    at("T1", user("fix the login")), at("T2", historyLine("m1", 160_000)),
+    at("T3", user([{ type: "tool_result", tool_use_id: "t1", content: "ok" }])), at("T4", historyLine("h1", 7, { isSidechain: true })),
+  ];
+  const files = [["old.jsonl", old()], ["resumed.jsonl", [...old(), at("T5", user("fix the login")), at("T6", historyLine("m2", 30_000))]]].map(([name, lines]) => {
+    writeFileSync(path.join(home, name), lines.join("\n"));
+    return path.join(home, name);
+  });
+  const { chats, together } = JSON.parse(report("--json", ...files).stdout);
+  assert.deepEqual(chats.map((c) => c.inputTokens), [160_000, 190_000], "each chat still shows what its own file holds");
+  assert.deepEqual(
+    [together.calls, together.inputTokens, together.inputAbove150k, together.helperCalls, together.results, together.messages, together.messageChars],
+    [2, 190_000, 10_000, 1, 1, 2, 26],
+  );
+  assert.match(report(...files).stdout, /input tokens, all, copies once\s+190,000\n/);
+});
+
 test("[M5] GP10/report-runs: the middle run is scored, a run without a call is named as broken, a missing file fails", (t) => {
   const { home } = fixture(t);
   const write = (name, lines) => {

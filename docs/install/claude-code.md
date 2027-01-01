@@ -90,7 +90,7 @@ That line is for the message `<rules>\nAnswer in short sentences.\n</rules>\nFix
 
 `sha256` is the hash of the whole message as Claude Code gets it; text blocks are joined with a line break. `writer` is `person` for whoever gives the chat its work, or `host` for a notice. `ranges` are the UTF-8 byte offsets of that writer's own words, without the end. When the person takes a message back before any work was done, add `{"v":1,"chat":"chat-14","of":"m1","state":"withdrawn"}`. When they stop it later, use `"state":"stopped"`. Either one counts from the next message or summary on. A message without a line is kept as one of an unknown writer, and `~/.context-mode/hook-errors.log` says so.
 
-To see what a chat cost, run the plugin's `hook` program with `report` and the chat's history file. It counts model calls, input tokens, summaries, shortened results, and the text in messages by header. It prints names and sizes, never the text. Give it several files to also see the middle, lowest and highest run. With `--json` it prints the same for a program.
+To see what a chat cost, run the plugin's `hook` program with `report` and the chat's history file. It counts model calls, input tokens, summaries, shortened results, and the text in messages by header. It prints names and sizes, never the text. Give it several files to also see the middle, lowest and highest run, and what all of them cost together. A resumed chat's file starts with a copy of the old one; that sum counts the copy once. With `--json` it prints the same for a program.
 
 ## Verified
 
