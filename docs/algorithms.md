@@ -147,8 +147,8 @@ live M2 87.23 (runs 89.32, 85.83, 87.23); target 90, M2 not met; `guardsOk` fals
 the return and chunk sizes (offline replay, same corpus) are in D-M7-SV-2 and D-M7-SV-3. Hook-path cost:
 `docs/performance.md`.
 
-**Constants:** `REPLACE_TRIGGER_BYTES = 4096` B; `REPLACE_RETURN_BYTES = 96` B (was 1024, then 512);
-`REPLACE_CHUNK_BYTES = 48` B (was 256); `SYNC_INDEX_MAX_BYTES = 65536` B; `MAX_CHUNK_BYTES = 4096` B (search index
+**Constants:** `REPLACE_TRIGGER_BYTES = 8192` B; `REPLACE_RETURN_BYTES = 1024` B;
+`REPLACE_CHUNK_BYTES = 256` B; `SYNC_INDEX_MAX_BYTES = 65536` B; `MAX_CHUNK_BYTES = 4096` B (search index
 chunks); `INDEX_WRITE_CHUNK = 1048576` B; `SNIPPET_MAX_BYTES = 800` B (under floor(`OUTPUT_CAP` / `SEARCH_PAGE_SIZE`) = 819).
 `OUTPUT_CAP = 16384` B stays the cap for replies and the Read deny threshold.
 

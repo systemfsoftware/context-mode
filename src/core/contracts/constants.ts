@@ -26,11 +26,11 @@ export const SYNC_INDEX_MAX_BYTES = 65536; // DECISIONS-r9 F1
 // D-M7-SV-1: the PostToolUse replace path has its own sizes, separate from OUTPUT_CAP (which stays the cap for
 // replies and the Read deny threshold). A result over REPLACE_TRIGGER_BYTES is indexed whole and the model gets
 // whole BM25-selected chunks of at most REPLACE_CHUNK_BYTES each, within REPLACE_RETURN_BYTES, plus the more line.
-// D-REPLACE-TRIGGER-CONST-1 (amends D-R48-TRIGGER-1): a constant; no env, flag or setting changes it. Bench
-// (bench/replay.mjs, 602 files, 28,390 calls, 37.9 MB): 4096 saves 41.99%, 6144 saves 30.89%, 8192 saves 23.34%.
+// D-REPLACE-TRIGGER-CONST-1 (amends D-R48-TRIGGER-1): a constant; no env, flag or setting changes it.
+// D-CUT-KEEPS-ENOUGH-1: 8192, because a smaller output costs more when the agent asks for it again than the cut saves.
 // A stored output reads back whole through ctx_search. REPLACE_TRIGGER_ENV is the retired env name: doctor reads it
 // only to tell the user it is no longer read (D-REPLACE-TRIGGER-CONST-1); nothing else reads it.
-export const REPLACE_TRIGGER_BYTES = 4096;
+export const REPLACE_TRIGGER_BYTES = 8192;
 export const REPLACE_TRIGGER_ENV = "CTX_REPLACE_TRIGGER_BYTES";
 // D-R41-READ-OFFSET-1 (#1314): a read-like tool (canonical name) called with a range key is the user's own window:
 // PostToolUse lets it through whole. Claude Code, Pi, Gemini: offset/limit; VS Code read_file and Copilot view map to them.
@@ -40,10 +40,10 @@ export const READ_RANGE_KEYS = Object.freeze(["offset", "limit", "view_range"]);
 // read whole: PostToolUse lets it through. Claude Code calls it Skill (its PostToolUse matcher leaves it out); OpenCode's
 // native `skill` maps to it. Every other tool output over the trigger keeps the replace.
 export const SKILL_LOAD_TOOLS = Object.freeze(["Skill"]);
-export const REPLACE_RETURN_BYTES = 96; // D-M7-SV-3: was 512 (D-M7-SV-2), 1024 before; sweeps in DEVIATIONS
+export const REPLACE_RETURN_BYTES = 1024; // D-CUT-KEEPS-ENOUGH-1
 // D-M2-JSON-1: a parser-found shape digest (schema, counts, whole rows) has its own budget, independent of the handle line.
-export const SHAPE_RETURN_BYTES = 256;
-export const REPLACE_CHUNK_BYTES = 48; // D-M7-SV-3: was 256; two whole chunks fit in the return budget
+export const SHAPE_RETURN_BYTES = 1024;
+export const REPLACE_CHUNK_BYTES = 256;
 // D-CR3-HANDLE-1: the last line of every replacement (it replaces the more line and the D-CR2-HANDLE-1 line).
 // One short line: the exact call over the stored source by its short id, then the full size.
 // D-R4-HANDLE-LABEL-1: no label text; the short id is the only name the line carries.
