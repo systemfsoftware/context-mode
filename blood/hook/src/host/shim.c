@@ -119,6 +119,25 @@ int32_t cm_fs_rename(const uint8_t *old_data, size_t old_len, const uint8_t *new
     return e;
 }
 
+/* A new empty file with the mode of another. It is private until the mode is set, so a secret never shows. */
+int32_t cm_fs_create_like(const uint8_t *new_data, size_t new_len, const uint8_t *like_data, size_t like_len) {
+    char *newp = cm_fs_dup(new_data, new_len);
+    char *like = cm_fs_dup(like_data, like_len);
+    struct stat st;
+    int e = newp == NULL || like == NULL ? -EINVAL : 0;
+    if (e == 0 && stat(like, &st) != 0) e = -errno;
+    int fd = -1;
+    if (e == 0 && (fd = open(newp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600)) < 0) e = -errno;
+    if (e == 0 && fchmod(fd, st.st_mode & 0777) != 0) {
+        e = -errno;
+        (void)unlink(newp);
+    }
+    if (fd >= 0) (void)close(fd);
+    free(newp);
+    free(like);
+    return e;
+}
+
 int32_t cm_fs_rmdir(const uint8_t *path_data, size_t path_len) {
     char *path = cm_fs_dup(path_data, path_len);
     if (path == NULL) return -EINVAL;

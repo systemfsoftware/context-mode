@@ -1,0 +1,835 @@
+namespace context_mode_hook
+
+// What context-mode 1.x left on this machine, per agent (ADR-0011 "v1 cleanup"): ctx_doctor names it and ctx_upgrade
+// takes it out. One scan feeds both, so the doctor never asks for a step the upgrade does not do.
+//
+// A settings file belongs to the person. An entry is cut out of its text by position, so comments, order and layout
+// outside it stay byte for byte. A file that does not parse is left alone. Old data is moved aside, never deleted.
+
+const OE_SCRIPTS: [str; 14] = ["afteragentresponse.mjs", "aftermodel.mjs", "aftertool.mjs", "agentspawn.mjs", "beforeagent.mjs", "beforetool.mjs", "posttooluse.mjs", "precompact.mjs", "precompress.mjs", "pretooluse.mjs", "sessionend.mjs", "sessionstart.mjs", "stop.mjs", "userpromptsubmit.mjs"]
+const OE_CODEX_SCRIPTS: [str; 6] = ["pretooluse.mjs", "posttooluse.mjs", "sessionstart.mjs", "precompact.mjs", "userpromptsubmit.mjs", "stop.mjs"]
+const OE_HOOK_COMMAND: str = "context-mode hook"
+const OE_CACHE_HEAL: str = "context-mode-cache-heal"
+const OE_ASIDE: str = ".ctx-v1-old"
+
+const OE_R_HOOK: str = "old context-mode hook entry: command contains context-mode and an old script name or context-mode hook"
+const OE_R_HEAL_HOOK: str = "old context-mode cache-heal SessionStart hook entry"
+const OE_R_HEAL_FILE: str = "old context-mode cache-heal script file"
+const OE_R_STATUS: str = "old context-mode statusLine (context-mode statusline): report only, never removed"
+const OE_R_MCP: str = "old context-mode MCP entry mcpServers.context-mode"
+const OE_R_CODEX_HOOK: str = "old context-mode Codex hook entry: context-mode hook codex or hooks/codex/<event>.mjs"
+const OE_R_CODEX_TOML: str = "old context-mode config.toml [mcp_servers.context-mode*] section"
+const OE_R_HOOK_FILE: str = "old context-mode hook file context-mode.json (runs context-mode hook)"
+const OE_R_VSCODE_MCP: str = "old context-mode MCP entry servers.context-mode in .vscode/mcp.json: report only, never removed"
+const OE_R_KIRO_HOOK: str = "old Kiro hook entry: command contains context-mode and an old script name or context-mode hook"
+const OE_R_KIRO_AGENT: str = "old context-mode Kiro agent file agents/*.json with name context-mode"
+const OE_R_KIRO_STEERING: str = "old context-mode Kiro steering doc .kiro/steering/KIRO.md: manual review, report only, never removed"
+const OE_R_PI: str = "old context-mode Pi package npm:context-mode"
+const OE_R_PI_GIT: str = "old context-mode Pi entry git:github.com/mksglu/context-mode@release: replace it with npm:context-mode@latest"
+const OE_R_OPENCODE: str = "old context-mode OpenCode plugin spec context-mode"
+const OE_R_OPENCODE_GIT: str = "old context-mode OpenCode entry git+https://github.com/mksglu/context-mode.git#release: replace it with context-mode@latest"
+const OE_R_ZCODE: str = "old context-mode ZCode hook entry: command contains context-mode hook"
+const OE_R_DATA: str = "old context-mode data dir <agent home>/context-mode/"
+const OE_R_DATA_SHARED: str = "old context-mode data dir ~/.gemini/context-mode/: delete only after a prompt (Antigravity shares it)"
+const OE_R_DATA_ROOT: str = "old context-mode content under ~/.context-mode/"
+const OE_R_TMP: str = "old context-mode temp file context-mode-* under the OS temp dir: report only, safe to keep"
+const OE_R_LINK: str = "context-mode path in the project reached through a link: report only, upgrade keeps it as is and never follows a link"
+
+enum OeAct {
+    /// Cut this key path out of a JSON file.
+    Cut { steps: Vec<str> }
+    /// Cut our tables out of a TOML file.
+    Tables
+    Delete
+    Aside
+    Report
+}
+
+struct OeFound {
+    file: str
+    at: str
+    reason: str
+    act: OeAct
+}
+
+struct OeChild {
+    key: str
+    start: u64
+    val: u64
+    end: u64
+}
+
+struct OeCommand {
+    steps: Vec<str>
+    command: str
+}
+
+// ---------- JSON with comments, by position ----------
+
+fn oe_ws(t: str, from: u64) -> u64 {
+    let i = from
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            i += 1u64
+        } else if c == '/' && i + 1u64 < t.len() && t.byte(i + 1u64) == '/' {
+            while i < t.len() && t.byte(i) != '\n' { i += 1u64 }
+        } else if c == '/' && i + 1u64 < t.len() && t.byte(i + 1u64) == '*' {
+            i += 2u64
+            while i < t.len() && !(t.byte(i) == '*' && i + 1u64 < t.len() && t.byte(i + 1u64) == '/') { i += 1u64 }
+            i = if i < t.len() { i + 2u64 } else { t.len() }
+        } else {
+            return i
+        }
+    }
+    i
+}
+
+fn oe_string_end(t: str, from: u64) -> u64 {
+    let i = from + 1u64
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == '\\' {
+            i += 2u64
+        } else if c == '"' {
+            return i + 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    t.len()
+}
+
+fn oe_value_end(t: str, from: u64) -> u64 {
+    if from >= t.len() { return t.len() }
+    let first = t.byte(from)
+    if first == '"' { return oe_string_end(t, from) }
+    let i = from
+    if first != '{' && first != '[' {
+        while i < t.len() {
+            let c = t.byte(i)
+            if c == ',' || c == '}' || c == ']' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '/' { return i }
+            i += 1u64
+        }
+        return i
+    }
+    let depth: u64 = 0u64
+    while i < t.len() {
+        i = oe_ws(t, i)
+        if i >= t.len() { return i }
+        let c = t.byte(i)
+        if c == '"' {
+            i = oe_string_end(t, i)
+            continue
+        }
+        if c == '{' || c == '[' { depth += 1u64 }
+        if c == '}' || c == ']' {
+            depth -= 1u64
+            if depth == 0u64 { return i + 1u64 }
+        }
+        i += 1u64
+    }
+    i
+}
+
+/// The same text as plain JSON: no comments, no comma before a closing bracket.
+fn oe_plain(t: str) -> str {
+    let out = std.text.Builder.new()
+    let i = oe_ws(t, 0u64)
+    while i < t.len() {
+        let c = t.byte(i)
+        let end = if c == '"' { oe_string_end(t, i) } else { i + std.text.decode_char(t.clone(), i).len }
+        let next = oe_ws(t, end)
+        let closes = next < t.len() && (t.byte(next) == '}' || t.byte(next) == ']')
+        if !(c == ',' && closes) { out.push_str(t[i..end].clone()) }
+        if next > end { out.push_str(" ") }
+        i = next
+    }
+    out.finish()
+}
+
+fn oe_parses(t: str) -> bool {
+    let b = std.bytes.of_str(oe_plain(t))
+    try {
+        let scan = std.json.Cursor.new(b.view_of())
+        scan.skip_value()?
+        scan.at_end()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+fn oe_text_at(t: str, from: u64, end: u64) -> Option<str> {
+    if from >= end || t.byte(from) != '"' { return .None }
+    let b = std.bytes.of_str(t[from..end].clone())
+    pt_jc_as_str(std.json.Cursor.new(b.view_of()))
+}
+
+fn oe_children(t: str, from: u64) -> Vec<OeChild> {
+    let out: Vec<OeChild> = []
+    if from >= t.len() { return out }
+    let open = t.byte(from)
+    if open != '{' && open != '[' { return out }
+    let n: u64 = 0u64
+    let i = oe_ws(t, from + 1u64)
+    while i < t.len() && t.byte(i) != '}' && t.byte(i) != ']' {
+        let start = i
+        let key = "${n}"
+        if open == '{' {
+            let ke = oe_string_end(t, i)
+            key = oe_text_at(t, i, ke) ?? ""
+            i = oe_ws(t, ke)
+            if i >= t.len() || t.byte(i) != ':' { return out }
+            i = oe_ws(t, i + 1u64)
+        }
+        let end = oe_value_end(t, i)
+        if end <= start { return out }
+        out.push(OeChild { key, start, val: i, end })
+        n += 1u64
+        i = oe_ws(t, end)
+        if i < t.len() && t.byte(i) == ',' { i = oe_ws(t, i + 1u64) }
+    }
+    out
+}
+
+/// The last child with this key, as JSON.parse reads a repeated key.
+fn oe_child(t: str, from: u64, key: str) -> Option<OeChild> {
+    let all = oe_children(t, from)
+    let i = all.len()
+    while i > 0u64 {
+        i -= 1u64
+        if all[i].key == key { return .Some(OeChild { key: key.clone(), start: all[i].start, val: all[i].val, end: all[i].end }) }
+    }
+    .None
+}
+
+fn oe_has(t: str, from: u64, key: str) -> bool {
+    oe_child(t, from, key) is .Some(_)
+}
+
+/// Where the value at this key path starts.
+fn oe_at(t: str, steps: Vec<str>) -> Option<u64> {
+    let at = oe_ws(t, 0u64)
+    for s in steps {
+        match oe_child(t, at, s.clone()) {
+            .Some(c) => { at = c.val },
+            .None => return .None,
+        }
+    }
+    .Some(at)
+}
+
+fn oe_str_field(t: str, from: u64, key: str) -> Option<str> {
+    match oe_child(t, from, key) {
+        .Some(c) => oe_text_at(t, c.val, c.end),
+        .None => .None,
+    }
+}
+
+/// The text without the element at this key path and without the one comma that belonged to it.
+fn oe_cut(t: str, steps: Vec<str>) -> Option<str> {
+    let at = oe_ws(t, 0u64)
+    let last = steps.len() - 1u64
+    let i: u64 = 0u64
+    while i < last {
+        match oe_child(t, at, steps[i].clone()) {
+            .Some(c) => { at = c.val },
+            .None => return .None,
+        }
+        i += 1u64
+    }
+    let all = oe_children(t, at)
+    let k = all.len()
+    while k > 0u64 {
+        k -= 1u64
+        if all[k].key != steps[last] { continue }
+        let end = all[k].end
+        let after = oe_ws(t, end)
+        if after < t.len() && t.byte(after) == ',' {
+            let next = if k + 1u64 < all.len() { all[k + 1u64].start } else { after + 1u64 }
+            return .Some("${t[0u64..all[k].start]}${t[next..t.len()]}")
+        }
+        let from = if k > 0u64 { all[k - 1u64].end } else { all[k].start }
+        return .Some("${t[0u64..from]}${t[end..t.len()]}")
+    }
+    .None
+}
+
+// ---------- TOML tables, by position ----------
+
+struct OeTable {
+    path: str
+    start: u64
+    end: u64
+}
+
+fn oe_line_end(t: str, from: u64) -> u64 {
+    let i = from
+    while i < t.len() && t.byte(i) != '\n' { i += 1u64 }
+    i
+}
+
+fn oe_toml_string_end(t: str, from: u64) -> u64 {
+    let q = t.byte(from)
+    let triple = from + 2u64 < t.len() && t.byte(from + 1u64) == q && t.byte(from + 2u64) == q
+    let i = if triple { from + 3u64 } else { from + 1u64 }
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == '\\' && q == '"' {
+            i += 2u64
+        } else if c == q && !triple {
+            return i + 1u64
+        } else if c == q && i + 2u64 < t.len() && t.byte(i + 1u64) == q && t.byte(i + 2u64) == q {
+            return i + 3u64
+        } else if c == q && triple && i + 3u64 > t.len() {
+            return t.len()
+        } else if c == '\n' && !triple {
+            return i
+        } else {
+            i += 1u64
+        }
+    }
+    t.len()
+}
+
+/// `[ mcp_servers."context-mode" ] # note` as `mcp_servers.context-mode`; an array of tables keeps its inner bracket.
+fn oe_toml_path(line: str) -> str {
+    let out = std.text.Builder.new()
+    let i = oe_ws(line, 0u64) + 1u64
+    while i < line.len() && line.byte(i) != ']' {
+        let c = line.byte(i)
+        let len = std.text.decode_char(line.clone(), i).len
+        if c != ' ' && c != '\t' && c != '"' && c != '\'' { out.push_str(line[i..i + len].clone()) }
+        i += len
+    }
+    out.finish()
+}
+
+fn oe_toml_tables(t: str) -> Vec<OeTable> {
+    let heads: Vec<OeTable> = []
+    let depth: i64 = 0i64
+    let fresh = true
+    let i: u64 = 0u64
+    while i < t.len() {
+        let c = t.byte(i)
+        if fresh && depth == 0i64 {
+            let j = i
+            while j < t.len() && (t.byte(j) == ' ' || t.byte(j) == '\t') { j += 1u64 }
+            if j < t.len() && t.byte(j) == '[' {
+                let e = oe_line_end(t, j)
+                heads.push(OeTable { path: oe_toml_path(t[j..e].clone()), start: i, end: t.len() })
+                i = e
+                fresh = false
+                continue
+            }
+        }
+        fresh = c == '\n'
+        if c == '#' {
+            i = oe_line_end(t, i)
+            continue
+        }
+        if c == '"' || c == '\'' {
+            i = oe_toml_string_end(t, i)
+            continue
+        }
+        if c == '[' || c == '{' { depth += 1i64 }
+        if c == ']' || c == '}' { depth -= 1i64 }
+        i += 1u64
+    }
+    let out: Vec<OeTable> = []
+    let k: u64 = 0u64
+    while k < heads.len() {
+        let end = if k + 1u64 < heads.len() { heads[k + 1u64].start } else { t.len() }
+        out.push(OeTable { path: heads[k].path.clone(), start: heads[k].start, end })
+        k += 1u64
+    }
+    out
+}
+
+/// The first string of a `key = ...` line in a table, bare or first in a list.
+fn oe_toml_first(body: str, key: str) -> str {
+    for line in std.text.lines(body) {
+        let s = line.trim()
+        if !s.starts_with(key) { continue }
+        let rest = s[key.len()..s.len()].trim()
+        if !rest.starts_with("=") { continue }
+        let val = rest[1u64..rest.len()].trim()
+        let from: u64 = 0u64
+        while from < val.len() && (val.byte(from) == '[' || val.byte(from) == ' ') { from += 1u64 }
+        if from >= val.len() { return "" }
+        let end = oe_toml_string_end(val, from)
+        if val.byte(from) == '"' { return oe_text_at(val, from, end) ?? "" }
+        if val.byte(from) == '\'' && end > from + 1u64 { return val[from + 1u64..end - 1u64].clone() }
+        return ""
+    }
+    ""
+}
+
+fn oe_base(path: str) -> str {
+    let p = std.text.replace(path, "\\", "/")
+    let at: u64 = 0u64
+    let i: u64 = 0u64
+    while i < p.len() {
+        if p.byte(i) == '/' { at = i + 1u64 }
+        i += 1u64
+    }
+    std.text.lower(p[at..p.len()].clone())
+}
+
+/// The entry 2.x writes: the native program as a server, or node on the package's server file.
+fn oe_toml_is_current(body: str) -> bool {
+    let exe = oe_base(oe_toml_first(body, "command"))
+    let arg = oe_toml_first(body, "args")
+    if exe == "hook" || exe == "hook.exe" { return arg == "server" }
+    (exe == "node" || exe == "node.exe") && oe_base(arg) == "server.mjs"
+}
+
+fn oe_toml_old(t: str) -> Vec<OeTable> {
+    let out: Vec<OeTable> = []
+    let all = oe_toml_tables(t)
+    for a in all {
+        if a.path == "mcp_servers.context-mode" && oe_toml_is_current(t[a.start..a.end].clone()) { return out }
+    }
+    for a in all {
+        if a.path == "mcp_servers.context-mode" || a.path.starts_with("mcp_servers.context-mode.") {
+            out.push(OeTable { path: a.path.clone(), start: a.start, end: a.end })
+        }
+    }
+    out
+}
+
+fn oe_toml_cut(t: str) -> str {
+    let out = std.text.Builder.new()
+    let from: u64 = 0u64
+    for a in oe_toml_old(t) {
+        out.push_str(t[from..a.start].clone())
+        from = a.end
+    }
+    out.push_str(t[from..t.len()].clone())
+    out.finish()
+}
+
+// ---------- the scan ----------
+
+fn oe_join(steps: Vec<str>) -> str {
+    let out = std.text.Builder.new()
+    let i: u64 = 0u64
+    while i < steps.len() {
+        if i > 0u64 { out.push_str(".") }
+        out.push_str(steps[i].clone())
+        i += 1u64
+    }
+    out.finish()
+}
+
+fn oe_steps(steps: Vec<str>, more: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in steps { out.push(s.clone()) }
+    for s in more { out.push(s.clone()) }
+    out
+}
+
+/// The text of a settings file, or an empty object when it is missing, not text or not JSON.
+fn oe_read(path: str) -> str needs { std.sys.Fs } {
+    let raw = match pt_read_bytes(path) {
+        .Some(v) => v,
+        .None => return "{}",
+    }
+    let text: Result<str, std.Malformed> = try std.text.from_utf8_slice(raw.view_of())
+    match text {
+        .Ok(t) => if !t.starts_with("\u{feff}") && oe_parses(t) { t.clone() } else { "{}" },
+        .Err(_) => "{}",
+    }
+}
+
+/// hooks.<Event>[i].hooks[j].command
+fn oe_nested(t: str) -> Vec<OeCommand> {
+    let out: Vec<OeCommand> = []
+    let hooks = match oe_at(t, ["hooks"]) { .Some(v) => v, .None => return out }
+    for ev in oe_children(t, hooks) {
+        for group in oe_children(t, ev.val) {
+            match oe_child(t, group.val, "hooks") {
+                .Some(list) => for one in oe_children(t, list.val) {
+                    match oe_str_field(t, one.val, "command") {
+                        .Some(command) => out.push(OeCommand { steps: ["hooks", ev.key.clone(), group.key.clone(), "hooks", one.key.clone()], command }),
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    out
+}
+
+/// <root>.<Event>[i].command
+fn oe_flat(t: str, root: Vec<str>) -> Vec<OeCommand> {
+    let out: Vec<OeCommand> = []
+    let events = match oe_at(t, root) { .Some(v) => v, .None => return out }
+    for ev in oe_children(t, events) {
+        for one in oe_children(t, ev.val) {
+            match oe_str_field(t, one.val, "command") {
+                .Some(command) => out.push(OeCommand { steps: oe_steps(root, [ev.key.clone(), one.key.clone()]), command }),
+                .None => {},
+            }
+        }
+    }
+    out
+}
+
+fn oe_is_old_hook(command: str) -> bool {
+    if !command.contains("context-mode") { return false }
+    if command.contains(OE_HOOK_COMMAND) { return true }
+    for s in OE_SCRIPTS { if command.contains(s) { return true } }
+    false
+}
+
+/// A script of the person under some other hooks/codex/ folder keeps its own name, so the name decides.
+fn oe_is_old_codex_hook(command: str) -> bool {
+    if command.contains("context-mode hook codex") { return true }
+    let c = std.text.replace(command, "\\", "/")
+    for s in OE_CODEX_SCRIPTS { if c.contains("hooks/codex/${s}") { return true } }
+    false
+}
+
+fn oe_cut_found(file: str, steps: Vec<str>, reason: str) -> OeFound {
+    OeFound { file: file.clone(), at: oe_join(steps), reason: reason.clone(), act: .Cut { steps: oe_steps(steps, []) } }
+}
+
+fn oe_report(file: str, at: str, reason: str) -> OeFound {
+    OeFound { file: file.clone(), at: at.clone(), reason: reason.clone(), act: .Report }
+}
+
+fn oe_data(dir: str, reason: str, mut out: Vec<OeFound>) needs { std.sys.Fs } {
+    if pt_exists(dir) { out.push(OeFound { file: dir.clone(), at: "", reason: reason.clone(), act: .Aside }) }
+}
+
+fn oe_mcp(file: str, t: str, mut out: Vec<OeFound>) {
+    let steps: Vec<str> = ["mcpServers", "context-mode"]
+    if oe_at(t, steps) is .Some(_) { out.push(oe_cut_found(file, steps, OE_R_MCP)) }
+}
+
+fn oe_settings(dir: str, mut out: Vec<OeFound>) needs { std.sys.Fs } {
+    let file = std.path.join(dir, "settings.json")
+    let t = oe_read(file)
+    for c in oe_nested(t) {
+        if c.command.contains(OE_CACHE_HEAL) {
+            out.push(oe_cut_found(file, c.steps, OE_R_HEAL_HOOK))
+        } else if oe_is_old_hook(c.command) {
+            out.push(oe_cut_found(file, c.steps, OE_R_HOOK))
+        }
+    }
+    match oe_at(t, ["statusLine"]) {
+        .Some(at) => if (oe_str_field(t, at, "command") ?? "").contains("context-mode statusline") {
+            out.push(oe_report(file, "statusLine", OE_R_STATUS))
+        },
+        .None => {},
+    }
+    oe_mcp(file, t, mut out)
+}
+
+fn oe_hook_file(file: str, project: str, mut out: Vec<OeFound>) needs { std.sys.Fs } {
+    for c in oe_flat(oe_read(file), ["hooks"]) {
+        if !c.command.contains(OE_HOOK_COMMAND) { continue }
+        if project != "" && oe_through_link(project, file) {
+            out.push(oe_report(file, "", OE_R_LINK))
+        } else {
+            out.push(OeFound { file: file.clone(), at: "", reason: OE_R_HOOK_FILE.clone(), act: .Delete })
+        }
+        return
+    }
+}
+
+/// True when a step below the project folder is a link: what it points at is not ours to move.
+fn oe_through_link(project: str, path: str) -> bool needs { std.sys.Fs } {
+    if !path.starts_with("${project}/") { return false }
+    let at = project.clone()
+    for step in components(path[project.len()..path.len()].clone()) {
+        at = std.path.join(at, step)
+        match (try { std.sys.Fs.lstat(at.clone())? }) {
+            .Ok(st) => if st.kind is .Symlink { return true },
+            .Err(_) => return false,
+        }
+    }
+    false
+}
+
+fn oe_vscode(home: str, project: str, mut out: Vec<OeFound>) needs { std.sys.Fs } {
+    if project != "" {
+        oe_hook_file(std.path.join(project, ".github/hooks/context-mode.json"), project, mut out)
+        let file = std.path.join(project, ".vscode/mcp.json")
+        let t = oe_read(file)
+        match oe_at(t, ["servers", "context-mode"]) {
+            .Some(at) => {
+                let old = (oe_str_field(t, at, "command") ?? "") == "context-mode"
+                match oe_child(t, at, "args") {
+                    .Some(args) => for a in oe_children(t, args.val) {
+                        if (oe_text_at(t, a.val, a.end) ?? "") == "context-mode" { old = true }
+                    },
+                    .None => {},
+                }
+                if old { out.push(oe_report(file, "servers.context-mode", OE_R_VSCODE_MCP)) }
+            },
+            .None => {},
+        }
+        let sessions = std.path.join(project, ".github/context-mode/sessions")
+        if oe_through_link(project, sessions) {
+            out.push(oe_report(sessions, "", OE_R_LINK))
+        } else {
+            oe_data(sessions, OE_R_DATA, mut out)
+        }
+    }
+    oe_data(std.path.join(home, ".vscode/context-mode/sessions"), OE_R_DATA, mut out)
+}
+
+fn oe_kiro(dir: str, project: str, mut out: Vec<OeFound>) needs { std.sys.Fs } {
+    let agents = std.path.join(dir, "agents")
+    let names = pt_list_names(agents) ?? []
+    names.sort()
+    for name in names {
+        if !name.ends_with(".json") { continue }
+        let file = std.path.join(agents, name)
+        let t = oe_read(file)
+        if (oe_str_field(t, oe_ws(t, 0u64), "name") ?? "") == "context-mode" {
+            out.push(OeFound { file, at: "", reason: OE_R_KIRO_AGENT.clone(), act: .Delete })
+        } else if name == "default.json" {
+            for c in oe_flat(t, ["hooks"]) {
+                if oe_is_old_hook(c.command) { out.push(oe_cut_found(file, c.steps, OE_R_KIRO_HOOK)) }
+            }
+        }
+    }
+    let docs: Vec<str> = [std.path.join(dir, "steering/KIRO.md")]
+    if project != "" { docs.push(std.path.join(project, ".kiro/steering/KIRO.md")) }
+    for doc in docs { if pt_exists(doc) { out.push(oe_report(doc, "", OE_R_KIRO_STEERING)) } }
+}
+
+fn oe_pi(agent_dir: str, mut out: Vec<OeFound>) needs { std.sys.Fs } {
+    let file = std.path.join(agent_dir, "settings.json")
+    let t = oe_read(file)
+    let list = match oe_at(t, ["packages"]) { .Some(v) => v, .None => return }
+    // `pi install npm:context-mode` writes the 1.x text too, so the installed package decides.
+    let installed = oe_read(std.path.join(agent_dir, "npm/node_modules/context-mode/package.json"))
+    let version = oe_str_field(installed, oe_ws(installed, 0u64), "version") ?? ""
+    let current = version != "" && !version.starts_with("0.") && !version.starts_with("1.")
+    for p in oe_children(t, list) {
+        let spec = oe_text_at(t, p.val, p.end) ?? (oe_str_field(t, p.val, "source") ?? "")
+        if spec == "npm:context-mode" && !current { out.push(oe_cut_found(file, ["packages", p.key.clone()], OE_R_PI)) }
+        if spec == "git:github.com/mksglu/context-mode@release" { out.push(oe_report(file, "packages.${p.key}", OE_R_PI_GIT)) }
+    }
+}
+
+fn oe_opencode(dir: str, mut out: Vec<OeFound>) needs { std.sys.Fs } {
+    for name in ["opencode.jsonc", "opencode.json"] {
+        let file = std.path.join(dir, name)
+        let t = oe_read(file)
+        let list = match oe_at(t, ["plugin"]) { .Some(v) => v, .None => continue }
+        if t.byte(list) != '[' { continue }
+        for p in oe_children(t, list) {
+            let spec = oe_text_at(t, p.val, p.end) ?? ""
+            if spec == "context-mode" { out.push(oe_cut_found(file, ["plugin", p.key.clone()], OE_R_OPENCODE)) }
+            if spec == "git+https://github.com/mksglu/context-mode.git#release" {
+                out.push(oe_report(file, "plugin.${p.key}", OE_R_OPENCODE_GIT))
+            }
+        }
+        return
+    }
+}
+
+fn oe_codex(dir: str, mut out: Vec<OeFound>) needs { std.sys.Fs } {
+    let hooks = std.path.join(dir, "hooks.json")
+    for c in oe_nested(oe_read(hooks)) {
+        if oe_is_old_codex_hook(c.command) { out.push(oe_cut_found(hooks, c.steps, OE_R_CODEX_HOOK)) }
+    }
+    let file = std.path.join(dir, "config.toml")
+    for table in oe_toml_old(pt_read_text_lossy(file) ?? "") {
+        out.push(OeFound { file: file.clone(), at: "[${table.path}]", reason: OE_R_CODEX_TOML.clone(), act: .Tables })
+    }
+}
+
+fn oe_zcode(home: str, mut out: Vec<OeFound>) needs { std.sys.Fs } {
+    let config = std.path.join(home, ".zcode/cli/config.json")
+    for c in oe_flat(oe_read(config), ["hooks", "events"]) {
+        if c.command.contains(OE_HOOK_COMMAND) { out.push(oe_cut_found(config, c.steps, OE_R_ZCODE)) }
+    }
+    let hooks = std.path.join(home, ".zcode/cli/hooks.json")
+    for c in oe_nested(oe_read(hooks)) {
+        if c.command.contains(OE_HOOK_COMMAND) { out.push(oe_cut_found(hooks, c.steps, OE_R_ZCODE)) }
+    }
+}
+
+fn oe_everywhere(home: str, mut out: Vec<OeFound>) needs { std.sys.Env, std.sys.Fs } {
+    for name in ["content", "platform.json"] {
+        oe_data(std.path.join(std.path.join(home, ".context-mode"), name), OE_R_DATA_ROOT, mut out)
+    }
+    let tmp = env_nonempty("TMPDIR") ?? "/tmp"
+    for name in pt_list_names(tmp) ?? [] {
+        if name.starts_with("context-mode-") {
+            out.push(oe_report(tmp, "context-mode-*", OE_R_TMP))
+            return
+        }
+    }
+}
+
+fn oe_scan(agent: str, home: str, project: str) -> Vec<OeFound> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<OeFound> = []
+    if home == "" { return out }
+    let own = own_dirs(agent)
+    let dir = if agent == "qwen" || agent == "pi" || own.len() == 0u64 { std.path.join(home, ".${agent}") } else { own[0].clone() }
+    let data = std.path.join(dir, "context-mode")
+    if agent == "claude-code" || agent == "qwen" {
+        oe_settings(dir, mut out)
+        if agent == "claude-code" {
+            for ext in [".mjs", ".sh"] {
+                let file = std.path.join(dir, "hooks/${OE_CACHE_HEAL}${ext}")
+                if pt_exists(file) { out.push(OeFound { file, at: "", reason: OE_R_HEAL_FILE.clone(), act: .Delete }) }
+            }
+            let user = std.path.join(home, ".claude.json")
+            oe_mcp(user, oe_read(user), mut out)
+        }
+        oe_data(data, OE_R_DATA, mut out)
+    } else if agent == "codex" {
+        oe_codex(dir, mut out)
+        oe_data(data, OE_R_DATA, mut out)
+    } else if agent == "gemini" {
+        let file = std.path.join(dir, "settings.json")
+        for c in oe_nested(oe_read(file)) {
+            if c.command.contains("context-mode") { out.push(oe_cut_found(file, c.steps, OE_R_HOOK)) }
+        }
+        if pt_exists(data) { out.push(oe_report(data, "", OE_R_DATA_SHARED)) }
+    } else if agent == "copilot-cli" {
+        oe_hook_file(std.path.join(dir, "hooks/context-mode.json"), "", mut out)
+        oe_data(data, OE_R_DATA, mut out)
+    } else if agent == "vscode" {
+        oe_vscode(home, project, mut out)
+    } else if agent == "kiro" {
+        oe_kiro(dir, project, mut out)
+        oe_data(data, OE_R_DATA, mut out)
+    } else if agent == "pi" {
+        match sh_pi_agent_dir() { .Some(d) => oe_pi(d, mut out), .None => {} }
+        oe_data(data, OE_R_DATA, mut out)
+    } else if agent == "opencode" {
+        oe_opencode(dir, mut out)
+    } else if agent == "zcode" {
+        oe_zcode(home, mut out)
+    }
+    oe_everywhere(home, mut out)
+    out
+}
+
+// ---------- doctor ----------
+
+fn oe_doctor_row(agent: str, home: str, project: str) -> ShRow needs { std.sys.Env, std.sys.Fs } {
+    let found = oe_scan(agent, home, project)
+    if found.len() == 0u64 { return sh_pass("D4", "old entries", "no old entries") }
+    let detail = std.text.Builder.new()
+    let only_tmp = true
+    let i: u64 = 0u64
+    while i < found.len() {
+        if i > 0u64 { detail.push_str("; ") }
+        detail.push_str(found[i].reason.clone())
+        if found[i].reason != OE_R_TMP { only_tmp = false }
+        i += 1u64
+    }
+    // An old entry does not stop 2.x, so the row is never FAIL. A temp file asks for no step at all.
+    ShRow {
+        id: "D4", label: "old entries", status: if only_tmp { "PASS" } else { "WARN" },
+        detail: detail.finish(), fix: if only_tmp { "" } else { "run ctx_upgrade" },
+    }
+}
+
+/// VS Code can run the Claude Code hooks of a repository too; then every hook fires twice.
+fn oe_double_fire_row(agent: str, project: str) -> ShRow needs { std.sys.Fs } {
+    let pass = sh_pass("D5b", "double-fire", "no double hooks")
+    if project == "" || (agent != "claude-code" && agent != "vscode") { return pass }
+    let claude = oe_read(std.path.join(project, ".claude/settings.json"))
+    let on = match oe_at(claude, ["hooks"]) { .Some(at) => oe_children(claude, at).len() > 0u64, .None => false }
+    let code = oe_read(std.path.join(project, ".vscode/settings.json"))
+    let shared = match oe_child(code, oe_ws(code, 0u64), "chat.useClaudeHooks") {
+        .Some(c) => code[c.val..c.end] == "true",
+        .None => false,
+    }
+    if !(on && shared) { return pass }
+    sh_fail("D5b", "double-fire", "both Claude Code hooks and VS Code chat.useClaudeHooks are active for this repo", "disable chat.useClaudeHooks or the Claude Code hooks block")
+}
+
+// ---------- upgrade ----------
+
+/// Replace a file in one step. The new file has the old one's mode from the start, and a linked file stays linked.
+fn oe_replace(path: str, text: str) -> bool needs { std.sys.Fs, ShimSafe } {
+    let real = match realpath(path) { .Some(r) => r, .None => return false }
+    let tmp = "${real}.${new_uuid()}.tmp"
+    let tb = std.bytes.of_str(tmp)
+    let rb = std.bytes.of_str(real)
+    if ShimSafe.create_like(tb.view_of(), rb.view_of()) != 0i32 { return false }
+    let wrote: Result<(), std.sys.IoError> = try { std.sys.Fs.write(tmp.clone(), std.bytes.of_str(text.clone()))? }
+    if wrote is .Ok(_) && ShimSafe.rename(tb.view_of(), rb.view_of()) == 0i32 { return true }
+    let _ = ShimSafe.unlink(tb.view_of())
+    false
+}
+
+fn oe_move_aside(path: str) -> Option<str> needs { std.sys.Fs, ShimSafe } {
+    let to = "${path}${OE_ASIDE}"
+    let n: u64 = 2u64
+    while (try { std.sys.Fs.lstat(to.clone())? }) is .Ok(_) {
+        to = "${path}${OE_ASIDE}-${n}"
+        n += 1u64
+    }
+    let from_b = std.bytes.of_str(path)
+    let to_b = std.bytes.of_str(to)
+    if ShimSafe.rename(from_b.view_of(), to_b.view_of()) == 0i32 { .Some(to) } else { .None }
+}
+
+/// Cut every found entry of one file in one write. Later list items go first, so the earlier positions still hold.
+fn oe_cut_file(file: str, found: Vec<OeFound>) -> bool needs { std.sys.Fs, ShimSafe } {
+    let text = oe_read(file)
+    let i = found.len()
+    while i > 0u64 {
+        i -= 1u64
+        if found[i].file != file { continue }
+        match found[i].act {
+            .Cut { steps } => match oe_cut(text, oe_steps(steps, [])) {
+                .Some(next) => { text = next },
+                .None => return false,
+            },
+            _ => {},
+        }
+    }
+    oe_parses(text) && oe_replace(file, text)
+}
+
+/// Take out what the scan found: one change-table row for each.
+fn oe_remove(agent: str, home: str, project: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, ShimSafe } {
+    let found = oe_scan(agent, home, project)
+    let rows: Vec<str> = []
+    let done = std.Map.new<str, bool>()
+    let i: u64 = 0u64
+    while i < found.len() {
+        let f = found[i]
+        let after = match f.act {
+            .Report => "report only: remove it by hand if you no longer use it",
+            .Delete => {
+                let b = std.bytes.of_str(f.file)
+                if ShimSafe.unlink(b.view_of()) == 0i32 { SH_UPGRADE_REMOVED } else { OE_NOT_WRITTEN }
+            },
+            .Aside => match oe_move_aside(f.file) { .Some(to) => "moved aside to ${to}", .None => OE_NOT_WRITTEN },
+            .Cut { .. } => {
+                let ok = match (try { done.get(f.file.clone())? }) { .Ok(v) => v, .Err(_) => oe_cut_file(f.file, found) }
+                done.insert(f.file.clone(), ok)
+                if ok { SH_UPGRADE_REMOVED } else { OE_NOT_WRITTEN }
+            },
+            .Tables => {
+                let ok = match (try { done.get(f.file.clone())? }) {
+                    .Ok(v) => v,
+                    .Err(_) => oe_replace(f.file, oe_toml_cut(pt_read_text_lossy(f.file) ?? "")),
+                }
+                done.insert(f.file.clone(), ok)
+                if ok { SH_UPGRADE_REMOVED } else { OE_NOT_WRITTEN }
+            },
+        }
+        rows.push(sh_upgrade_row(if f.at == "" { f.file } else { "${f.file}: ${f.at}" }, f.reason, after))
+        i += 1u64
+    }
+    rows
+}
+
+const OE_NOT_WRITTEN: str = "write failed, left as it was"

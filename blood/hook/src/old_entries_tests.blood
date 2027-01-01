@@ -1,0 +1,42 @@
+namespace context_mode_hook
+
+test "an entry is cut out of JSON with comments and the rest keeps its bytes" {
+    let t = "{ // [a]\n \"p\": [\"x\", /* , */ \"y\", \"z\"], \"q\": {\"a,}\": 1, \"b\": [2]} }"
+    assert oe_parses(t)
+    assert (oe_cut(t, ["p", "0"]) ?? "") == "{ // [a]\n \"p\": [\"y\", \"z\"], \"q\": {\"a,}\": 1, \"b\": [2]} }"
+    assert (oe_cut(t, ["p", "2"]) ?? "") == "{ // [a]\n \"p\": [\"x\", /* , */ \"y\"], \"q\": {\"a,}\": 1, \"b\": [2]} }"
+    assert (oe_cut(t, ["q", "a,}"]) ?? "") == "{ // [a]\n \"p\": [\"x\", /* , */ \"y\", \"z\"], \"q\": {\"b\": [2]} }"
+    assert (oe_cut(t, ["q"]) ?? "") == "{ // [a]\n \"p\": [\"x\", /* , */ \"y\", \"z\"] }"
+    assert oe_cut(t, ["q", "none"]) is .None
+    assert (oe_cut("[1,]", ["0"]) ?? "") == "[]"
+    assert oe_cut("{}", ["a"]) is .None
+}
+
+test "text that is not JSON never counts as settings" {
+    assert !oe_parses("{ \"a\": [1, 2 }")
+    assert !oe_parses("{ \"a\": \"open")
+    assert !oe_parses("")
+    assert !oe_parses("{} tail")
+    assert oe_parses("{ \"ключ\": \"значение 😀\", } // end")
+}
+
+test "an old Codex section is cut and a header inside a string is not one" {
+    let keep = "[features]\nhooks = true\nnote = \"\"\"\n[mcp_servers.context-mode]\n\"\"\"\nlist = [\n  [1],\n]\n\n"
+    let old = "[mcp_servers.context-mode] # v1\ncommand = \"context-mode\"\n\n[mcp_servers.\"context-mode\".tools.x]\napproval_mode = \"approve\"\n\n"
+    let other = "[mcp_servers.context-mode-two]\ncommand = 'hook'\n"
+    assert oe_toml_cut("${keep}${old}${other}") == "${keep}${other}"
+    let now = "[mcp_servers.context-mode]\ncommand = \"/x/hook\"\nargs = [\"server\", \"--agent\", \"codex\"]\n\n[mcp_servers.context-mode.tools.x]\napproval_mode = \"approve\"\n"
+    assert oe_toml_cut(now) == now
+    let node = "[mcp_servers.context-mode]\ncommand = '/usr/bin/node'\nargs = ['/p/server.mjs']\n"
+    assert oe_toml_cut(node) == node
+    assert oe_toml_cut("") == ""
+}
+
+test "a hook is old by its command and a person's own script is not" {
+    assert oe_is_old_hook("context-mode hook claude-code stop")
+    assert oe_is_old_hook("node /x/context-mode/hooks/pretooluse.mjs")
+    assert !oe_is_old_hook("/x/context-mode/hook --agent claude-code")
+    assert !oe_is_old_hook("node pretooluse.mjs")
+    assert oe_is_old_codex_hook("node C:\\x\\hooks\\codex\\stop.mjs")
+    assert !oe_is_old_codex_hook("node /home/p/.agents/hooks/codex/guard.mjs")
+}

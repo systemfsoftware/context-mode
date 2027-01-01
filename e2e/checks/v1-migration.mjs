@@ -186,7 +186,9 @@ async function main() {
   // D-FU-RM-GEMINI-1: Gemini reads only <ext>/hooks/hooks.json, and its commands name the script as
   // ${extensionPath}${/}hook.mjs; the host fills both, so the check does the same (as windows-hosts.mjs does).
   const hooksFile = path.join(RELEASE_OUT, "hooks", agent === "gemini" ? "hooks.json" : `${agent}.json`);
-  const hostFill = (cmd) => cmd.split("${extensionPath}").join(RELEASE_OUT).split("${/}").join(path.sep);
+  // The other shipped files name the program `hook`; setup writes its absolute path there.
+  const hostFill = (cmd) => (cmd.startsWith("hook ") ? path.join(RELEASE_OUT, cmd) : cmd)
+    .split("${extensionPath}").join(RELEASE_OUT).split("${/}").join(path.sep);
   const commands = existsSync(hooksFile) ? commandsOf(JSON.parse(readFileSync(hooksFile, "utf8"))).map(hostFill) : [];
   step("hook-commands", commands.length > 0, hooksFile);
   const payload = JSON.stringify(fixturePayload(project));
