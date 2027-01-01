@@ -548,14 +548,14 @@ describe("ADR-0018: contracts (concurrent)", { concurrency: CONC }, () => {
 });
 
 // D-REPLACE-TRIGGER-CONST-1 (amends D-R48-TRIGGER-1, #1326): owner rule "ana kural hicbir zaman flag env kullanmiyoruz".
-// REPLACE_TRIGGER_BYTES is the constant 4096 (the bench default); no env value changes it, in any process.
-test("D-REPLACE-TRIGGER-CONST-1: REPLACE_TRIGGER_BYTES is 4096 whatever CTX_REPLACE_TRIGGER_BYTES holds", () => {
-  assert.equal(C.REPLACE_TRIGGER_BYTES, 4096);
+// REPLACE_TRIGGER_BYTES is the constant 8192 (D-CUT-KEEPS-ENOUGH-1); no env value changes it, in any process.
+test("D-REPLACE-TRIGGER-CONST-1: REPLACE_TRIGGER_BYTES is 8192 whatever CTX_REPLACE_TRIGGER_BYTES holds", () => {
+  assert.equal(C.REPLACE_TRIGGER_BYTES, 8192);
   const url = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), "..", "src", "core", "contracts", "constants.ts")).href;
   const probe = `const m = await import(${JSON.stringify(url)}); process.stdout.write(String(m.REPLACE_TRIGGER_BYTES));`;
   for (const value of ["8192", "1e9", "1"]) {
     const r = spawnSync(process.execPath, ["--input-type=module", "-e", probe], { encoding: "utf8", env: { ...process.env, CTX_REPLACE_TRIGGER_BYTES: value } });
     assert.equal(r.status, 0, r.stderr);
-    assert.equal(r.stdout, "4096", `CTX_REPLACE_TRIGGER_BYTES=${value} must not change the trigger`);
+    assert.equal(r.stdout, "8192", `CTX_REPLACE_TRIGGER_BYTES=${value} must not change the trigger`);
   }
 });

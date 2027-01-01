@@ -206,3 +206,13 @@ test "native meta take deletes inside its transaction and returns the old value 
         close_store(store)
     }
 }
+
+test "a wrapped prompt keeps the person's words and drops the runtime's text" {
+    let head = "[CURRENT DATE] today\n[RULES] the header is CURRENT USER REQUEST\n(a note) "
+    assert sp_person_words("${head}[CURRENT USER REQUEST -- respond to this]\n[from: desk]\nfix the login\ntest") == "fix the login\ntest"
+    assert sp_person_words("${head}[CURRENT USER REQUEST \u{2014} respond to this]\nfix it") == "fix it"
+    assert sp_person_words("fix [CURRENT USER REQUEST -- respond to this]\nthis") == "fix [CURRENT USER REQUEST -- respond to this]\nthis"
+    assert sp_person_words("[note] plain words") == "[note] plain words"
+    assert sp_person_words("${head}[CURRENT USER REQUEST -- respond to this]\n  ") == "${head}[CURRENT USER REQUEST -- respond to this]\n  "
+    assert sp_person_words("") == ""
+}

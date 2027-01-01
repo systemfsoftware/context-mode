@@ -2,10 +2,10 @@ namespace context_mode_hook
 
 // PostToolUse decision, journal, and encode, a port of src/core/hooks/dispatch.ts + adapters.
 
-const PC_REPLACE_TRIGGER_BYTES: i64 = 4096i64
-const PC_REPLACE_RETURN_BYTES: i64 = 96i64
-const PC_REPLACE_CHUNK_BYTES: i64 = 48i64
-const PC_SHAPE_RETURN_BYTES: i64 = 256i64
+const PC_REPLACE_TRIGGER_BYTES: i64 = 8192i64
+const PC_REPLACE_RETURN_BYTES: i64 = 1024i64
+const PC_REPLACE_CHUNK_BYTES: i64 = 256i64
+const PC_SHAPE_RETURN_BYTES: i64 = 1024i64
 const PC_SYNC_INDEX_MAX_BYTES: i64 = 65536i64
 const PC_OUTPUT_CAP: i64 = 16384i64
 const PC_ECHO_MAX_BYTES: i64 = 256i64
