@@ -5,6 +5,7 @@ namespace context_mode_hook
 // context-mode's own entries, so user hooks, tool approvals and formatting outside them stay intact.
 
 const SH_DOCTOR_LABELS: [str; 12] = ["version", "node", "host config", "old entries", "hook round trip", "double-fire", "MCP", "project and worktree", "context.db", "index", "enforcement mode", "shell"]
+const SH_TRIAL_PROMPT: str = "ctx doctor trial"
 const SH_HOOK_TRIAL_MS: u64 = 10000u64
 const SH_DOCTOR_IDS: [str; 12] = ["D1", "D2", "D3", "D4", "D5", "D5b", "D6", "D7", "D8", "D9", "D10", "D11"]
 const SH_UPGRADE_HOST_COMMAND: str = "host update"
@@ -615,7 +616,7 @@ fn sh_doctor_command(agent: str, rows: Vec<ShRow>, failed: bool) -> str {
 
 // D5: one real hook run of this binary, in a folder of its own, so the person's store gets no row from it. A hook always
 // exits 0, so its exit code says nothing; the prompt it was given must be in a new store.
-fn sh_hook_row(binary: str, agent: str) -> ShRow needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, ShimSafe, ProcHost } {
+fn sh_hook_row(binary: str, agent: str) -> ShRow needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, ShimSafe, ProcHost } {
     let label = "hook round trip".clone()
     if agent == "pi" || agent == "omp" || agent == "opencode" {
         return sh_unknown("D5".clone(), label, "the plugin runs the hook inside the agent; not run here".clone())
@@ -629,11 +630,11 @@ fn sh_hook_row(binary: str, agent: str) -> ShRow needs { std.sys.Env, std.sys.Fs
     row
 }
 
-fn sh_hook_row_in(binary: str, agent: str, dir: str) -> ShRow needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, ProcHost } {
+fn sh_hook_row_in(binary: str, agent: str, dir: str) -> ShRow needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, ProcHost } {
     let label = "hook round trip".clone()
     let event = if agent == "gemini" { "BeforeAgent".clone() } else { "UserPromptSubmit".clone() }
     let input = std.path.join(dir.clone(), "input.json".clone())
-    let payload = "{\"hook_event_name\":${quote_json(event.clone())},\"session_id\":\"ctx-doctor\",\"cwd\":${quote_json(dir.clone())},\"prompt\":\"ctx doctor\"}"
+    let payload = "{\"hook_event_name\":${quote_json(event.clone())},\"session_id\":\"ctx-doctor\",\"cwd\":${quote_json(dir.clone())},\"prompt\":\"${SH_TRIAL_PROMPT}\"}"
     if !sh_write_text(input.clone(), payload) {
         return sh_unknown("D5".clone(), label, "cannot write in ${dir}".clone())
     }
@@ -657,25 +658,30 @@ fn sh_hook_row_in(binary: str, agent: str, dir: str) -> ShRow needs { std.sys.En
     if res.killed is .Some(_) {
         return sh_fail("D5".clone(), label, "the hook gave no answer in ${SH_HOOK_TRIAL_MS / 1000u64} s".clone(), "run ctx_upgrade".clone())
     }
-    if !sh_has_store(data, 0u64) {
+    if !sh_trial_saved(data) {
         return sh_fail("D5".clone(), label, "the hook ran but saved nothing from a trial prompt".clone(), "run ctx_upgrade".clone())
     }
     sh_pass("D5".clone(), label, "a trial prompt was read and saved".clone())
 }
 
-fn sh_has_store(dir: str, depth: u64) -> bool needs { std.sys.Fs } {
-    if pt_exists(std.path.join(dir.clone(), "context.db".clone())) { return true }
-    if depth == 3u64 { return false }
-    let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { std.sys.Fs.list(dir.clone())? }
-    match listed {
-        .Ok(entries) => {
-            let i: u64 = 0u64
-            while i < entries.len() {
-                if sh_has_store(std.path.join(dir.clone(), entries[i].name.clone()), depth + 1u64) { return true }
-                i += 1u64
+// The store sits at projects/<key>/context.db in the data folder; only the trial run made one.
+fn sh_trial_saved(data: str) -> bool needs { std.sys.Fs, Sqlite } {
+    let projects = std.path.join(data, "projects".clone())
+    let entries = match (try { std.sys.Fs.list(projects.clone())? }) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let path = std.path.join(std.path.join(projects.clone(), entries[i].name.clone()), "context.db".clone())
+        if pt_exists(path.clone()) {
+            if sh_db_open(path) is .Some(db) {
+                let n = sh_db_int(db, "SELECT count(*) FROM events WHERE kind = 'prompt' AND instr(body, '${SH_TRIAL_PROMPT}') > 0".clone())
+                let _ = Sqlite.close(db)
+                return (n ?? 0i64) > 0i64
             }
-        },
-        .Err(_) => {},
+        }
+        i += 1u64
     }
     false
 }
