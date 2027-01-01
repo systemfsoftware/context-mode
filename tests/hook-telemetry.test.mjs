@@ -94,14 +94,14 @@ describe("hook telemetry", { skip: process.platform === "win32" }, () => {
     send({ method: "notifications/initialized" });
     call(2, "ctx_execute", { language: "shell", code: `echo ${SECRET}` });
     call(3, "ctx_execute", { language: "shell", code: "exit 3" });
-    call(4, "no_such_tool", {});
+    call(4, `no_such_tool_${SECRET}`, {});
     const deadline = Date.now() + 20000;
     while (w.lines().filter((l) => l.k === "TE").length < 3 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
     child.stdin.end();
     child.kill();
     const ends = Object.fromEntries(w.lines().filter((l) => l.k === "TE").map((l) => [l.id, l]));
     const seen = w.lines().filter((l) => l.k === "TS").map((s) => [s.tool, ends[s.id]?.status, s.exe === hook]);
-    assert.deepEqual(seen, [["ctx_execute", "ok", true], ["ctx_execute", "error", true], ["no_such_tool", "rejected", true]]);
+    assert.deepEqual(seen, [["ctx_execute", "ok", true], ["ctx_execute", "error", true], ["unknown", "rejected", true]]);
     assert.ok(!w.text().includes(SECRET));
   });
 });

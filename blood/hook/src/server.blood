@@ -605,7 +605,9 @@ fn handle_tools_call(
         .Some(v) => v,
         .None => "".clone(),
     }
-    telemetry_tool_start(id_raw.clone(), name.clone(), agent.clone())
+    // A name the host made up is not written: it can hold anything.
+    let known = if tool_dispatch_owns(name.clone()) { name.clone() } else { "unknown".clone() }
+    telemetry_tool_start(id_raw.clone(), known, agent.clone())
     if tool_dispatch_owns(name.clone()) {
         match tool_dispatch_params_error(name.clone(), params_raw.clone()) {
             .Some(msg) => {
