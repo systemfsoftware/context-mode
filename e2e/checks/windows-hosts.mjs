@@ -175,20 +175,23 @@ function tomlServer(file) {
 
 // ---------- per-host config readers ----------
 
+// The one native program: every hook command, and the tool server as `hook server`.
+const HOOK_BIN = "hook";
+
 /** The place the host runs the package from, for ${CLAUDE_PLUGIN_ROOT} / ${extensionPath}. */
 function hostRoot(id, home, notes) {
   let found;
   if (id === "claude-code") {
-    const hook = findFile(path.join(home, ".claude", "plugins"), "hook.mjs");
+    const hook = findFile(path.join(home, ".claude", "plugins"), HOOK_BIN);
     found = hook && path.dirname(hook);
   } else if (id === "gemini" || id === "qwen") {
     const ext = path.join(home, id === "gemini" ? ".gemini" : ".qwen", "extensions", "context-mode");
-    if (existsSync(path.join(ext, "hook.mjs"))) found = ext;
+    if (existsSync(path.join(ext, HOOK_BIN))) found = ext;
     else if (existsSync(ext)) {
       for (const f of readdirSync(ext)) { // a linked extension records its source folder
         if (!f.includes("install") || !f.endsWith(".json")) continue;
         const src = readJson(path.join(ext, f)).source;
-        if (typeof src === "string" && existsSync(path.join(src, "hook.mjs"))) found = src;
+        if (typeof src === "string" && existsSync(path.join(src, HOOK_BIN))) found = src;
       }
     }
   }
@@ -211,8 +214,8 @@ function registeredHook(id, home, project, notes, env = process.env) {
   else if (id === "kiro") file = path.join(home, ".kiro", "hooks", "context-mode.json");
   else if (id === "zcode") file = path.join(home, ".zcode", "cli", "config.json");
   if (!file) { // pi, opencode, omp: in-process plugins, no hook command in the host config
-    notes.push("in-process agent: no hook command in the host config; ran hook.mjs from the package as doctor hook-runs does");
-    return `"${process.execPath}" "${path.join(pkgDir, "hook.mjs")}" --agent ${id}`;
+    notes.push("in-process agent: no hook command in the host config; ran the packaged hook binary as doctor hook-runs does");
+    return `"${path.join(pkgDir, HOOK_BIN)}" --agent ${id}`;
   }
   if (!existsSync(file)) throw new Error(`host hook file ${file} does not exist`);
   const cmds = hookCommands(readJson(file), spec.event);
@@ -240,8 +243,8 @@ function registeredServer(id, home, project, notes, env = process.env) {
     }
     case "pi":
     case "omp":
-      notes.push(id + " needs no MCP entry (docs/install/" + id + ".md); ran the packaged server.mjs");
-      return { command: process.execPath, args: [path.join(pkgDir, "server.mjs"), "--agent", id] };
+      notes.push(id + " needs no MCP entry (docs/install/" + id + ".md); ran the packaged hook server");
+      return { command: path.join(pkgDir, HOOK_BIN), args: ["server", "--agent", id] };
     default: throw new Error(`unknown agent ${id}`);
   }
 }
