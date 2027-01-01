@@ -332,6 +332,10 @@ describe("GP11 doctor and upgrade", () => {
     assert.deepEqual(body, [...rows, ...rest], "rows come before the command line");
     const shape = { header: lines.slice(0, 2), checks: rows.map((l) => l.split(" | ")[0].slice(2)) };
     checkGolden("GP11", "doctor-table-golden", normalize(shape, { home, proj: repo }));
+    // D-DOCTOR-REAL-1: D5 ran the hook, and its trial prompt stayed out of the person's stores.
+    assert.match(rows.find((l) => l.startsWith("| D5 ")) ?? "", /\| PASS \| a trial prompt was read and saved \|/);
+    const stores = readdirSync(home, { recursive: true }).filter((f) => f.endsWith("context.db") || f.endsWith("context.db-wal"));
+    for (const f of stores) assert.ok(!readFileSync(path.join(home, f)).includes("ctx doctor trial"), `${f} holds the trial prompt`);
   });
 
   test("[M5] GP11/stale-schema-and-integrity-check-distinct: D8 reports which of the two failed", async (t) => {
