@@ -1,6 +1,7 @@
 {
   "name": "context-mode",
   "version": "2.2.9",
+  "packageManager": "pnpm@12.9.0",
   "type": "module",
   "description": "Context window saver for 11 coding agents. Local and free: sandboxed code execution, FTS5 search, session continuity.",
   "author": "Mert Koseoglu",
@@ -34,6 +35,7 @@
   "scripts": {
     "build": "node scripts/v1-upgrade-stop.mjs",
     "build:release": "node build/build.mjs --out release-out",
+    "generate": "node build/build.mjs --generated-only",
     "typecheck": "tsc --noEmit",
     "gate": "node scripts/gate.mjs",
     "e2e": "node e2e/cases/run.mjs"
@@ -44,6 +46,7 @@
     "esbuild": "0.24.0",
     "htmlparser2": "^12.0.0",
     "toml-eslint-parser": "1.0.3",
+    "turbo": "^2.11.14",
     "typescript": "^5.7.0",
     "zod": "^3.25.0"
   },

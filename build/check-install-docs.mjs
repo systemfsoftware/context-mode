@@ -151,7 +151,7 @@ export function checkSimplePages(pages) {
     const base = path.basename(name);
     if (path.resolve(DIR, name) === rootReadme) {
       const lines = fencedLines(text);
-      for (const line of ["npm install --no-package-lock", "nix develop -c node build/build.mjs --out release-out", "npm i -g ./release-out", "context-mode setup"]) {
+      for (const line of ["nix develop -c pnpm install --frozen-lockfile", "nix develop -c node build/build.mjs --out release-out", "npm i -g ./release-out", "context-mode setup"]) {
         if (!lines.includes(line)) bad.push(`${name} needs the from-source command: ${line}`);
       }
       continue;

@@ -1,4 +1,5 @@
 node_modules/
+.turbo/
 # v1 tsc outDir; v2 build scripts in build/ are tracked (impl/13 §2)
 /build/*
 !/build/build.mjs
