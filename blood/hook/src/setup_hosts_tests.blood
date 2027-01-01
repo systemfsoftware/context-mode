@@ -1,0 +1,27 @@
+namespace context_mode_hook
+
+test "the doctor's hook row fails when the program saves nothing" {
+    provide { Sqlite, std.sys.Host, ShimSafe, std.os.Libc, ProcHost } {
+        let silent = sh_hook_row("/bin/true".clone(), "claude-code".clone())
+        assert silent.status == "FAIL"
+        assert silent.detail == "the hook ran but saved nothing from a trial prompt"
+        assert sh_hook_row("/no/such/hook".clone(), "claude-code".clone()).status == "FAIL"
+    }
+}
+
+test "the doctor's hook row claims nothing for an agent whose plugin runs the hook" {
+    provide { Sqlite, std.sys.Host, ShimSafe, std.os.Libc, ProcHost } {
+        assert sh_hook_row("/bin/true".clone(), "opencode".clone()).status == "UNKNOWN"
+    }
+}
+
+test "a store without the trial prompt does not count as saved" {
+    provide { Sqlite, std.sys.Host, ShimSafe } {
+        let dir = exe_mkdtemp() ?? ""
+        assert dir != ""
+        assert sh_write_text(std.path.join(dir.clone(), "projects/k/context.db".clone()), "".clone())
+        let saved = sh_trial_saved(dir.clone())
+        sh_rm_tree(dir)
+        assert !saved
+    }
+}
