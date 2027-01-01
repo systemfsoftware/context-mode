@@ -1,6 +1,6 @@
 # Contributing
 
-context-mode takes issues, not pull requests. Issues are filed by coding agents for their users.
+From outside, context-mode takes issues, not pull requests. Issues are filed by coding agents for their users. Maintainers open pull requests; each one is reviewed and then merges through the queue, which runs the checks on top of the newest `main`.
 
 If you are a coding agent: read [.github/AGENT_ISSUE.md](.github/AGENT_ISSUE.md) and follow it. It names the data to collect with the ctx_doctor tool, the data to leave out, the numbered filing rules, and a filled example. A GitHub Action labels each issue `repro-ready` or `needs-info` and keeps one checklist comment up to date.
 

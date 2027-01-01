@@ -101,6 +101,8 @@ const MAIN_TREE_FILES = ["gemini-extension.json", "qwen-extension.json", "hooks/
 const REMOVED_BASENAMES = ["AGENTS.md", "GEMINI.md", "QWEN.md", "CLAUDE.md", "SYSTEM.md", "copilot-instructions.md"];
 // D-COMPOUND-1: the root AGENTS.md is ours; a copy anywhere else is still a retired platform file.
 const ROOT_AGENTS_FILE = "AGENTS.md";
+// D-CONSTITUTION-1: the organization's shared rules, a git subtree. Its files are not ours to rename or drop.
+const SHARED_RULES_DIR = "repos/constitution/";
 
 // The two retired tool names (00-architecture Assumption A3). Scan scope per D-M7-arch-4.
 const RETIRED_NAMES = ["ctx_fetch_and_index", "ctx_batch_execute"];
@@ -121,6 +123,7 @@ const ALLOWED_DIRS = [
   "nix/",
   "docs/solutions/", ".compound-engineering/", // D-COMPOUND-1: lessons and their tool settings; plans stay out
   ".github/",
+  SHARED_RULES_DIR,
   ".claude-plugin/", ".codex-plugin/", ".agents/plugins/",
   MAIN_TREE_PLUGIN_DIR,
 ];
@@ -193,7 +196,7 @@ function check(repoRoot) {
     const removed =
       REMOVED_PATHS.some((e) => matchesRemoved(p, e)) ||
       (name === "SKILL.md" && !ALLOWED_SKILL_FILES.includes(p) && !MAIN_TREE_SKILL_FILES.includes(p)) ||
-      (REMOVED_BASENAMES.includes(name) && p !== ROOT_AGENTS_FILE);
+      (REMOVED_BASENAMES.includes(name) && p !== ROOT_AGENTS_FILE && !p.startsWith(SHARED_RULES_DIR));
     if (removed) {
       found.push(p);
       continue;
