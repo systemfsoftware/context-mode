@@ -83,10 +83,12 @@ A program that runs Claude Code for you may restart it, and the same chat then g
 Such a program may also put its own text around a person's message, or send notices of its own. Then it can say who wrote each message, and only the person's words set the task and the search. Set `CONTEXT_MODE_TURNS` to a file, next to `CONTEXT_MODE_CHAT_ID`, and add one JSON line to the file just before each message:
 
 ```json
-{"v":1,"id":"m1","chat":"<chat name>","sha256":"<hex>","writer":"person","ranges":[{"start":120,"end":163}]}
+{"v":1,"id":"m1","chat":"chat-14","sha256":"276f22f40719fae01b10d31a9ef8994999d0f3825e1caf8e2b506e829594a9c4","writer":"person","ranges":[{"start":44,"end":63}]}
 ```
 
-`sha256` is the hash of the whole message as Claude Code gets it; text blocks are joined with a line break. `writer` is `person` for whoever gives the chat its work, or `host` for a notice. `ranges` are the UTF-8 byte offsets of that writer's own words, without the end. When the person takes a message back before any work was done, add `{"v":1,"chat":"<chat name>","of":"m1","state":"withdrawn"}`. When they stop it later, use `"state":"stopped"`. Either one counts from the next message or summary on. A message without a line is kept as one of an unknown writer, and `~/.context-mode/hook-errors.log` says so.
+That line is for the message `<rules>\nAnswer in short sentences.\n</rules>\nFix the login page.`, where each `\n` is a line break.
+
+`sha256` is the hash of the whole message as Claude Code gets it; text blocks are joined with a line break. `writer` is `person` for whoever gives the chat its work, or `host` for a notice. `ranges` are the UTF-8 byte offsets of that writer's own words, without the end. When the person takes a message back before any work was done, add `{"v":1,"chat":"chat-14","of":"m1","state":"withdrawn"}`. When they stop it later, use `"state":"stopped"`. Either one counts from the next message or summary on. A message without a line is kept as one of an unknown writer, and `~/.context-mode/hook-errors.log` says so.
 
 To see what a chat cost, run the plugin's `hook` program with `report` and the chat's history file. It counts model calls, input tokens, summaries, shortened results, and the text in messages by header. It prints names and sizes, never the text. Give it several files to also see the middle, lowest and highest run. With `--json` it prints the same for a program.
 
