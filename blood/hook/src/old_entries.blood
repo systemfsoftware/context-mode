@@ -66,8 +66,15 @@ struct OeCommand {
 
 // ---------- JSON with comments, by position ----------
 
-fn oe_ws(t: str, from: u64) -> u64 {
+fn oe_blanks(t: str, from: u64) -> u64 {
     let i = from
+    while i < t.len() && (t.byte(i) == ' ' || t.byte(i) == '\t' || t.byte(i) == '\n' || t.byte(i) == '\r') { i += 1u64 }
+    i
+}
+
+/// Past blanks and comments, and past a byte order mark at the start of a file.
+fn oe_ws(t: str, from: u64) -> u64 {
+    let i = if from == 0u64 && t.starts_with("\u{feff}") { 3u64 } else { from }
     while i < t.len() {
         let c = t.byte(i)
         if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
@@ -246,11 +253,13 @@ fn oe_cut(t: str, steps: Vec<str>) -> Option<str> {
         let end = all[k].end
         let after = oe_ws(t, end)
         if after < t.len() && t.byte(after) == ',' {
-            let next = if k + 1u64 < all.len() { all[k + 1u64].start } else { after + 1u64 }
-            return .Some("${t[0u64..all[k].start]}${t[next..t.len()]}")
+            // A note above the next item is about that item, so only blanks go with ours.
+            return .Some("${t[0u64..all[k].start]}${t[end..after]}${t[oe_blanks(t, after + 1u64)..t.len()]}")
         }
-        let from = if k > 0u64 { all[k - 1u64].end } else { all[k].start }
-        return .Some("${t[0u64..from]}${t[end..t.len()]}")
+        if k == 0u64 { return .Some("${t[0u64..all[k].start]}${t[end..t.len()]}") }
+        let comma = oe_ws(t, all[k - 1u64].end)
+        if oe_blanks(t, comma + 1u64) == all[k].start { return .Some("${t[0u64..comma]}${t[end..t.len()]}") }
+        return .Some("${t[0u64..comma]}${t[comma + 1u64..all[k].start]}${t[end..t.len()]}")
     }
     .None
 }
@@ -437,7 +446,7 @@ fn oe_read(path: str) -> str needs { std.sys.Fs } {
     }
     let text: Result<str, std.Malformed> = try std.text.from_utf8_slice(raw.view_of())
     match text {
-        .Ok(t) => if !t.starts_with("\u{feff}") && oe_parses(t) { t.clone() } else { "{}" },
+        .Ok(t) => if oe_parses(t) { t.clone() } else { "{}" },
         .Err(_) => "{}",
     }
 }

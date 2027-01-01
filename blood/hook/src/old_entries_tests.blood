@@ -3,13 +3,20 @@ namespace context_mode_hook
 test "an entry is cut out of JSON with comments and the rest keeps its bytes" {
     let t = "{ // [a]\n \"p\": [\"x\", /* , */ \"y\", \"z\"], \"q\": {\"a,}\": 1, \"b\": [2]} }"
     assert oe_parses(t)
-    assert (oe_cut(t, ["p", "0"]) ?? "") == "{ // [a]\n \"p\": [\"y\", \"z\"], \"q\": {\"a,}\": 1, \"b\": [2]} }"
+    assert (oe_cut(t, ["p", "0"]) ?? "") == "{ // [a]\n \"p\": [/* , */ \"y\", \"z\"], \"q\": {\"a,}\": 1, \"b\": [2]} }"
     assert (oe_cut(t, ["p", "2"]) ?? "") == "{ // [a]\n \"p\": [\"x\", /* , */ \"y\"], \"q\": {\"a,}\": 1, \"b\": [2]} }"
     assert (oe_cut(t, ["q", "a,}"]) ?? "") == "{ // [a]\n \"p\": [\"x\", /* , */ \"y\", \"z\"], \"q\": {\"b\": [2]} }"
     assert (oe_cut(t, ["q"]) ?? "") == "{ // [a]\n \"p\": [\"x\", /* , */ \"y\", \"z\"] }"
     assert oe_cut(t, ["q", "none"]) is .None
     assert (oe_cut("[1,]", ["0"]) ?? "") == "[]"
     assert oe_cut("{}", ["a"]) is .None
+    let notes = "[\n  1, // of 1\n  // of 2\n  2, // of 2 too\n  // of 3\n  3\n]"
+    assert (oe_cut(notes, ["0"]) ?? "") == "[\n  // of 1\n  // of 2\n  2, // of 2 too\n  // of 3\n  3\n]"
+    assert (oe_cut(notes, ["2"]) ?? "") == "[\n  1, // of 1\n  // of 2\n  2 // of 2 too\n  // of 3\n  \n]"
+    assert oe_parses(oe_cut(notes, ["2"]) ?? "")
+    let marked = "\u{feff}{\"a\": 1, \"b\": 2}"
+    assert oe_parses(marked)
+    assert (oe_cut(marked, ["a"]) ?? "") == "\u{feff}{\"b\": 2}"
 }
 
 test "text that is not JSON never counts as settings" {
