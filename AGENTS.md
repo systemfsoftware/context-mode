@@ -4,9 +4,9 @@ context-mode is a set of `ctx_*` tools and hooks for coding agents. The code is 
 
 ## Commands
 
-- Packages: `nix develop -c pnpm install`. Versions live in `pnpm-lock.yaml`.
+- Packages: `nix develop -c pnpm install --frozen-lockfile`. Versions live in `pnpm-lock.yaml`.
 - Build: `nix develop -c pnpm turbo run build:release`. An unchanged build comes from the local cache. The binary is `release-out/hook`.
-- Types: `pnpm turbo run typecheck`.
+- Types: `nix develop -c pnpm turbo run typecheck`.
 - One test file: `node --test tests/<file>.test.mjs`. End-to-end: `node e2e/cases/run.mjs --milestone M7`. Run both inside `nix develop`, after a build.
 - Blood tests: `cd blood && blood test -k <name>`, inside `nix develop`.
 

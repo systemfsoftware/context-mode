@@ -511,9 +511,12 @@ describe("ADR-0013 repo: CI installs", () => {
   test("every workflow installs the repository's packages from the lockfile, never with npm", () => {
     for (const f of ["ci", "release", "weekly"]) {
       const y = readFileSync(root + `.github/workflows/${f}.yml`, "utf8");
-      assert.ok(!/- run: npm install( &&|$)/m.test(y), `${f}.yml calls npm install`);
-      const installs = y.split("- run: pnpm install").length - 1;
-      assert.equal(y.split("- run: pnpm install --frozen-lockfile\n").length - 1, installs, `${f}.yml has an install that may change the lockfile`);
+      // A global install (`-g`) or one into its own folder (`--prefix`) fetches an agent CLI, not our packages.
+      const own = y.split("\n").filter((l) => !l.trim().startsWith("#") && /(^|[\s;&|])(npm|pnpm) (i|install|ci|add)\b/.test(l) && !/ (-g|--prefix)\b/.test(l));
+      for (const l of own) assert.equal(l.trim(), "- run: pnpm install --frozen-lockfile", `${f}.yml`);
+      for (const job of y.split(/^  (?=[a-z0-9_-]+:\n)/m).filter((j) => j.includes("run: pnpm "))) {
+        assert.ok(job.indexOf("uses: pnpm/action-setup@") > -1 && job.indexOf("uses: pnpm/action-setup@") < job.indexOf("run: pnpm "), `${f}.yml uses pnpm before it is set up`);
+      }
     }
   });
 
@@ -673,11 +676,6 @@ describe("ADR-0013 repo: scheduled workflows", () => {
     assert.ok(l.indexOf("- run: echo \"CM_OPENCODE2_DIR=${{ runner.temp }}/opencode2\" >> \"$GITHUB_ENV\"") < i, "CM_OPENCODE2_DIR is set before the step");
   });
 
-  // ADR-0026 M7 (D-OMP-CI-1): the real OMP 18.20.0 from its own install script on all 3 OS, before the v2 unit tests
-  // (the omp fire block in tests/0020-fire-omp) and with a step for the OMP e2e cases.
-
-  // D-OMP-CI-2: the windows-hosts job runs the omp row (setup, doctor) of e2e/checks/windows-hosts.mjs, so it installs
-  // OMP 18.20.0 with OMP's own script too (first main run 120ac299: omp setup + doctor "omp not on PATH" on ubuntu).
   // D-OMP-CI-3: the OMP fire block runs spawnSync (build, plugin link). In the shared process it blocked the 10 s MCP timer of the
   // VS Code setup check (CI run 43592877865). It runs in its own test file, so two processes share the load.
   test("the OMP fire block lives in its own test file, not in the plugin-and-extension fire file (D-OMP-CI-3)", () => {

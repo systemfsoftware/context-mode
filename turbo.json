@@ -11,8 +11,8 @@
       "dependsOn": ["generate"],
       "inputs": ["$TURBO_DEFAULT$", "!docs/**", "!tests/**", "!e2e/**", "!bench/**"],
       "outputs": ["release-out/**", "src/prompt/_generated.ts", "blood/hook/src/prompt_gen.blood"],
-      "env": ["BLOOD_CC", "SQLITE_AMALGAMATION", "NIX_LDFLAGS", "NIX_CFLAGS_COMPILE", "NIX_DYNAMIC_LINKER*"],
-      "passThroughEnv": ["NIX_*", "CPATH", "TMPDIR"],
+      "env": ["BLOOD_*", "SQLITE_AMALGAMATION", "CPATH", "NIX_*", "!NIX_BUILD_TOP", "!NIX_BUILD_CORES", "!NIX_LOG_FD"],
+      "passThroughEnv": ["NIX_BUILD_TOP", "NIX_BUILD_CORES", "TMPDIR"],
       "outputLogs": "new-only"
     },
     "typecheck": {

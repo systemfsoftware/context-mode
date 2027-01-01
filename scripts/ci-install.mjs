@@ -91,7 +91,11 @@ export function retryHostInstall({ label, attempt, waits = HOST_WAITS_MS, sleep 
   return { ok: false, tries, fault, text: last.text };
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url) && process.argv[2] === "--npm") {
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  if (process.argv[2] !== "--npm") {
+    console.error("usage: node scripts/ci-install.mjs --npm <npm args>");
+    process.exit(2);
+  }
   const args = process.argv.slice(3);
   const r = retryHostInstall({
     label: "npm " + args.join(" "),
