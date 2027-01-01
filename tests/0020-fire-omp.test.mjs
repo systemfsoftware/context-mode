@@ -151,7 +151,7 @@ describe("ADR-0020 fire, OMP host", { concurrency: CONC }, () => {
       for (const p of readdirSync(root)) {
         const f = join(root, p, "context.db");
         if (!existsSync(f)) continue;
-        const db = new DatabaseSync(f);
+        const db = new DatabaseSync(f, { timeout: 5000 }); // a hook may still be closing the store
         try { out.push(...db.prepare(sql).all()); } finally { db.close(); }
       }
       return out;

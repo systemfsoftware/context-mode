@@ -528,20 +528,22 @@ describe("ADR-0020 Windows hook shell command", { concurrency: CONC }, () => {
     }
   });
 
-  // Real PowerShell parser (pwsh runs on every OS; GitHub runners ship it): the line the Copilot app runs must parse and run.
+  // Real PowerShell parser (pwsh runs on every OS; GitHub runners ship it): the line for PowerShell must parse and run.
+  // The `command` field starts with a quoted path, which PowerShell reads as text. Windows has no native hook to start.
   const PWSH = ["pwsh", ...(process.platform === "win32" ? ["powershell.exe"] : [])].find((b) => spawnSync(b, ["-NoProfile", "-Command", "exit 0"], { windowsHide: true }).status === 0);
-  test("#1375 D-1375-COPILOT-WIN-1: pwsh -NoProfile -Command runs the copilot-cli and vscode command field", { skip: !PWSH && "pwsh not on PATH" }, () => {
+  test("#1375 D-1375-COPILOT-WIN-1: pwsh -NoProfile -Command runs the copilot-cli and vscode powershell field", { skip: !PWSH && "pwsh not on PATH" }, () => {
     const root = mkdtempSync(path.join(tmpdir(), "cm 1375 "));
     try {
       const dir = path.join(root, "pkg dir");
       mkdirSync(dir, { recursive: true });
       writeFileSync(path.join(dir, "hook.mjs"), "process.stdout.write('ran:' + process.argv.slice(2).join(' '));\n");
+      writeHookBinary(dir);
       const reg = buildRegistry({ home: root, pkgDir: dir, env: {}, platform: "win32" });
       for (const id of ["copilot-cli", "vscode"]) {
         const entry = hookEntries(reg.find((r) => r.id === id))[0];
-        const run = spawnSync(PWSH, ["-NoProfile", "-Command", entry.command], { encoding: "utf8", windowsHide: true, env: { ...process.env, PATH: path.dirname(process.execPath) + path.delimiter + process.env.PATH } });
+        const run = spawnSync(PWSH, ["-NoProfile", "-Command", entry.powershell], { encoding: "utf8", windowsHide: true, env: { ...process.env, PATH: path.dirname(process.execPath) + path.delimiter + process.env.PATH } });
         assert.equal(run.status, 0, id + ": " + run.stderr);
-        assert.equal(run.stdout.trim(), "ran:--agent " + id);
+        assert.equal(run.stdout.trim(), `ran:--agent ${id} --node ${process.execPath}`);
       }
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
