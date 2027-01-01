@@ -1635,7 +1635,8 @@ fn column_text_string(stmt: u64, col: i32) -> str needs { Sqlite } {
 }
 
 /// A hook saves without waiting for the disk: the write goes to the WAL file, and a server or a later checkpoint syncs
-/// it. A crashed program loses nothing; a power cut may lose the newest rows, and never damages the store.
+/// it. A crashed program loses nothing; a power cut may lose every row saved since the last sync, and never damages
+/// the store, which is always in WAL mode.
 pub fn store_no_disk_wait(store: u64) needs { Sqlite } {
     let _ = db_exec(store, "PRAGMA synchronous = NORMAL")
     let _ = Sqlite.keep_wal_on_close(store)
