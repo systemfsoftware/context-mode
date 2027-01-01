@@ -1,6 +1,7 @@
 Package {
     name: "context_mode_hook"
     entry: "context_mode_hook.main"
+    deps: [Dep { name: "shell_reader", source: .Path { path: "../shell" } }]
     caps: [.Fs, .Env, .Stdio, .Process, .Clock, .Scheduler]
     ffi: Ffi {
         symbols: ["cm_*"]

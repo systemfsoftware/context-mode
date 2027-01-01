@@ -192,12 +192,12 @@ fn ps_split_args(inner: str) -> Vec<str> {
         } else if ps_in_set(PS_CLOSERS, c) {
             depth -= 1
         } else if c == ',' && depth == 0 {
-            parts.push(pt_str_slice(inner, from, j))
+            parts.push(shell_reader.pt_str_slice(inner, from, j))
             from = j + 1
         }
         mut_j = j + 1
     }
-    parts.push(pt_str_slice(inner, from, n))
+    parts.push(shell_reader.pt_str_slice(inner, from, n))
     parts
 }
 
@@ -254,7 +254,7 @@ fn ps_end_stage(mut st: PsParseState) {
     ps_end_word(mut st)
     if st.stage.words.len() > 0 || st.stage.to_file {
         st.stages.push(PsStage {
-            words: pt_clone_strs(st.stage.words),
+            words: shell_reader.pt_clone_strs(st.stage.words),
             to_file: st.stage.to_file,
             chained: st.stage.chained,
         })
@@ -267,7 +267,7 @@ fn ps_clone_stages(items: Vec<PsStage>) -> Vec<PsStage> {
     let i: u64 = 0
     while i < items.len() {
         let s = items[i]
-        out.push(PsStage { words: pt_clone_strs(s.words), to_file: s.to_file, chained: s.chained })
+        out.push(PsStage { words: shell_reader.pt_clone_strs(s.words), to_file: s.to_file, chained: s.chained })
         i += 1
     }
     out
@@ -294,7 +294,7 @@ pub fn ps_parse(text: str) -> Vec<Vec<PsStage>> {
 }
 
 fn ps_parse_depth(text: str, depth: u64) -> Vec<Vec<PsStage>> {
-    if depth > PT_MAX_NEST_DEPTH {
+    if depth > shell_reader.PT_MAX_NEST_DEPTH {
         return []
     }
     let st = PsParseState {
@@ -314,13 +314,13 @@ fn ps_parse_depth(text: str, depth: u64) -> Vec<Vec<PsStage>> {
         if c == '\'' || c == '"' {
             let e = ps_quote_end(text, i)
             let end = if e < 0 { n } else { e.to_u64() }
-            let body = pt_str_slice(text, i + 1, end)
+            let body = shell_reader.pt_str_slice(text, i + 1, end)
             ps_grow(mut st, ps_unquote(body, c), true)
             mut_i = if e < 0 { n } else { end + 1 }
         } else if c == '`' {
             if i + 1 < n && text.byte(i + 1) != '\n' {
                 let ce = ps_char_end(text, i + 1)
-                ps_grow(mut st, pt_str_slice(text, i + 1, ce), false)
+                ps_grow(mut st, shell_reader.pt_str_slice(text, i + 1, ce), false)
                 mut_i = ce
             } else {
                 mut_i = i + 2
@@ -385,7 +385,7 @@ fn ps_parse_depth(text: str, depth: u64) -> Vec<Vec<PsStage>> {
         } else if c == '(' && st.has && st.bare && st.word.contains("::") {
             let e = ps_close_of(text, i)
             let end = if e < 0 { n } else { e.to_u64() }
-            let inner = pt_str_slice(text, i + 1, end)
+            let inner = shell_reader.pt_str_slice(text, i + 1, end)
             ps_end_word(mut st)
             let trimmed = inner.trim()
             let args: Vec<str> = if trimmed == "" { [] } else { ps_split_args(inner) }
@@ -409,8 +409,8 @@ fn ps_parse_depth(text: str, depth: u64) -> Vec<Vec<PsStage>> {
             || ((c == '$' || c == '@') && i + 1 < n && ps_in_set(PS_OPENERS, text.byte(i + 1)) && text.byte(i + 1) != '[') {
             if c == '[' && !st.has {
                 let e0 = ps_close_of(text, i)
-                if e0 >= 0 && pt_at(text, e0.to_u64() + 1, "::") {
-                    ps_grow(mut st, pt_str_slice(text, i, e0.to_u64() + 1), false)
+                if e0 >= 0 && pd_starts_with_at_byte(text, e0.to_u64() + 1, "::") {
+                    ps_grow(mut st, shell_reader.pt_str_slice(text, i, e0.to_u64() + 1), false)
                     mut_i = e0.to_u64() + 1
                     continue
                 }
@@ -418,12 +418,12 @@ fn ps_parse_depth(text: str, depth: u64) -> Vec<Vec<PsStage>> {
             let open = if c == '$' || c == '@' { i + 1 } else { i }
             let e = ps_close_of(text, open)
             let end = if e < 0 { n } else { e.to_u64() }
-            ps_grow(mut st, pt_str_slice(text, i, if e < 0 { n } else { end + 1 }), true)
+            ps_grow(mut st, shell_reader.pt_str_slice(text, i, if e < 0 { n } else { end + 1 }), true)
             mut_i = if e < 0 { n } else { end + 1 }
         } else {
             let raw_end = ps_plain_end(text, i, st.has)
             let ce = if raw_end > i { raw_end } else { i + 1 }
-            ps_grow(mut st, pt_str_slice(text, i, ce), false)
+            ps_grow(mut st, shell_reader.pt_str_slice(text, i, ce), false)
             mut_i = ce
         }
     }
@@ -447,16 +447,16 @@ fn ps_first_word(text: str, depth: u64) -> Option<str> {
 
 fn ps_cmd_name(word: str) -> str {
     let k: i64 = -1
-    match pt_rfind_opt(word, "\\") {
+    match shell_reader.pt_rfind_opt(word, "\\") {
         .Some(v) => if v.to_i64() > k { k = v.to_i64() },
         .None => {},
     }
-    match pt_rfind_opt(word, "/") {
+    match shell_reader.pt_rfind_opt(word, "/") {
         .Some(v) => if v.to_i64() > k { k = v.to_i64() },
         .None => {},
     }
     let out: str = if k >= 0 && k.to_u64() < word.len() - 1 {
-        pt_str_slice(word, k.to_u64() + 1, word.len())
+        shell_reader.pt_str_slice(word, k.to_u64() + 1, word.len())
     } else {
         word.clone()
     }
@@ -471,15 +471,15 @@ struct PsParam {
 }
 
 fn ps_param(word: str, names: Vec<str>) -> PsParam {
-    let body = pt_str_slice(word, 1, word.len())
+    let body = shell_reader.pt_str_slice(word, 1, word.len())
     let colon = pt_find_opt(body, ":")
     let name_part = match colon {
-        .Some(v) => pt_str_slice(body, 0, v),
+        .Some(v) => shell_reader.pt_str_slice(body, 0, v),
         .None => body.clone(),
     }
     let name = std.text.lower(name_part)
     let inline: Option<str> = match colon {
-        .Some(v) => .Some(pt_str_slice(body, v + 1, body.len())),
+        .Some(v) => .Some(shell_reader.pt_str_slice(body, v + 1, body.len())),
         .None => .None,
     }
     let has_inline = false
@@ -494,7 +494,7 @@ fn ps_param(word: str, names: Vec<str>) -> PsParam {
     if name == "" {
         return PsParam { full: "", has_full: false, inline: inline_val, has_inline }
     }
-    if pt_contains(names, name) {
+    if shell_reader.pt_contains(names, name) {
         return PsParam { full: name, has_full: true, inline: inline_val, has_inline }
     }
     let hits: Vec<str> = []
@@ -548,7 +548,7 @@ pub fn ps_dump(words: Vec<str>) -> Option<PsDump> {
         return .None
     }
     let name = ps_cmd_name(words[0])
-    if !pt_contains(ps_read_commands(), name) {
+    if !shell_reader.pt_contains(ps_read_commands(), name) {
         let lower = std.text.lower(words[0])
         let classes = ps_file_classes()
         let cls_opt: Option<str> = {
@@ -563,8 +563,8 @@ pub fn ps_dump(words: Vec<str>) -> Option<PsDump> {
         match cls_opt {
             .None => return .None,
             .Some(cls) => {
-                let tail = pt_str_slice(lower, cls.len(), lower.len())
-                if !pt_contains(ps_file_reads(), tail) || words.len() < 2 {
+                let tail = shell_reader.pt_str_slice(lower, cls.len(), lower.len())
+                if !shell_reader.pt_contains(ps_file_reads(), tail) || words.len() < 2 {
                     return .None
                 }
                 return .Some(PsDump { file: words[1].clone(), bounded: false })
@@ -582,7 +582,7 @@ pub fn ps_dump(words: Vec<str>) -> Option<PsDump> {
             continue
         }
         let p = ps_param(a, ps_all_params())
-        if !p.has_full || !pt_contains(ps_value_params(), p.full) {
+        if !p.has_full || !shell_reader.pt_contains(ps_value_params(), p.full) {
             k += 1
             continue
         }
@@ -599,10 +599,10 @@ pub fn ps_dump(words: Vec<str>) -> Option<PsDump> {
                 if !p.has_inline {
                     k += 1
                 }
-                if pt_contains(ps_path_params(), p.full) {
+                if shell_reader.pt_contains(ps_path_params(), p.full) {
                     files.push(v)
                 }
-                if pt_contains(ps_bound_params(), p.full) {
+                if shell_reader.pt_contains(ps_bound_params(), p.full) {
                     bounded = true
                 }
             },
@@ -616,7 +616,7 @@ pub fn ps_dump(words: Vec<str>) -> Option<PsDump> {
 }
 
 fn ps_join_words(words: Vec<str>, from: u64, prefix: Vec<str>) -> str {
-    let parts = pt_clone_strs(prefix)
+    let parts = shell_reader.pt_clone_strs(prefix)
     let j = from
     while j < words.len() {
         parts.push(words[j].clone())
@@ -710,8 +710,8 @@ fn ps_walk(script: str, cwd: str, depth: u64, mut found: Vec<str>) needs { std.s
             continue
         }
         let name = ps_cmd_name(head.words[0])
-        if stages.len() == 1 && pt_contains(ps_cd_commands(), name) {
-            match ps_cd_target(pt_clone_strs(head.words)) {
+        if stages.len() == 1 && shell_reader.pt_contains(ps_cd_commands(), name) {
+            match ps_cd_target(shell_reader.pt_clone_strs(head.words)) {
                 .Some(t) => {
                     dir = pt_path_resolve(dir, t)
                 },
@@ -720,8 +720,8 @@ fn ps_walk(script: str, cwd: str, depth: u64, mut found: Vec<str>) needs { std.s
             si += 1
             continue
         }
-        let inner_opt: Option<str> = if depth < PT_MAX_NEST_DEPTH {
-            ps_nested_script(name, pt_clone_strs(head.words))
+        let inner_opt: Option<str> = if depth < shell_reader.PT_MAX_NEST_DEPTH {
+            ps_nested_script(name, shell_reader.pt_clone_strs(head.words))
         } else {
             .None
         }
@@ -737,7 +737,7 @@ fn ps_walk(script: str, cwd: str, depth: u64, mut found: Vec<str>) needs { std.s
             si += 1
             continue
         }
-        let d_opt = ps_dump(pt_clone_strs(head.words))
+        let d_opt = ps_dump(shell_reader.pt_clone_strs(head.words))
         match d_opt {
             .None => {},
             .Some(d) => {
@@ -750,7 +750,7 @@ fn ps_walk(script: str, cwd: str, depth: u64, mut found: Vec<str>) needs { std.s
                 while k < stages.len() {
                     let sg = stages[k]
                     let headword = if sg.words.len() > 0 { sg.words[0].clone() } else { "" }
-                    if sg.to_file || !pt_contains(ps_pass_through(), ps_cmd_name(headword)) {
+                    if sg.to_file || !shell_reader.pt_contains(ps_pass_through(), ps_cmd_name(headword)) {
                         shown = false
                         break
                     }

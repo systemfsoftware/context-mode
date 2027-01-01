@@ -1,0 +1,5 @@
+// Reads a shell line into its simple commands. It has no access to the host, so it also builds to WebAssembly.
+Package {
+    name: "shell_reader"
+    caps: []
+}

@@ -75,7 +75,7 @@ fn ptu_js_string(c: std.json.Cursor) -> str {
 }
 
 fn ptu_js_string_depth(c: std.json.Cursor, depth: u64) -> str {
-    if depth > PT_MAX_NEST_DEPTH {
+    if depth > shell_reader.PT_MAX_NEST_DEPTH {
         return ""
     }
     match pt_jc_kind(c) {
@@ -301,19 +301,19 @@ fn ptu_supported(agent: str) -> bool {
 
 pub fn ptu_canonical_claude(name: str, own_prefix: str) -> str {
     if name.starts_with(own_prefix) {
-        return pt_str_slice(name, own_prefix.len(), name.len())
+        return shell_reader.pt_str_slice(name, own_prefix.len(), name.len())
     }
     if !name.starts_with("mcp__") {
         return name.clone()
     }
-    let rest = pt_str_slice(name, 5, name.len())
+    let rest = shell_reader.pt_str_slice(name, 5, name.len())
     match pt_find_opt(rest.clone(), "__") {
         .Some(sep) => {
             let b = std.bytes.Bytes.new()
             b.push_str("mcp:")
-            b.push_str(pt_str_slice(rest.clone(), 0, sep))
+            b.push_str(shell_reader.pt_str_slice(rest.clone(), 0, sep))
             b.push_byte(':')
-            b.push_str(pt_str_slice(rest, sep + 2, rest.len()))
+            b.push_str(shell_reader.pt_str_slice(rest, sep + 2, rest.len()))
             b.to_str() ?? ""
         },
         .None => name.clone(),
@@ -347,7 +347,7 @@ fn ptu_decode_claude_shape(agent: str, root: std.json.Cursor, own_prefix: str, i
 
 pub fn ptu_gemini_canonical(name: str, root: std.json.Cursor) -> str needs { std.sys.Fs } {
     if name.starts_with("mcp_context-mode_") {
-        return pt_str_slice(name, "mcp_context-mode_".len(), name.len())
+        return shell_reader.pt_str_slice(name, "mcp_context-mode_".len(), name.len())
     }
     if name == "run_shell_command" {
         return "Bash"
@@ -440,12 +440,12 @@ pub fn ptu_first_url(prompt: str) -> Option<str> {
         }
         match mut_at {
             .Some(at) => {
-                let url0 = pt_str_slice(w, at, w.len())
+                let url0 = shell_reader.pt_str_slice(w, at, w.len())
                 let mut_end = url0.len()
                 while mut_end > 0 && ptu_url_trail(url0.byte(mut_end - 1)) {
                     mut_end -= 1
                 }
-                return Option.Some(pt_str_slice(url0, 0, mut_end))
+                return Option.Some(shell_reader.pt_str_slice(url0, 0, mut_end))
             },
             .None => {},
         }
@@ -512,7 +512,7 @@ pub fn ptu_read_args_with_view(root: std.json.Cursor, name: str, args_key: str, 
 
 pub fn ptu_vscode_canonical(name: str) -> str {
     if name.starts_with("mcp_context-mode_") {
-        return pt_str_slice(name, "mcp_context-mode_".len(), name.len())
+        return shell_reader.pt_str_slice(name, "mcp_context-mode_".len(), name.len())
     }
     if name == "run_in_terminal" || name == "runTerminalCommand" || name == "bash" || name == "powershell" {
         return "Bash"
@@ -524,14 +524,14 @@ pub fn ptu_vscode_canonical(name: str) -> str {
         return "WebFetch"
     }
     if name.starts_with("mcp_") {
-        let rest = pt_str_slice(name, 4, name.len())
+        let rest = shell_reader.pt_str_slice(name, 4, name.len())
         match pt_find_opt(rest.clone(), "_") {
             .Some(sep) => if sep > 0 && sep < rest.len() - 1 {
                 let b = std.bytes.Bytes.new()
                 b.push_str("mcp:")
-                b.push_str(pt_str_slice(rest.clone(), 0, sep))
+                b.push_str(shell_reader.pt_str_slice(rest.clone(), 0, sep))
                 b.push_byte(':')
-                b.push_str(pt_str_slice(rest, sep + 1, rest.len()))
+                b.push_str(shell_reader.pt_str_slice(rest, sep + 1, rest.len()))
                 return b.to_str() ?? ""
             },
             .None => {},
@@ -653,23 +653,23 @@ pub fn ptu_vscode_args(root: std.json.Cursor, name: str, canonical: str, args_ke
 
 pub fn ptu_kiro_canonical(name: str) -> str {
     if name.starts_with("mcp_context_mode_") {
-        return pt_str_slice(name, "mcp_context_mode_".len(), name.len())
+        return shell_reader.pt_str_slice(name, "mcp_context_mode_".len(), name.len())
     }
     if name.starts_with("mcp_context-mode_") {
-        return pt_str_slice(name, "mcp_context-mode_".len(), name.len())
+        return shell_reader.pt_str_slice(name, "mcp_context-mode_".len(), name.len())
     }
     if name == "execute_bash" || name == "execute_pwsh" || name == "shell" {
         return "Bash"
     }
     if name.starts_with("mcp_") {
-        let rest = pt_str_slice(name, 4, name.len())
+        let rest = shell_reader.pt_str_slice(name, 4, name.len())
         match pt_find_opt(rest.clone(), "_") {
             .Some(sep) => if sep > 0 && sep < rest.len() - 1 {
                 let b = std.bytes.Bytes.new()
                 b.push_str("mcp:")
-                b.push_str(pt_str_slice(rest.clone(), 0, sep))
+                b.push_str(shell_reader.pt_str_slice(rest.clone(), 0, sep))
                 b.push_byte(':')
-                b.push_str(pt_str_slice(rest, sep + 1, rest.len()))
+                b.push_str(shell_reader.pt_str_slice(rest, sep + 1, rest.len()))
                 return b.to_str() ?? ""
             },
             .None => {},
@@ -690,7 +690,7 @@ pub fn ptu_canonical_pi_tool(name: str) -> str {
 pub fn ptu_canonical_opencode_tool(name: str) -> str {
     let own = "context-mode_"
     let base = if name.starts_with(own) {
-        pt_str_slice(name.clone(), own.len(), name.len())
+        shell_reader.pt_str_slice(name.clone(), own.len(), name.len())
     } else {
         name.clone()
     }
@@ -774,7 +774,7 @@ fn ptu_decode(agent: str, root: std.json.Cursor) -> PDecoded needs { std.sys.Env
         }
         let args_key = if snake { "tool_input" } else { "toolArgs" }
         let canonical = if tool_name.starts_with("context-mode-") {
-            pt_str_slice(tool_name.clone(), "context-mode-".len(), tool_name.len())
+            shell_reader.pt_str_slice(tool_name.clone(), "context-mode-".len(), tool_name.len())
         } else if tool_name == "bash" || tool_name == "powershell" {
             "Bash"
         } else {
