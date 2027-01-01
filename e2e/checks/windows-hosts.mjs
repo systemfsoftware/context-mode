@@ -30,7 +30,7 @@ const INSTALL_TIMEOUT_MS = 600_000;
 const MCP_TOOLS = ["ctx_execute", "ctx_search"];
 
 // Host CLI packages npm installs without a login (names checked with `npm view`, 2026-10-25).
-const HOSTS = [
+const ALL_HOSTS = [
   { id: "claude-code", bin: "claude", pkg: "@anthropic-ai/claude-code" },
   { id: "codex", bin: "codex", pkg: "@openai/codex" },
   { id: "gemini", bin: "gemini", pkg: "@google/gemini-cli" },
@@ -41,9 +41,16 @@ const HOSTS = [
   { id: "vscode", why: "VS Code is a desktop app; setup writes the user-profile mcp.json (Code/User) and the Copilot hook file, no CLI" },
   { id: "kiro", why: "Kiro CLI has no npm package; setup writes its config files" },
   { id: "zcode", why: "ZCode CLI has no npm package; setup writes its config file" },
-  // ADR-0026 (D-OMP-CI-1): OMP installs from its own script, not npm; the M7 CI job adds that step.
-  { id: "omp", why: "OMP installs from its own install script (Bun runtime); the ci.yml OMP job runs it" },
+  // ADR-0026 (D-OMP-CI-1): OMP installs from its own script, not npm.
+  { id: "omp", why: "OMP installs from its own install script (Bun runtime); run it by hand with omp on PATH" },
 ];
+// `--only a,b` runs just those agents (D-CI-HOSTS-1). An unknown or empty id stops the run, so a typo never passes as zero hosts.
+const onlyAt = process.argv.indexOf("--only");
+const onlyIds = onlyAt < 0 ? ALL_HOSTS.map((h) => h.id) : (process.argv[onlyAt + 1] ?? "").split(",");
+for (const id of onlyIds) {
+  if (!ALL_HOSTS.some((h) => h.id === id)) throw new Error(`--only: unknown agent "${id}"`);
+}
+const HOSTS = ALL_HOSTS.filter((h) => onlyIds.includes(h.id));
 
 // How each host names its events and shell tool, and which saving effect it shows (from the host docs and
 // src/adapters/table.ts: replace rows are claude-code, gemini, copilot-cli, pi; kiro answers on stderr).
@@ -419,7 +426,8 @@ async function main() {
   if (build.status !== 0) { record("package", "build", false, tail(build.stderr + build.stdout)); return; }
   const pack = run(npmBin, ["pack", "--json", "--pack-destination", packDir], { cwd: outDir, env: baseEnv });
   if (pack.status !== 0) { record("package", "pack", false, tail(pack.stderr)); return; }
-  const tarball = path.join(packDir, JSON.parse(pack.stdout)[0].filename);
+  // npm 11 prints a list, npm 12 an object keyed by package name.
+  const tarball = path.join(packDir, Object.values(JSON.parse(pack.stdout))[0].filename);
   const inst = run(npmBin, ["i", "-g", "--prefix", prefix, "--no-audit", "--no-fund", tarball], { env: baseEnv, timeout: INSTALL_TIMEOUT_MS });
   if (inst.status !== 0) { record("package", "npm-i-g", false, tail(inst.stderr)); return; }
   const ver = run(cmBin, ["--version"], { env: baseEnv });

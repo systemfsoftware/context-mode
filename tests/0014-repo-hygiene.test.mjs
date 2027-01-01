@@ -559,29 +559,7 @@ describe("ADR-0013 repo: CI install retry", () => {
 
   // D-OMP-CI-4: OMP's install script asks build.stencil.so, which answered no_build on 2026-11-25. Both OMP jobs then
   // take the same tag from OMP's GitHub release, SHA-256 checked, and only after OMP's own script ran.
-  test("[omp release] both OMP jobs run the release step after OMP's install script and before omp --version (D-OMP-CI-4)", () => {
-    const y = readFileSync(root + ".github/workflows/ci.yml", "utf8");
-    const step = 'run: node scripts/ci-install.mjs --omp v18.20.0 "${{ runner.temp }}/omp-bin"';
-    assert.equal(y.split(step).length - 1, 2);
-    for (const id of ["D-OMP-CI-1", "D-OMP-CI-2"]) {
-      const ver = y.indexOf("name: omp version (" + id + ")");
-      assert.ok(ver > 0, id);
-      const rel = y.lastIndexOf(step, ver);
-      assert.ok(rel > 0 && y.lastIndexOf("omp.sh/install", rel) > 0, id + ": release step sits after OMP's script, before omp --version");
-    }
-  });
 
-  test("[omp release] each OMP native install step has a time limit and hands off on failure (D-OMP-CI-5)", () => {
-    const y = readFileSync(root + ".github/workflows/ci.yml", "utf8");
-    const parts = y.split("      - name: omp 18.20.0 (native install script").slice(1);
-    assert.equal(parts.length, 4);
-    for (const p of parts) {
-      const head = p.split("\n      - ")[0];
-      assert.ok(head.includes("\n        timeout-minutes: 6\n"), head.split("\n")[0]);
-      assert.ok(head.includes("\n        continue-on-error: true\n"), head.split("\n")[0]);
-    }
-    assert.ok(y.includes("--omp v18.20.0"), "the D-OMP-CI-4 step still follows");
-  });
 
   test("[omp release] asset names follow OMP's release, and an unknown target gets none", () => {
     assert.equal(ompAssetName("linux", "x64"), "omp-linux-x64");
@@ -665,7 +643,7 @@ describe("ADR-0013 repo: CI install retry", () => {
 
   test("[host install] ci.yml host CLI installs and the windows-hosts check go through the retry", () => {
     const y = readFileSync(root + ".github/workflows/ci.yml", "utf8");
-    for (const l of ["- run: node scripts/ci-install.mjs --npm i -g @openai/codex@0.166.0", "- run: node scripts/ci-install.mjs --npm i -g opencode-ai@1.19.5",
+    for (const l of ["- run: node scripts/ci-install.mjs --npm i -g opencode-ai@1.19.5",
       '- run: node scripts/ci-install.mjs --npm i --prefix "${{ runner.temp }}/opencode2" @opencode/cli@2.2.5']) assert.ok(y.includes(l + "\n"), l);
     assert.ok(!y.includes("- run: npm i "), "no host CLI install calls npm directly");
     const w = readFileSync(root + "e2e/checks/windows-hosts.mjs", "utf8");
@@ -788,24 +766,6 @@ describe("ADR-0013 repo: scheduled workflows", () => {
 
   // ADR-0026 M7 (D-OMP-CI-1): the real OMP 18.20.0 from its own install script on all 3 OS, before the v2 unit tests
   // (the omp fire block in tests/0020-fire-omp) and with a step for the OMP e2e cases.
-  test("ci.yml: OMP 18.20.0 installs with its own script on every OS, omp --version gates it, OMP fire and e2e cases run (D-OMP-CI-1)", () => {
-    const l = lines(read(".github/workflows/ci.yml"));
-    const unix = l.indexOf("- name: omp 18.20.0 (native install script) for the omp fire tests (D-OMP-CI-1)");
-    const win = l.indexOf("- name: omp 18.20.0 (native install script, Windows) for the omp fire tests (D-OMP-CI-1)");
-    const ver = l.indexOf("- run: omp --version");
-    const e2e = l.indexOf("- run: node --test --test-name-pattern \"/omp-\" e2e/cases/GP2-prompt-surface.e2e.mjs e2e/cases/GP3-hooks.e2e.mjs e2e/cases/GP11-doctor-upgrade.e2e.mjs");
-    const unit = l.indexOf("- run: node --test \"tests/**/*.test.mjs\"");
-    assert.ok(unix > 0 && win > 0, "both install steps");
-    assert.ok(l.slice(unix, unix + 3).includes("if: runner.os != 'Windows'"), "unix step skips Windows");
-    assert.ok(l.slice(win, win + 3).includes("if: runner.os == 'Windows'"), "Windows step runs on Windows");
-    assert.ok(l.some((x) => x.includes("https://omp.sh/install | sh -s -- --binary --ref v18.20.0")), "pinned unix script");
-    assert.ok(l.some((x) => x.includes("irm https://omp.sh/install.ps1))) -Binary -Ref v18.20.0")), "pinned Windows script");
-    assert.ok(!l.some((x) => x.includes("npm") && x.includes("omp")), "native install only, no npm for omp");
-    assert.ok(unix < ver && win < ver, "omp --version after both installs");
-    assert.ok(!l.slice(ver, ver + 3).some((x) => x.startsWith("if:") || x.startsWith("continue-on-error")), "omp --version fails the job on every OS");
-    assert.ok(ver < e2e && e2e < unit, "OMP e2e cases and the v2 unit tests run after omp --version");
-    assert.ok(!l.slice(e2e, e2e + 3).some((x) => x.startsWith("if:")), "OMP e2e cases run on every OS");
-  });
 
   // D-OMP-CI-2: the windows-hosts job runs the omp row (setup, doctor) of e2e/checks/windows-hosts.mjs, so it installs
   // OMP 18.20.0 with OMP's own script too (first main run 120ac299: omp setup + doctor "omp not on PATH" on ubuntu).
@@ -820,23 +780,6 @@ describe("ADR-0013 repo: scheduled workflows", () => {
     assert.ok(!shared.includes('spawnSync("omp"'), "shared file never spawns omp");
   });
 
-  test("ci.yml: the windows-hosts job installs OMP 18.20.0 with its own script before the 11-agent matrix (D-OMP-CI-2)", () => {
-    const l = lines(read(".github/workflows/ci.yml"));
-    const job = l.indexOf("windows-hosts:");
-    const matrix = l.indexOf("- run: node e2e/checks/windows-hosts.mjs");
-    assert.ok(job > 0 && matrix > job, "windows-hosts job and its matrix step");
-    const body = l.slice(job, matrix);
-    const unix = body.indexOf("- name: omp 18.20.0 (native install script) for the omp host row (D-OMP-CI-2)");
-    const win = body.indexOf("- name: omp 18.20.0 (native install script, Windows) for the omp host row (D-OMP-CI-2)");
-    const ver = body.indexOf("- run: omp --version");
-    assert.ok(unix > 0 && win > 0, "both install steps in the windows-hosts job");
-    assert.ok(body.slice(unix, unix + 3).includes("if: runner.os != 'Windows'"), "unix step skips Windows");
-    assert.ok(body.slice(win, win + 3).includes("if: runner.os == 'Windows'"), "Windows step runs on Windows");
-    assert.ok(body.filter((x) => x.includes("https://omp.sh/install | sh -s -- --binary --ref v18.20.0")).length === 1, "pinned unix script");
-    assert.ok(body.filter((x) => x.includes("irm https://omp.sh/install.ps1))) -Binary -Ref v18.20.0")).length === 1, "pinned Windows script");
-    assert.ok(unix < ver && win < ver, "omp --version after both installs, before the matrix");
-    assert.ok(!body.slice(ver, ver + 3).some((x) => x.startsWith("if:") || x.startsWith("continue-on-error")), "omp --version fails the job on every OS");
-  });
 
   // D-RN-GEM-1: v2.0.0-next.2 smoke hung on the gemini step until the 20-minute job timeout cancelled the job, so
   // continue-on-error never applied. The tier-2 gemini step has its own short timeout.

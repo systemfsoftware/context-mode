@@ -105,4 +105,4 @@ Run on macOS (arm64) with OMP 18.20.0 (the latest OMP on 2026-11-13), in a clean
 | `omp plugin uninstall context-mode` | 18.20.0 | 2026-11-13 | Pass: `Uninstalled context-mode`, plugin store empty, data kept |
 | `omp plugin disable` and `enable context-mode` | 18.20.0 | 2026-11-13 | Pass |
 
-The CI job installs OMP 18.20.0 with its own script on Linux, macOS and Windows and runs `omp --version` and the OMP tests (D-OMP-CI-1). It runs on each push to `main`, so the merge of OMP support is its first 3-OS run. Evidence: [ADR-0026](../architecture/adr/0026-omp-host.md), [DEVIATIONS](../architecture/modules/DEVIATIONS.md).
+CI does not install OMP (D-CI-HOSTS-1). Run the OMP tests by hand with OMP 18.20.0 on `PATH`: `node --test tests/0020-fire-omp.test.mjs`. Evidence: [ADR-0026](../architecture/adr/0026-omp-host.md), [DEVIATIONS](../architecture/modules/DEVIATIONS.md).
