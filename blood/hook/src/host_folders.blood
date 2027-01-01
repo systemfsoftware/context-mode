@@ -311,7 +311,7 @@ pub fn host_file_url_to_path(uri: str) -> Option<str> {
         return .None
     }
     let n = uri.len()
-    let mut_rest: str = pt_str_slice(uri.clone(), 5u64, n)
+    let mut_rest: str = shell_reader.pt_str_slice(uri.clone(), 5u64, n)
     let rest_bytes = std.bytes.of_str(mut_rest.clone())
     let mut_cut = rest_bytes.len()
     let ci: u64 = 0u64
@@ -322,19 +322,19 @@ pub fn host_file_url_to_path(uri: str) -> Option<str> {
         }
         ci = ci + 1u64
     }
-    mut_rest = pt_str_slice(mut_rest, 0u64, mut_cut)
+    mut_rest = shell_reader.pt_str_slice(mut_rest, 0u64, mut_cut)
     let rest = std.text.replace(mut_rest, "\\", "/")
     let mut_path: str = "".clone()
     if rest.starts_with("//") {
-        let after = pt_str_slice(rest.clone(), 2u64, rest.len())
+        let after = shell_reader.pt_str_slice(rest.clone(), 2u64, rest.len())
         let slash: Result<u64, std.NotFound> = try { after.find("/".clone())? }
         match slash {
             .Ok(pos) => {
-                let host = pt_str_slice(after.clone(), 0u64, pos)
+                let host = shell_reader.pt_str_slice(after.clone(), 0u64, pos)
                 if !hf_host_is_localhost(host) {
                     return .None
                 }
-                mut_path = pt_str_slice(after.clone(), pos, after.len())
+                mut_path = shell_reader.pt_str_slice(after.clone(), pos, after.len())
             }
             .Err(_) => {
                 if !hf_host_is_localhost(after) {

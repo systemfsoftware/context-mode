@@ -1,4 +1,4 @@
-namespace context_mode_hook
+namespace shell_reader
 
 // Keyboard-compatible shell lexer, a direct port of src/core/policy/lexer.ts.
 // Byte scans stop only at ASCII delimiters, so UTF-8 text inside a word stays intact.
