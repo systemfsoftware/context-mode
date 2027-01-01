@@ -1370,6 +1370,64 @@ fn cleanup_project_tx(db: u64, config_dir: str, project_key: str, now_ms: i64) -
     .Ok(deleted)
 }
 
+/// Names of the per-session line tables that fork builds 2.2.2-sf wrote: `lu_` and 24 hex digits, one FTS5 table
+/// a session. The pattern leaves out the shadow tables FTS5 keeps beside each one.
+fn session_line_tables(db: u64) -> Result<Vec<str>, StoreError> needs { Sqlite } {
+    let out: Vec<str> = []
+    let stmt = db_prepare(db, "SELECT name FROM sqlite_master WHERE type = 'table' AND length(name) = 27 AND name GLOB 'lu_*' AND substr(name, 4) NOT GLOB '*[^0-9a-f]*' ORDER BY name")?
+    loop {
+        let rc = Sqlite.step(stmt)
+        if rc == SQLITE_ROW {
+            out.push(column_text_string(stmt, 0i32))
+        } else if rc == SQLITE_DONE {
+            break
+        } else {
+            let err = sqlite_error(db, rc)
+            stmt_finalize(stmt)
+            return .Err(err)
+        }
+    }
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(db, frc)) }
+    .Ok(out)
+}
+
+fn adopt_line_table_tx(db: u64, table: str) -> Result<(), StoreError> needs { Sqlite } {
+    // Another server may have moved this table since the list was read.
+    if cleanup_query_i64(db, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '${table}'")? == 0i64 {
+        return .Ok(())
+    }
+    let last = db_max_rowid(db, "SELECT COALESCE(MAX(rowid), 0) FROM line_units")?
+    db_exec(db, "INSERT INTO line_units(body, source_id, session_id, ord) SELECT u.body, u.source_id, s.session_id, u.ord FROM \"${table}\" AS u JOIN sources AS s ON s.id = u.source_id ORDER BY u.source_id, u.ord")?
+    let _ = db_exec_int(db, "UPDATE sources SET unit_lo = MIN(COALESCE(unit_lo, g.lo), g.lo), unit_hi = MAX(COALESCE(unit_hi, g.hi), g.hi) FROM (SELECT source_id, MIN(rowid) AS lo, MAX(rowid) AS hi FROM line_units WHERE rowid > ?1 GROUP BY source_id) AS g WHERE g.source_id = sources.id", last)?
+    db_exec(db, "DROP TABLE \"${table}\"")
+}
+
+/// D-SF-LINE-TABLES-1: move the lines of every per-session table into the shared `line_units` table, where recall
+/// looks. One write transaction a table, so a stop part way loses and repeats nothing and other writers get a turn.
+pub fn store_adopt_line_tables(db: u64) -> Result<(), StoreError> needs { Sqlite } {
+    let tables = session_line_tables(db)?
+    let i: u64 = 0u64
+    while i < tables.len() {
+        db_exec(db, "BEGIN IMMEDIATE")?
+        match adopt_line_table_tx(db, tables[i].clone()) {
+            .Ok(_) => match db_exec(db, "COMMIT") {
+                .Ok(_) => {}
+                .Err(e) => {
+                    let _ = db_exec(db, "ROLLBACK")
+                    return .Err(e)
+                }
+            },
+            .Err(e) => {
+                let _ = db_exec(db, "ROLLBACK")
+                return .Err(e)
+            }
+        }
+        i = i + 1u64
+    }
+    .Ok(())
+}
+
 /// Row-level retention and the 500 MB size cap inside one write transaction, skipped when another
 /// live server owns the project. Returns the number of deleted sources.
 pub fn store_cleanup_project(store: u64, config_dir: str, project_key: str) -> Result<i64, StoreError> needs { Sqlite, std.sys.Fs, std.sys.Clock, ShimSafe } {
