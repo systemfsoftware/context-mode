@@ -5,6 +5,8 @@ namespace context_mode_hook
 
 pub const CHAT_ID_ENV: str = "CONTEXT_MODE_CHAT_ID"
 const CHAT_ID_MAX: u64 = 200u64
+// Claude Code runs this file before each later shell command of the session.
+const CHAT_SHELL_ENV_FILE: str = "CLAUDE_ENV_FILE"
 
 /// A usable name: 1 to 200 bytes of printable ASCII, without a space.
 pub fn chat_id_ok(name: str) -> bool {
@@ -18,10 +20,13 @@ pub fn chat_id_ok(name: str) -> bool {
     true
 }
 
+fn chat_id_given(agent: str) -> Option<str> needs { std.sys.Env } {
+    if agent == "claude-code" { env_nonempty(CHAT_ID_ENV) } else { .None }
+}
+
 /// The chat's name from the host. None when the host gives none, or one that cannot be used.
 pub fn chat_id_from_host(agent: str) -> Option<str> needs { std.sys.Env } {
-    if agent != "claude-code" { return .None }
-    match env_nonempty(CHAT_ID_ENV) {
+    match chat_id_given(agent) {
         .Some(name) => if chat_id_ok(name) { .Some(name) } else { .None },
         .None => .None,
     }
@@ -29,17 +34,34 @@ pub fn chat_id_from_host(agent: str) -> Option<str> needs { std.sys.Env } {
 
 /// The name a hook saves and searches under. A name that cannot be used is logged, and the session id is used.
 pub fn chat_id_of(agent: str, session_id: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    match chat_id_from_host(agent) {
-        .Some(chat) => return chat,
-        .None => {},
+    let name = match chat_id_given(agent) {
+        .Some(given) => given,
+        .None => return session_id.clone(),
     }
-    if agent == "claude-code" && env_nonempty(CHAT_ID_ENV) is .Some(_) {
-        let _ = log_hook_error(HookLog {
-            agent: agent.clone(),
-            stage: "chat-id",
-            label: "BAD_CHAT_ID",
-            message: "${CHAT_ID_ENV} must be 1 to 200 printable characters without a space; the session id is used",
-        })
-    }
+    if chat_id_ok(name) { return name }
+    let _ = log_hook_error(HookLog {
+        agent: agent.clone(),
+        stage: "chat-id",
+        label: "BAD_CHAT_ID",
+        message: "${CHAT_ID_ENV} must be 1 to 200 printable characters without a space; the session id is used",
+    })
     session_id.clone()
+}
+
+/// The name belongs to this chat alone. A program started from the chat's shell, such as a second Claude Code, would inherit
+/// it and save its own text here, so the shell drops it.
+pub fn chat_id_keep_from_shell(agent: str) needs { std.sys.Env, std.sys.Fs } {
+    if chat_id_given(agent) is .None { return }
+    let file = match env_nonempty(CHAT_SHELL_ENV_FILE) {
+        .Some(f) => f,
+        .None => return,
+    }
+    let _written: bool = try {
+        let fd: std.os.Fd = std.sys.Fs.open(file, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, "unset ${CHAT_ID_ENV}\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
 }

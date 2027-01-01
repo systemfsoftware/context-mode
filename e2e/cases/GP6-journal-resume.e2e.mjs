@@ -624,6 +624,18 @@ test("[M7] GP6/chat-name-fresh-start: an empty conversation of a known chat gets
   assert.match(recalled ?? "", /marmalade certificate broke/);
 });
 
+test("[M7] GP6/chat-name-not-inherited: a program started from the chat does not get the chat's name", async (t) => {
+  const f = fixture(t);
+  const envFile = path.join(f.home, "shell-env.sh");
+  writeFileSync(envFile, "export KEPT=yes\n");
+  await f.hook("claude-code", "first-id", START("startup"), { ...chat("chat-a"), CLAUDE_ENV_FILE: envFile });
+  const shell = execFileSync("sh", ["-c", `. "${envFile}"; echo "$KEPT:\${CONTEXT_MODE_CHAT_ID-none}"`], { env: { ...process.env, ...chat("chat-a") }, encoding: "utf8" });
+  assert.equal(shell.trim(), "yes:none");
+  const c = await f.server(chat("chat-a"));
+  const run = textOf(await call(c, "ctx_execute", { language: "shell", code: 'echo "${CONTEXT_MODE_CHAT_ID-none}"' }));
+  assert.equal(run.trim(), "none");
+});
+
 test("[M7] GP6/chat-name-host-result-file: a result Claude Code saved under its own session id is still read", async (t) => {
   const f = fixture(t);
   const dir = path.join(f.home, ".claude", "projects", "p", "real-id", "tool-results");

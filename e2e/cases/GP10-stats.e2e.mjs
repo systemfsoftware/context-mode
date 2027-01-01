@@ -178,12 +178,17 @@ test("[M7] GP10/report-one-chat: calls, summaries, results and message blocks, w
     historyLine("m2", 30_000),
     '{"type":"assistant","mess',
   ].join("\n"));
+  // Claude Code keeps a helper's own history in a folder beside the chat's file.
+  const helpers = path.join(home, "chat", "subagents");
+  mkdirSync(helpers, { recursive: true });
+  writeFileSync(path.join(helpers, "agent-a.jsonl"), [historyLine("h2", 50, { isSidechain: true }), historyLine("h2", 50, { isSidechain: true })].join("\n"));
+  writeFileSync(path.join(helpers, "agent-a.meta.json"), "{}");
   const json = report("--json", file);
   assert.equal(json.status, 0, json.stderr);
   const { chats: [chat], runs } = JSON.parse(json.stdout);
   assert.deepEqual(
     [chat.calls, chat.inputTokens, chat.averageInput, chat.largestInput, chat.firstInput, chat.inputAbove150k, chat.inputAbove200k, chat.helperCalls, chat.helperInputTokens],
-    [2, 230_010, 115_005, 200_010, 200_010, 50_010, 10, 1, 7],
+    [2, 230_010, 115_005, 200_010, 200_010, 50_010, 10, 2, 57],
   );
   assert.deepEqual(chat.summaries, [{ manual: true, before: 200_010, nextInput: 30_000 }]);
   assert.deepEqual([chat.results, chat.resultBytes, chat.cutResults, chat.messages, chat.badLines, chat.broken], [2, cut.length + secret.length, 1, 2, 1, false]);

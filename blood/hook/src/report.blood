@@ -11,6 +11,10 @@ const RP_LINE_START: str = "(before the first header)"
 const RP_SUMMARY: str = "(the summary)"
 const RP_HOST: str = "(added by Claude Code)"
 const RP_OTHER: str = "(other headers)"
+const RP_HISTORY_END: str = ".jsonl"
+const RP_HELPER_DIR: str = "subagents"
+// No real call comes near this. A larger number is damage, and its sum would overflow.
+const RP_COUNT_MAX: i64 = 1000000000i64
 const RP_LEVEL_A: u64 = 150000u64
 const RP_LEVEL_B: u64 = 200000u64
 const RP_NAME_MAX: u64 = 48u64
@@ -52,6 +56,7 @@ pub struct RpReport {
     pub result_bytes: u64
     pub cut_results: u64
     pub bad_lines: u64
+    pub unread_helpers: u64
     seen: Map<str, bool>
     index: Map<str, u64>
 }
@@ -75,6 +80,7 @@ fn rp_new(file: str) -> RpReport {
         result_bytes: 0u64,
         cut_results: 0u64,
         bad_lines: 0u64,
+        unread_helpers: 0u64,
         seen: Map.new(),
         index: Map.new(),
     }
@@ -82,15 +88,8 @@ fn rp_new(file: str) -> RpReport {
 
 fn rp_count(c: std.json.Cursor, key: str) -> u64 {
     match i64_field(c, key) {
-        .Some(n) => if n > 0i64 { n.to_u64() } else { 0u64 },
+        .Some(n) => if n > 0i64 && n <= RP_COUNT_MAX { n.to_u64() } else { 0u64 },
         .None => 0u64,
-    }
-}
-
-fn rp_true(c: std.json.Cursor, key: str) -> bool {
-    match pt_jc_field(c, key) {
-        .Some(v) => pt_jc_as_bool(v) ?? false,
-        .None => false,
     }
 }
 
@@ -130,8 +129,7 @@ fn rp_call(mut r: RpReport, message: std.json.Cursor, helper: bool) {
     if input > RP_LEVEL_B { r.over_b += input - RP_LEVEL_B }
     let n = r.summaries.len()
     if n > 0u64 && r.summaries[n - 1u64].next == 0u64 {
-        let last = r.summaries[n - 1u64]
-        r.summaries[n - 1u64] = RpSummary { manual: last.manual, before: last.before, next: input }
+        r.summaries[n - 1u64].next = input
     }
 }
 
@@ -164,8 +162,7 @@ fn rp_block(mut r: RpReport, name: str, text: str) {
     let chars = rp_chars(text)
     match r.index.lookup(key.clone()) {
         .Some(at) => {
-            let old = r.blocks[at].last.clone()
-            if old == text { r.blocks[at].repeats += 1u64 }
+            if r.blocks[at].last == text { r.blocks[at].repeats += 1u64 }
             r.blocks[at].count += 1u64
             r.blocks[at].chars += chars
             r.blocks[at].last = text.clone()
@@ -187,13 +184,15 @@ pub fn rp_message(mut r: RpReport, first: str, text: str) {
     while i < text.len() {
         let end = i
         while end < text.len() && text.byte(end) != '\n' { end += 1u64 }
-        match rp_header_name(text[i..end].clone()) {
-            .Some(found) => if !found.starts_with("END ") {
-                rp_block(mut r, name.clone(), text[from..i].clone())
-                name = found
-                from = i
-            },
-            .None => {},
+        if text.byte(i) == '[' {
+            match rp_header_name(text[i..end].clone()) {
+                .Some(found) => if !found.starts_with("END ") {
+                    rp_block(mut r, name.clone(), text[from..i].clone())
+                    name = found
+                    from = i
+                },
+                .None => {},
+            }
         }
         i = end + 1u64
     }
@@ -213,7 +212,8 @@ pub fn rp_shortened(text: str) -> bool {
         while start > 0u64 && text.byte(start - 1u64) != '\n' { start -= 1u64 }
         let line = text[start..text.len()]
         if line.starts_with("Cut, ") || line.starts_with("mcp__") { return true }
-        from = at + RP_CUT_MARK.len()
+        from = at
+        while from < text.len() && text.byte(from) != '\n' { from += 1u64 }
     }
     false
 }
@@ -230,14 +230,15 @@ fn rp_result(mut r: RpReport, part: std.json.Cursor) {
             r.result_bytes += text.len()
             cut = rp_shortened(text)
         },
-        .None => {
-            let i: u64 = 0u64
-            while pt_jc_at(content, i) is .Some(item) {
+        .None => try {
+            let items = content
+            while (items.next_elem()?) is .Some(item) {
                 let text = str_field(item, "text") ?? ""
                 r.result_bytes += text.len()
                 if rp_shortened(text) { cut = true }
-                i += 1u64
             }
+        } catch {
+            std.json.Bad { .. } => {},
         },
     }
     if cut { r.cut_results += 1u64 }
@@ -255,15 +256,18 @@ fn rp_user(mut r: RpReport, message: std.json.Cursor, first: str) {
         },
         .None => {},
     }
-    let i: u64 = 0u64
-    while pt_jc_at(content, i) is .Some(part) {
-        let kind = str_field(part, "type") ?? ""
-        if kind == "text" {
-            rp_message(mut r, first, str_field(part, "text") ?? "")
-        } else if kind == "tool_result" {
-            rp_result(mut r, part)
+    try {
+        let parts = content
+        while (parts.next_elem()?) is .Some(part) {
+            let kind = str_field(part, "type") ?? ""
+            if kind == "text" {
+                rp_message(mut r, first, str_field(part, "text") ?? "")
+            } else if kind == "tool_result" {
+                rp_result(mut r, part)
+            }
         }
-        i += 1u64
+    } catch {
+        std.json.Bad { .. } => {},
     }
 }
 
@@ -291,11 +295,11 @@ pub fn rp_line(mut r: RpReport, line: [u8]) {
         .Some(m) => m,
         .None => return,
     }
-    let helper = rp_true(root, "isSidechain")
+    let helper = pc_bool_field(root, "isSidechain")
     if kind == "assistant" {
         rp_call(mut r, message, helper)
     } else if kind == "user" && !helper {
-        let first = if rp_true(root, "isCompactSummary") { RP_SUMMARY } else if rp_true(root, "isMeta") { RP_HOST } else { RP_LINE_START }
+        let first = if pc_bool_field(root, "isCompactSummary") { RP_SUMMARY } else if pc_bool_field(root, "isMeta") { RP_HOST } else { RP_LINE_START }
         rp_user(mut r, message, first)
     }
 }
@@ -314,15 +318,39 @@ pub fn rp_read(file: str, data: [u8]) -> RpReport {
     r
 }
 
+// Claude Code keeps each helper's history in `<history file without .jsonl>/subagents/agent-….jsonl`.
+fn rp_helpers(mut r: RpReport) needs { std.sys.Fs } {
+    if !r.file.ends_with(RP_HISTORY_END) { return }
+    let dir = std.path.join(r.file[0u64..r.file.len() - RP_HISTORY_END.len()].clone(), RP_HELPER_DIR)
+    let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { std.sys.Fs.list(dir.clone())? }
+    let entries = match listed {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    for entry in entries {
+        if !entry.name.ends_with(RP_HISTORY_END) { continue }
+        let data = match pt_read_bytes(std.path.join(dir.clone(), entry.name.clone())) {
+            .Some(d) => d,
+            .None => {
+                r.unread_helpers += 1u64
+                continue
+            },
+        }
+        let helper = rp_read(entry.name.clone(), data.view_of())
+        r.helper_calls += helper.calls + helper.helper_calls
+        r.helper_input += helper.input + helper.helper_input
+    }
+}
+
 /// Middle of sorted values: the mean of the two middle ones for an even count, 0 for none.
 pub fn rp_median(values: [u64]) -> u64 {
     let n = values.len()
     if n == 0u64 { return 0u64 }
     if n % 2u64 == 1u64 { return values[n / 2u64] }
-    (values[n / 2u64 - 1u64] + values[n / 2u64]) / 2u64
+    let low = values[n / 2u64 - 1u64]
+    low + (values[n / 2u64] - low) / 2u64
 }
 
-// Blocks with the most characters first; equal ones keep the order of their first use.
 fn rp_order(r: RpReport) -> Vec<u64> {
     let order: Vec<u64> = []
     let i: u64 = 0u64
@@ -363,7 +391,7 @@ pub fn rp_json(r: RpReport) -> str {
         out.push_str("{\"name\":${quote_json(b.name)},\"count\":${b.count},\"repeats\":${b.repeats},\"chars\":${b.chars}}")
         k += 1u64
     }
-    out.push_str("],\"results\":${r.results},\"resultBytes\":${r.result_bytes},\"cutResults\":${r.cut_results},\"badLines\":${r.bad_lines}}")
+    out.push_str("],\"results\":${r.results},\"resultBytes\":${r.result_bytes},\"cutResults\":${r.cut_results},\"badLines\":${r.bad_lines},\"unreadHelperFiles\":${r.unread_helpers}}")
     out.to_str() ?? ""
 }
 
@@ -371,7 +399,6 @@ fn rp_num(n: u64) -> str {
     st_group_digits("${n}")
 }
 
-// A share in percent with one decimal, such as `42.0%`.
 fn rp_share(part: u64, whole: u64) -> str {
     if whole == 0u64 { return "0.0%" }
     let tenths = part.to_f64() * RP_TENTHS / whole.to_f64() + 0.5f64
@@ -414,6 +441,7 @@ pub fn rp_text(r: RpReport) -> str {
     rp_row(mut out, "  shortened by context-mode", rp_num(r.cut_results))
     rp_row(mut out, "messages", rp_num(r.messages))
     rp_row(mut out, "  characters", rp_num(r.message_chars))
+    if r.unread_helpers > 0u64 { rp_row(mut out, "helper files that could not be read", rp_num(r.unread_helpers)) }
     if r.bad_lines > 0u64 { rp_row(mut out, "lines that could not be read", rp_num(r.bad_lines)) }
     let order = rp_order(r)
     if order.len() > 0u64 {
@@ -483,7 +511,11 @@ pub fn report_main(argv: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     let k: u64 = 0u64
     while k < files.len() {
         match pt_read_bytes(files[k].clone()) {
-            .Some(data) => reports.push(rp_read(files[k].clone(), data.view_of())),
+            .Some(data) => {
+                let r = rp_read(files[k].clone(), data.view_of())
+                rp_helpers(mut r)
+                reports.push(r)
+            },
             .None => {
                 rw_stderr("hook report: cannot read ${files[k]}. Fix: pass the path of a Claude Code history file.")
                 return RW_FAIL_EXIT

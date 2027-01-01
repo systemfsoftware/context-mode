@@ -45,6 +45,13 @@ test "report counts a broken line and reads the rest" {
     assert r.calls == 2u64
 }
 
+test "report survives a damaged token count" {
+    let huge = r#"{"type":"assistant","isSidechain":false,"message":{"id":"x1","model":"claude-x","usage":{"input_tokens":9223372036854775807}}}"#
+    let r = rpt_read([huge, RPT_CALL_B])
+    assert r.calls == 2u64
+    assert r.input == 50005u64
+}
+
 test "report splits a message at its headers and sees a block sent again unchanged" {
     let r = rpt_read([])
     rp_message(mut r, "(first)", "[RULES] be kind\nalways\n[DATE] monday\n")
@@ -82,6 +89,7 @@ test "report counts a shortened result by its own line, not by a quote of it" {
     assert rp_shortened("mcp__plugin_context-mode_context-mode__ctx_search({queries:[\"a\"]})")
     assert !rp_shortened("const MARK = \"context-mode__ctx_search({queries:[\"")
     assert !rp_shortened("plain text")
+    assert rp_shortened("a context-mode__ctx_search({queries:[ b\nCut, 9 B: mcp__x_context-mode__ctx_search({queries:[")
 }
 
 test "the middle run is the mean of two for an even count" {

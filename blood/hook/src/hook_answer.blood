@@ -13,7 +13,10 @@ pub fn hook_answer(agent: str, root: std.json.Cursor) -> Option<Answer> needs { 
             match ev.kind {
                 .Usage => return Option.Some(hook_usage_answer(agent, ev.session_id, ev.cwd, ev.turn)),
                 .PreCompact => return Option.Some(hook_precompact_answer(agent, ev.session_id, ev.cwd)),
-                .SessionStart => return Option.Some(sp_command_answer(agent, ev)),
+                .SessionStart => {
+                    chat_id_keep_from_shell(agent.clone())
+                    return Option.Some(sp_command_answer(agent, ev))
+                },
                 .Prompt => {
                     let run = telemetry_hook_start(agent.clone())
                     let ans = sp_command_answer(agent.clone(), ev)
