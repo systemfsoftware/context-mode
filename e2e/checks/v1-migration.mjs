@@ -6,8 +6,8 @@
 // Steps (one path, no fallback):
 //   1. temp HOME (+ temp TMPDIR, temp npm_config_prefix whose bin dir is first on PATH) under --root or os.tmpdir()
 //   2. plantV1Install(agent, home); the project dir is a git repo (resolveProject needs one)
-//   3. spawn release-out/server.mjs --agent <agent> (the built server bundle; D-M7-arch-6 calls it
-//      "server.bundle.mjs", build/build.mjs writes server.mjs) and call MCP ctx_doctor (before), ctx_upgrade,
+//   3. spawn release-out/hook server --agent <agent> (the built native server; D-M7-arch-6 calls it
+//      "server.bundle.mjs") and call MCP ctx_doctor (before), ctx_upgrade,
 //      ctx_doctor (after)
 //   4. assert: D4 after the upgrade is PASS, or WARN only for this agent's report-only leftovers (Gemini shared
 //      data dir: the prompt is declined, the dir is kept; VS Code .vscode/mcp.json entry; Kiro steering doc);
@@ -29,7 +29,7 @@ import { plantV1Install, v1GlobalBin, v1NpmBinDir, v1NpmPrefix, v1Project } from
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const RELEASE_OUT = path.join(ROOT, "release-out");
-const SERVER_BUNDLE = path.join(RELEASE_OUT, "server.mjs");
+const SERVER_BUNDLE = path.join(RELEASE_OUT, "hook");
 const FIXTURES = path.join(ROOT, "e2e", "fixtures");
 const FIXTURE_EVENT = "PreToolUse.json"; // GP3 fixture-replay payload
 const FIXTURE_FALLBACK_AGENT = "claude-code"; // agents with no recorded fixture get the Claude-shape payload

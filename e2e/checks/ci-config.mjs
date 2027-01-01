@@ -25,11 +25,9 @@ function main() {
 
   const pushBlock = src.match(/\bpush:\s*\n([\s\S]*?)(\n\S|\n\s*\w+:\s*\n|$)/);
   const pushText = pushBlock ? pushBlock[0] : "";
-  if (!/branches:\s*\n\s*-\s*v2-design/.test(pushText) && !pushText.includes("v2-design")) {
-    return fail("ci.yml push.branches must include v2-design");
-  }
+  // D-MERGE-QUEUE-1: ci.yml runs on the merge queue's draft branch and nowhere else.
+  if (!pushText.includes('branches: ["mergify/merge-queue/**"]')) return fail("ci.yml push.branches must be the merge queue's draft branch only");
 
-  if (!pushText.includes("impl/**")) return fail("ci.yml push.branches must include impl/**");
   if (!/runner\.os == 'Windows'[\s\S]{0,200}windows-grandchild-kill|windows-grandchild-kill[\s\S]{0,200}runner\.os == 'Windows'/.test(src)) {
     return fail("ci.yml needs a windows-only T-F5 step");
   }
