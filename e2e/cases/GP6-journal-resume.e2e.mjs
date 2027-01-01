@@ -567,7 +567,7 @@ const START = (source) => ({ hook_event_name: "SessionStart", source });
 const ASK = (prompt) => ({ hook_event_name: "UserPromptSubmit", prompt });
 const earlier = (text) => linesOf(text).filter((l) => l.startsWith("asked #")).map((l) => l.replace(/^asked #\d+: /, ""));
 
-test("[M7] GP6/chat-name-through-restart: words from before a restart come back under the new session id", async (t) => {
+test("[M5] GP6/chat-name-through-restart: words from before a restart come back under the new session id", async (t) => {
   const f = fixture(t);
   await f.hook("claude-code", "first-id", ASK("keep the release folder untouched"), chat("chat-a"));
   await f.hook("claude-code", "second-id", START("resume"), chat("chat-a"));
@@ -584,7 +584,7 @@ test("[M7] GP6/chat-name-through-restart: words from before a restart come back 
   assert.deepEqual(earlier(resumed), ["keep the release folder untouched"], resumed);
 });
 
-test("[M7] GP6/chat-name-keeps-chats-apart: no name, or another name, shares nothing", async (t) => {
+test("[M5] GP6/chat-name-keeps-chats-apart: no name, or another name, shares nothing", async (t) => {
   const f = fixture(t);
   await f.hook("claude-code", "id-1", ASK("words of no name"));
   await f.hook("claude-code", "id-1", ASK("words of chat a"), chat("chat-a"));
@@ -597,7 +597,7 @@ test("[M7] GP6/chat-name-keeps-chats-apart: no name, or another name, shares not
   assert.deepEqual(await block("id-3", {}), ["now: words of another session"]);
 });
 
-test("[M7] GP6/chat-name-not-usable: the session id is used and the fault is logged", async (t) => {
+test("[M5] GP6/chat-name-not-usable: the session id is used and the fault is logged", async (t) => {
   for (const name of ["two words", "line\nbreak", "a".repeat(201)]) {
     const f = fixture(t);
     await f.hook("claude-code", "real-id", ASK("fix the login test"), chat(name));
@@ -607,7 +607,7 @@ test("[M7] GP6/chat-name-not-usable: the session id is used and the fault is log
   }
 });
 
-test("[M7] GP6/chat-name-fresh-start: an empty conversation of a known chat gets its hint and its earlier rows", async (t) => {
+test("[M5] GP6/chat-name-fresh-start: an empty conversation of a known chat gets its hint and its earlier rows", async (t) => {
   const f = fixture(t);
   const ask = ASK("the marmalade certificate broke the turnstile deploy on the zanzibar host");
   const hint = await f.hook("claude-code", "first-id", START("startup"), chat("chat-a"));
@@ -624,7 +624,7 @@ test("[M7] GP6/chat-name-fresh-start: an empty conversation of a known chat gets
   assert.match(recalled ?? "", /marmalade certificate broke/);
 });
 
-test("[M7] GP6/chat-name-not-inherited: a program started from the chat does not get the chat's name", async (t) => {
+test("[M5] GP6/chat-name-not-inherited: a program started from the chat does not get the chat's name", async (t) => {
   const f = fixture(t);
   const envFile = path.join(f.home, "shell-env.sh");
   writeFileSync(envFile, "export KEPT=yes\n");
@@ -636,7 +636,7 @@ test("[M7] GP6/chat-name-not-inherited: a program started from the chat does not
   assert.equal(run.trim(), "none");
 });
 
-test("[M7] GP6/chat-name-host-result-file: a result Claude Code saved under its own session id is still read", async (t) => {
+test("[M5] GP6/chat-name-host-result-file: a result Claude Code saved under its own session id is still read", async (t) => {
   const f = fixture(t);
   const dir = path.join(f.home, ".claude", "projects", "p", "real-id", "tool-results");
   mkdirSync(dir, { recursive: true });
@@ -657,7 +657,7 @@ test("[M7] GP6/chat-name-host-result-file: a result Claude Code saved under its 
 });
 
 // Claude Code sends a background task's notice as a prompt. Nobody typed it.
-test("[M7] GP6/task-notice-not-a-request: a notice is no request, and a person's quote of one is", async (t) => {
+test("[M5] GP6/task-notice-not-a-request: a notice is no request, and a person's quote of one is", async (t) => {
   const f = fixture(t);
   const notice = "<task-notification>\n<task-id>b1</task-id>\n<summary>Background command \"wait\" completed (exit code 0)</summary>\n</task-notification>";
   await f.hook("claude-code", "s1", ASK("fix the login test"));
