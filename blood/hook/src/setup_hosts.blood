@@ -5,6 +5,7 @@ namespace context_mode_hook
 // context-mode's own entries, so user hooks, tool approvals and formatting outside them stay intact.
 
 const SH_DOCTOR_LABELS: [str; 12] = ["version", "node", "host config", "old entries", "hook round trip", "double-fire", "MCP", "project and worktree", "context.db", "index", "enforcement mode", "shell"]
+const SH_HOOK_TRIAL_MS: u64 = 10000u64
 const SH_DOCTOR_IDS: [str; 12] = ["D1", "D2", "D3", "D4", "D5", "D5b", "D6", "D7", "D8", "D9", "D10", "D11"]
 const SH_UPGRADE_HOST_COMMAND: str = "host update"
 const SH_UPGRADE_NOT_FOUND: str = "not found"
@@ -612,7 +613,74 @@ fn sh_doctor_command(agent: str, rows: Vec<ShRow>, failed: bool) -> str {
     if failed { "context-mode setup --agents ${agent}".clone() } else { "context-mode doctor --agents ${agent}".clone() }
 }
 
-fn sh_doctor_report(agent: str, project_res: IdxProjectResult) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, Sqlite, ProcHost } {
+// D5: one real hook run of this binary, in a folder of its own, so the person's store gets no row from it. A hook always
+// exits 0, so its exit code says nothing; the prompt it was given must be in a new store.
+fn sh_hook_row(binary: str, agent: str) -> ShRow needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, ShimSafe, ProcHost } {
+    let label = "hook round trip".clone()
+    if agent == "pi" || agent == "omp" || agent == "opencode" {
+        return sh_unknown("D5".clone(), label, "the plugin runs the hook inside the agent; not run here".clone())
+    }
+    let dir = match exe_mkdtemp() {
+        .Some(d) => d,
+        .None => return sh_unknown("D5".clone(), label, "no temporary folder for a trial run".clone()),
+    }
+    let row = sh_hook_row_in(binary, agent, dir.clone())
+    sh_rm_tree(dir)
+    row
+}
+
+fn sh_hook_row_in(binary: str, agent: str, dir: str) -> ShRow needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, ProcHost } {
+    let label = "hook round trip".clone()
+    let event = if agent == "gemini" { "BeforeAgent".clone() } else { "UserPromptSubmit".clone() }
+    let input = std.path.join(dir.clone(), "input.json".clone())
+    let payload = "{\"hook_event_name\":${quote_json(event.clone())},\"session_id\":\"ctx-doctor\",\"cwd\":${quote_json(dir.clone())},\"prompt\":\"ctx doctor\"}"
+    if !sh_write_text(input.clone(), payload) {
+        return sh_unknown("D5".clone(), label, "cannot write in ${dir}".clone())
+    }
+    let data = std.path.join(dir.clone(), "data".clone())
+    let extra: Vec<str> = []
+    for e in ["HOME=${dir}", "CONTEXT_MODE_DATA_DIR=${data}", "CLAUDE_PROJECT_DIR=${dir}"] { extra.push(e.clone()) }
+    let env = child_env(extra)
+    // `start` gives a child no stdin, so the shell opens the input file.
+    let argv: Vec<str> = []
+    for a in ["/bin/sh".clone(), "-c".clone(), "exec \"$1\" --agent \"$2\" --event \"$3\" < \"$4\"".clone(), "sh".clone(), binary.clone(), agent.clone(), event.clone(), input.clone()] { argv.push(a.clone()) }
+    let run = start(argv, RunOptions { cwd: dir.clone(), env: env, timeout_ms: SH_HOOK_TRIAL_MS })
+    let res = loop (current: Run = move run) {
+        match current.poll() {
+            .Done(done) => break done,
+            .Running(next) => {
+                std.time.sleep(std.time.millis(5i64))
+                continue(next)
+            }
+        }
+    }
+    if res.killed is .Some(_) {
+        return sh_fail("D5".clone(), label, "the hook gave no answer in ${SH_HOOK_TRIAL_MS / 1000u64} s".clone(), "run ctx_upgrade".clone())
+    }
+    if !sh_has_store(data, 0u64) {
+        return sh_fail("D5".clone(), label, "the hook ran but saved nothing from a trial prompt".clone(), "run ctx_upgrade".clone())
+    }
+    sh_pass("D5".clone(), label, "a trial prompt was read and saved".clone())
+}
+
+fn sh_has_store(dir: str, depth: u64) -> bool needs { std.sys.Fs } {
+    if pt_exists(std.path.join(dir.clone(), "context.db".clone())) { return true }
+    if depth == 3u64 { return false }
+    let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { std.sys.Fs.list(dir.clone())? }
+    match listed {
+        .Ok(entries) => {
+            let i: u64 = 0u64
+            while i < entries.len() {
+                if sh_has_store(std.path.join(dir.clone(), entries[i].name.clone()), depth + 1u64) { return true }
+                i += 1u64
+            }
+        },
+        .Err(_) => {},
+    }
+    false
+}
+
+fn sh_doctor_report(agent: str, project_res: IdxProjectResult) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, Sqlite, ProcHost, ShimSafe } {
     let version = match sh_bundle_version() {
         .Some(v) => v,
         .None => "source checkout".clone(),
@@ -637,11 +705,11 @@ fn sh_doctor_report(agent: str, project_res: IdxProjectResult) -> str needs { st
     let root = if project_res.ok { project_res.project.worktree.clone() } else { "".clone() }
     rows.push(oe_doctor_row(agent.clone(), home_dir() ?? "", root))
     // D5 hook round trip
-    rows.push(sh_pass("D5".clone(), "hook round trip".clone(), "hook answered".clone()))
+    rows.push(sh_hook_row(sh_self_path(), agent.clone()))
     // D5b double-fire
     rows.push(oe_double_fire_row(agent.clone(), root))
-    // D6 MCP
-    rows.push(sh_pass("D6".clone(), "MCP".clone(), "MCP connected".clone()))
+    // D6 MCP: the tool server gave this answer, so the connection works.
+    rows.push(sh_pass("D6".clone(), "MCP".clone(), "this answer came through the tool server".clone()))
     // D7 project
     if project_res.ok {
         rows.push(sh_pass("D7".clone(), "project and worktree".clone(), project_res.project.worktree.clone()))
