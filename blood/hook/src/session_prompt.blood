@@ -693,6 +693,34 @@ fn sp_dispatch_prompt(mut sp: SpState) -> Result<Option<str>, HookStoreError> ne
     sp_recall(mut sp)
 }
 
+/// Crew runtimes send their own rules and notes in front of the person's message. The saved prompt, the recall query and
+/// the words that pick the shown lines need the person's words only. Both dash forms of the header are in use.
+fn sp_person_words(prompt: str) -> str {
+    if !prompt.starts_with("[") { return prompt.clone() }
+    let heads: [str; 2] = ["[CURRENT USER REQUEST -- respond to this]\n", "[CURRENT USER REQUEST \u{2014} respond to this]\n"]
+    let i: u64 = 0u64
+    while i < heads.len() {
+        match pt_find_opt(prompt.clone(), heads[i].clone()) {
+            .Some(at) => {
+                let start = at + heads[i].len()
+                let words = sp_drop_sender_line(prompt[start..prompt.len()].clone())
+                return if js_trim(words.clone()) == "" { prompt.clone() } else { words }
+            },
+            .None => {},
+        }
+        i = i + 1u64
+    }
+    prompt.clone()
+}
+
+fn sp_drop_sender_line(text: str) -> str {
+    if !text.starts_with("[from: ") { return text.clone() }
+    match pt_find_opt(text.clone(), "]\n".clone()) {
+        .Some(at) => text[at + 2u64..text.len()].clone(),
+        .None => text.clone(),
+    }
+}
+
 pub fn sp_run(
     agent: str,
     worktree: str,
@@ -715,7 +743,7 @@ pub fn sp_run(
     }
     let prompt_body = if is_prompt {
         match ev.prompt.clone() {
-            .Some(p) => p.clone(),
+            .Some(p) => sp_person_words(p),
             .None => if ev.prompt_env {
                 match kiro_env {
                     .Some(v) => v.clone(),
