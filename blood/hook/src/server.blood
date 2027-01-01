@@ -1768,6 +1768,10 @@ fn worker_store_settle(
             if stores[i].settled {
                 return .Ok(())
             }
+            match store_adopt_line_tables(stores[i].handle) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(e),
+            }
             match store_cleanup_project(stores[i].handle, config_dir.clone(), project.project_key.clone()) {
                 .Ok(_) => {}
                 .Err(e) => return .Err(e),
