@@ -2,14 +2,16 @@
 # Linux and macOS x 2 Node lines. No live layer, no secrets, no key env (ADR-0012).
 # The Blood binary does not build on Windows, so no job runs there; the Windows-only steps wait for that support.
 # Only steps that build the binary run in the flake's `ci` shell: Blood, the linker and the SQLite source, with Node from setup-node.
-# Pull requests are disabled on the repo (ADR-0014 §5), so push is the only event trigger.
+# It runs only on the merge queue's draft branch, which holds the pull request on top of the newest main; .mergify.yml
+# names the jobs a merge needs (D-MERGE-QUEUE-1). A job renamed here is renamed there, or nothing can merge.
 # release.yml reuses this job through workflow_call (impl/13 A10).
 name: ci
 
 on:
   push:
-    branches: [main, v2, v2-design, "impl/**"]
+    branches: ["mergify/merge-queue/**"]
   workflow_call:
+  workflow_dispatch:
 
 permissions:
   contents: read

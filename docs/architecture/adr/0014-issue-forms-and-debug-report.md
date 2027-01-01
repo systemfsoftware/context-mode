@@ -66,6 +66,8 @@ A healthy hook adds 0 ms, because the error path runs only on errors.
 
 Pull requests stay disabled in the repo settings (already off, verified).
 
+Replaced 2026-12-31 (D-MERGE-QUEUE-1): maintainers now work through pull requests and a merge queue. Users still report through issues.
+
 ### 6. Owner steps
 
 1. Turn Issues back on and enable private vulnerability reporting, when v2 ships.

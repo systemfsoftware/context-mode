@@ -747,12 +747,21 @@ describe("ADR-0013 repo: scheduled workflows", () => {
     assert.ok(!y.includes("npm publish"));
   });
 
-  test("ci.yml: push branches include v2-design and impl/**, no pull_request (ADR-0014 5)", () => {
-    const y = read(".github/workflows/ci.yml");
-    const l = lines(y);
-    const b = l.find((x) => x.startsWith("branches: ["));
-    assert.ok(b && b.includes("v2-design") && b.includes('"impl/**"'), b);
+  // D-MERGE-QUEUE-1: a name .mergify.yml asks for and ci.yml never reports would hold every pull request in the queue.
+  test("the merge queue runs ci.yml on its draft branch, and waits only for jobs ci.yml has", () => {
+    const l = lines(read(".github/workflows/ci.yml"));
+    assert.deepEqual(l.filter((x) => x.startsWith("branches: [")), ['branches: ["mergify/merge-queue/**"]']);
     assert.ok(!l.some((x) => x.startsWith("pull_request")));
+    const list = (key) => JSON.parse(l.find((x) => x.startsWith(key + ": ["))?.slice(key.length + 2).replace(/macos-latest, ubuntu-latest/, '"macos-latest", "ubuntu-latest"') ?? "[]");
+    const jobs = new Set();
+    for (const name of l.filter((x) => x.startsWith("name: ") && x.includes("${{ matrix.os }}")).map((x) => x.slice("name: ".length))) {
+      for (const os of list("os")) {
+        for (const node of name.includes("matrix.node") ? list("node") : [""]) jobs.add(name.replace("${{ matrix.os }}", os).replace("${{ matrix.node }}", node));
+      }
+    }
+    const waited = lines(read(".mergify.yml")).filter((x) => x.startsWith("- check-success = ") && !x.includes("review-gate")).map((x) => x.slice("- check-success = ".length));
+    assert.ok(waited.length > 0);
+    assert.deepEqual(waited.filter((x) => !jobs.has(x)), []);
   });
 
   test("ci.yml: windows-only T-F5 step runs the check (DECISIONS-r9 F5)", () => {
