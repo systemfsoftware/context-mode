@@ -14,7 +14,7 @@ it counts `min(0, saving)`, so a failed task never adds saving. A workload with 
 ## Eval command
 
 ```sh
-npm install --no-package-lock && node build/build.mjs --generated-only && node build/build.mjs --out release-out
+nix develop -c pnpm install --frozen-lockfile && node build/build.mjs --generated-only && node build/build.mjs --out release-out
 node bench/m2/eval.mjs --set main    --release-out release-out --runs 3   # or --set heldout
 ```
 

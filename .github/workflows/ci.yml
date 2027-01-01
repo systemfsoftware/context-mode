@@ -28,12 +28,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: cachix/install-nix-action@v32
+      - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
-      - run: node scripts/ci-install.mjs
+      - run: pnpm install --frozen-lockfile
         id: install
-        name: dev tooling (npm is dev-only, never shipped; retried, every package proven on disk, D-CI-INSTALL-1)
+        name: dev tooling from pnpm-lock.yaml (never shipped, D-PNPM-TURBO-1)
       # Gate selection (DEVIATIONS D-M2-arch-4, D-M2-CI-4, D-M7-CLN-5, D-REPO-CLEAN-1): the milestone is the highest one
       # the local gate passed before it was marked done. The old source, https://github.com/mksglu/context-mode/blob/274600e2ffab843e89c1dfa09b0d649e650c962f/.impl/progress.json, left the repo; its last
       # value was M6. Raise it here to M7 when the M7 gate is the one to run.
@@ -42,7 +43,7 @@ jobs:
         run: |
           echo "gate milestone M6" >&2
           echo "GATE_MILESTONE=M6" >> "$GITHUB_ENV"
-      - run: node build/build.mjs --out release-out
+      - run: pnpm turbo run build:release
         shell: nix develop .#ci -c bash --noprofile --norc -eo pipefail {0}
         name: build (esbuild, no package.json in output)
       # T-F5 (DECISIONS-r9 F5, impl/03 section 4): grandchild kill, Windows only. Runs right after the build,
@@ -87,12 +88,12 @@ jobs:
       - run: echo "CM_OPENCODE2_DIR=${{ runner.temp }}/opencode2" >> "$GITHUB_ENV"
         name: CM_OPENCODE2_DIR
         shell: bash
-      - run: node build/build.mjs --generated-only
+      - run: pnpm turbo run generate
         name: src/prompt/_generated.ts for v2 unit tests (D-M2-arch-6)
       # D-OC2-NATIVE-CMD-1: the documented OpenCode 2 install, update and remove lines run with the real @opencode/cli 2.2.5 in a temp HOME.
       - run: node e2e/checks/opencode2-native-install.mjs
         name: OpenCode 2 native install, update, remove (D-OC2-NATIVE-CMD-1)
-      - run: npm run typecheck
+      - run: pnpm turbo run typecheck
         name: typecheck, tsc --noEmit (D-TSC-GATE-1)
       - run: node --test "tests/**/*.test.mjs"
         shell: nix develop .#ci -c bash --noprofile --norc -eo pipefail {0}
@@ -146,13 +147,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: cachix/install-nix-action@v32
+      - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v4
         with:
           node-version: "24.15.0"
-      - run: node scripts/ci-install.mjs --no-package-lock
+      - run: pnpm install --frozen-lockfile
         id: install
-        name: dev tooling (npm is dev-only, never shipped; retried, every package proven on disk, D-CI-INSTALL-1)
-      - run: node build/build.mjs --generated-only
+        name: dev tooling from pnpm-lock.yaml (never shipped, D-PNPM-TURBO-1)
+      - run: pnpm turbo run generate
         name: src/prompt/_generated.ts
       - run: node --test e2e/cases/GP-SETUP-npm-install.e2e.mjs
         shell: nix develop .#ci -c bash --noprofile --norc -eo pipefail {0}
@@ -172,13 +174,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: cachix/install-nix-action@v32
+      - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v4
         with:
           node-version: "24.15.0"
-      - run: node scripts/ci-install.mjs --no-package-lock
+      - run: pnpm install --frozen-lockfile
         id: install
-        name: dev tooling (npm is dev-only, never shipped; retried, every package proven on disk, D-CI-INSTALL-1)
-      - run: node build/build.mjs --generated-only
+        name: dev tooling from pnpm-lock.yaml (never shipped, D-PNPM-TURBO-1)
+      - run: pnpm turbo run generate
         name: src/prompt/_generated.ts
       - run: node e2e/checks/windows-hosts.mjs --only claude-code,opencode
         shell: nix develop .#ci -c bash --noprofile --norc -eo pipefail {0}

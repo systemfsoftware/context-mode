@@ -155,11 +155,12 @@ jobs:
         with:
           ref: ${{ needs.plan.outputs.sha }}
       - uses: cachix/install-nix-action@v32
+      - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v4
         with:
           node-version: "24.15.0"
-      - run: npm install
-        name: dev tooling (npm is dev-only, never shipped)
+      - run: pnpm install --frozen-lockfile
+        name: dev tooling from pnpm-lock.yaml (never shipped, D-PNPM-TURBO-1)
       - name: build, manifests, 3 skills, SHA256SUMS (D-M6-arch-3)
         shell: nix develop .#ci -c bash --noprofile --norc -eo pipefail {0}
         env:
@@ -216,11 +217,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.plan.outputs.sha }}
+      - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v4
         with:
           node-version: "24.15.0"
-      - run: npm install
-        name: dev tooling (npm is dev-only, never shipped)
+      - run: pnpm install --frozen-lockfile
+        name: dev tooling from pnpm-lock.yaml (never shipped, D-PNPM-TURBO-1)
       - run: npm install -g "$CLAUDE_CODE_NPM" @openai/codex
       - run: node scripts/release/smoke.mjs --ref release-staging --agent claude-code
       - run: node scripts/release/smoke.mjs --ref release-staging --agent codex
@@ -351,12 +353,13 @@ jobs:
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
+      - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v4
         with:
           node-version: "24.15.0"
       - id: sha
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-      - run: npm install
+      - run: pnpm install --frozen-lockfile
         name: dev tooling for the agents table (scripts/release/reach.mjs reads src/adapters and src/setup)
       - id: plan
         name: version and notes from the commits since the last tag on main; latest needs confirm_latest
@@ -390,11 +393,12 @@ jobs:
         with:
           ref: ${{ needs.main-plan.outputs.sha }}
       - uses: cachix/install-nix-action@v32
+      - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v4
         with:
           node-version: "24.15.0"
-      - run: npm install
-        name: dev tooling (npm is dev-only, never shipped)
+      - run: pnpm install --frozen-lockfile
+        name: dev tooling from pnpm-lock.yaml (never shipped, D-PNPM-TURBO-1)
       - name: build, manifests, 3 skills, SHA256SUMS
         shell: nix develop .#ci -c bash --noprofile --norc -eo pipefail {0}
         env:
@@ -427,11 +431,12 @@ jobs:
         with:
           ref: ${{ needs.main-plan.outputs.sha }}
           fetch-depth: 0
+      - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v4
         with:
           node-version: "24.15.0"
-      - run: npm install
-        name: dev tooling (npm is dev-only, never shipped)
+      - run: pnpm install --frozen-lockfile
+        name: dev tooling from pnpm-lock.yaml (never shipped, D-PNPM-TURBO-1)
       - uses: actions/download-artifact@v4
         with:
           name: release-out

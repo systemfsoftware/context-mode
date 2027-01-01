@@ -342,7 +342,7 @@ Every agent gets hooks and the skills `/ctx-doctor`, `/ctx-stats`, `/ctx-upgrade
 Use this to test a build from a clone, on Linux x64 or macOS arm64 (not yet proven there), with Node 24.15 or newer and [Nix](https://nixos.org/download/) with flakes enabled. The repo root is the dev package: it has no `bin`, so `npm i -g .` gives no `context-mode` command. The user package is the release tree.
 
 ```sh
-npm install --no-package-lock
+nix develop -c pnpm install --frozen-lockfile
 nix develop -c node build/build.mjs --out release-out
 npm i -g ./release-out
 context-mode --version

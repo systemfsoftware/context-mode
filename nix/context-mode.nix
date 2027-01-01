@@ -1,23 +1,21 @@
-{ lib, buildNpmPackage, nodejs_24, jq, clang, lld, blood, sqliteAmalgamation, src, rev }:
+{ lib, stdenv, nodejs_24, pnpm_12, fetchPnpmDeps, pnpmConfigHook, jq, clang, lld, blood, sqliteAmalgamation, src, rev }:
 let
   version = (lib.importJSON ../package.json).version;
   pluginDir = "plugins/context-mode/${version}";
 in
-buildNpmPackage {
+stdenv.mkDerivation (finalAttrs: {
   pname = "context-mode";
   inherit version src;
-  nodejs = nodejs_24;
 
-  # npm is dev-only here and the repository commits no package-lock.json, so the build brings its own.
-  # When package.json's dependencies change: `npm install --package-lock-only --ignore-scripts`, move the result to
-  # nix/npm-deps-lock.json, then set npmDepsHash to the output of `prefetch-npm-deps nix/npm-deps-lock.json`.
-  postPatch = ''
-    cp ${./npm-deps-lock.json} package-lock.json
-  '';
-  npmDepsHash = "sha256-6YipTPMfJqM9L+dajLrkvtWXQqYqvofwS0U51ttCF5k=";
-  npmFlags = [ "--ignore-scripts" ];
+  # When pnpm-lock.yaml changes, set this to the hash the failed build prints.
+  pnpmDeps = fetchPnpmDeps {
+    inherit (finalAttrs) pname version src;
+    pnpm = pnpm_12;
+    fetcherVersion = 4;
+    hash = "sha256-N5bSDdkkyta132meXIywOrC76enBzsWB6DB0TbP6/lA=";
+  };
 
-  nativeBuildInputs = [ jq blood clang lld ];
+  nativeBuildInputs = [ nodejs_24 pnpm_12 pnpmConfigHook jq blood clang lld ];
 
   # The same link settings as the dev shell in flake.nix: the binary keeps the portable interpreter and no Nix rpath.
   env = {
@@ -46,11 +44,10 @@ buildNpmPackage {
     runHook postInstall
   '';
 
-  dontNpmInstall = true;
   dontFixup = true;
 
   meta = {
     description = "context-mode ${version}: the native hook and MCP server, as a directory marketplace";
     platforms = [ "x86_64-linux" "aarch64-darwin" ];
   };
-}
+})

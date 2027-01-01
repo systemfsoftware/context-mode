@@ -16,7 +16,7 @@ mkdir -p "$TMPDIR"
 Build and run one `PreToolUse` event from the clone root:
 
 ```sh
-npm install --no-package-lock
+nix develop -c pnpm install --frozen-lockfile
 nix develop -c node build/build.mjs --out release-out
 yes 'context line' | head -c 50000 > big.txt
 cat > event.json <<'EOF'
