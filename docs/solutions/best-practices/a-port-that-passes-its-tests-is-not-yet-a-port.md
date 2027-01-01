@@ -1,6 +1,7 @@
 ---
 title: A port that passes its tests is not yet a port
 date: 2026-12-28
+last_updated: 2027-01-01
 category: best-practices
 module: blood/hook
 problem_type: best_practice
@@ -35,6 +36,8 @@ Ask what the old structure gave for free:
 - It inherited limits from its runtime. What ends a wait on a child program that never answers?
 
 Then ask what both programs share: is a fact read before the lock that protects it?
+
+Ask also what the port says where nothing was ported yet. Two rows of the native doctor were fixed texts that said PASS, and the tests only asked whether the rows were there. A person with an old install read that all was well. A part that is missing says so or fails. It never answers for a check that did not run, and its test starts from a machine where the check must say no.
 
 Run both programs on the same input and compare the stored rows as well as the reply. A row in the wrong store does not show in the reply.
 
