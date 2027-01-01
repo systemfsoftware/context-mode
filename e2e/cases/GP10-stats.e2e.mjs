@@ -215,11 +215,17 @@ test("[M5] GP10/report-together: a resumed chat's file starts with a copy of the
     writeFileSync(path.join(home, name), lines.join("\n"));
     return path.join(home, name);
   });
-  const { chats, together } = JSON.parse(report("--json", ...files).stdout);
-  assert.deepEqual(chats.map((c) => c.inputTokens), [160_000, 190_000], "each chat still shows what its own file holds");
+  // A helper's own history may be copied too, and its file may be named beside the chat's.
+  const helpers = ["old", "resumed"].map((name) => path.join(home, name, "subagents"));
+  for (const dir of helpers) {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, "agent-a.jsonl"), historyLine("h2", 50, { isSidechain: true }));
+  }
+  const { chats, together } = JSON.parse(report("--json", ...files, path.join(helpers[0], "agent-a.jsonl")).stdout);
+  assert.deepEqual(chats.slice(0, 2).map((c) => c.inputTokens), [160_000, 190_000], "each chat still shows what its own file holds");
   assert.deepEqual(
-    [together.calls, together.inputTokens, together.inputAbove150k, together.helperCalls, together.results, together.messages, together.messageChars],
-    [2, 190_000, 10_000, 1, 1, 2, 26],
+    [together.calls, together.inputTokens, together.inputAbove150k, together.helperCalls, together.helperInputTokens, together.results, together.messages, together.messageChars],
+    [2, 190_000, 10_000, 2, 57, 1, 2, 26],
   );
   assert.match(report(...files).stdout, /input tokens, all, copies once\s+190,000\n/);
 });
