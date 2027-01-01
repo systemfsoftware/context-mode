@@ -747,21 +747,26 @@ describe("ADR-0013 repo: scheduled workflows", () => {
     assert.ok(!y.includes("npm publish"));
   });
 
-  // D-MERGE-QUEUE-1: a name .mergify.yml asks for and ci.yml never reports would hold every pull request in the queue.
-  test("the merge queue runs ci.yml on its draft branch, and waits only for jobs ci.yml has", () => {
-    const l = lines(read(".github/workflows/ci.yml"));
+  // D-MERGE-QUEUE-1: a job the queue waits for and ci.yml never reports holds every pull request; a Linux job it does not
+  // wait for lets a broken change in.
+  test("the merge queue runs ci.yml on its draft branch, and both queues wait for exactly its Linux jobs", () => {
+    const ci = read(".github/workflows/ci.yml");
+    const l = lines(ci);
     assert.deepEqual(l.filter((x) => x.startsWith("branches: [")), ['branches: ["mergify/merge-queue/**"]']);
     assert.ok(!l.some((x) => x.startsWith("pull_request")));
-    const list = (key) => JSON.parse(l.find((x) => x.startsWith(key + ": ["))?.slice(key.length + 2).replace(/macos-latest, ubuntu-latest/, '"macos-latest", "ubuntu-latest"') ?? "[]");
-    const jobs = new Set();
-    for (const name of l.filter((x) => x.startsWith("name: ") && x.includes("${{ matrix.os }}")).map((x) => x.slice("name: ".length))) {
-      for (const os of list("os")) {
-        for (const node of name.includes("matrix.node") ? list("node") : [""]) jobs.add(name.replace("${{ matrix.os }}", os).replace("${{ matrix.node }}", node));
-      }
-    }
-    const waited = lines(read(".mergify.yml")).filter((x) => x.startsWith("- check-success = ") && !x.includes("review-gate")).map((x) => x.slice("- check-success = ".length));
-    assert.ok(waited.length > 0);
-    assert.deepEqual(waited.filter((x) => !jobs.has(x)), []);
+    const linuxJobs = ci.split("\n    name: ").slice(1).flatMap((job) => {
+      const name = job.slice(0, job.indexOf("\n"));
+      const node = job.split("\n").map((x) => x.trim()).find((x) => x.startsWith("node: ["));
+      assert.ok(job.includes("os: [macos-latest, ubuntu-latest]"), name);
+      const linux = name.replace("${{ matrix.os }}", "ubuntu-latest");
+      return name.includes("matrix.node") ? JSON.parse(node.slice("node: ".length)).map((v) => linux.replace("${{ matrix.node }}", v)) : [linux];
+    });
+    assert.ok(linuxJobs.length >= 4, String(linuxJobs));
+    const queues = read(".mergify.yml").split("\n  - name: ").slice(1);
+    assert.deepEqual(queues.map((q) => q.split("\n")[0]), ["subtree", "default"]);
+    const after = (q) => q.slice(q.indexOf("\n    merge_conditions:")).trim();
+    assert.equal(after(queues[0]), ["merge_conditions: &linux_checks", ...linuxJobs.map((j) => "      - check-success = " + j)].join("\n"));
+    assert.equal(after(queues[1]), "merge_conditions: *linux_checks");
   });
 
   test("ci.yml: windows-only T-F5 step runs the check (DECISIONS-r9 F5)", () => {
