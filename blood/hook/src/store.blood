@@ -7,6 +7,7 @@ pub shareable extern service Sqlite {
     fn open(path: [u8], mut err: [u8]) -> u64 = "cm_sqlite_open"
     fn close(db: u64) -> i32 = "cm_sqlite_close"
     fn busy_timeout(db: u64, ms: i32) -> i32 = "cm_sqlite_busy_timeout"
+    fn keep_wal_on_close(db: u64) -> i32 = "cm_sqlite_keep_wal_on_close"
     fn exec(db: u64, sql: [u8]) -> i32 = "cm_sqlite_exec"
     fn prepare(db: u64, sql: [u8]) -> u64 = "cm_sqlite_prepare"
     fn bind_int64(stmt: u64, idx: i32, value: i64) -> i32 = "cm_sqlite_bind_int64"
@@ -1631,6 +1632,14 @@ fn column_text_string(stmt: u64, col: i32) -> str needs { Sqlite } {
     let buf: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0u8)
     let got = Sqlite.column_text(stmt, col, mut buf.items.slice_mut(0u64, n.to_u64()))
     store_buffer_text(buf, got)
+}
+
+/// A hook saves without waiting for the disk: the write goes to the WAL file, and a server or a later checkpoint syncs
+/// it. A crashed program loses nothing; a power cut may lose every row saved since the last sync, and never damages
+/// the store, which is always in WAL mode.
+pub fn store_no_disk_wait(store: u64) needs { Sqlite } {
+    let _ = db_exec(store, "PRAGMA synchronous = NORMAL")
+    let _ = Sqlite.keep_wal_on_close(store)
 }
 
 pub fn store_busy_timeout(store: u64, ms: i32) -> Result<(), StoreError> needs { Sqlite } {

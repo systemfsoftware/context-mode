@@ -361,6 +361,7 @@ pub fn hook_open_ref_store(rec: HookStoreRef) -> Result<u64, HookStoreError> nee
         .Err(e) => return .Err(hook_store_error(e)),
     }
     let _ = store_busy_timeout(db, HOOK_BUSY_MS)
+    store_no_disk_wait(db)
     .Ok(db)
 }
 
