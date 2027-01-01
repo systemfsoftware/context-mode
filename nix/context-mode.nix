@@ -14,7 +14,7 @@ buildNpmPackage {
   postPatch = ''
     cp ${./npm-deps-lock.json} package-lock.json
   '';
-  npmDepsHash = "sha256-qiSPSSz4NaOFZIIzQ3LMP78i8TPhNHIlZVcjkoVEl24=";
+  npmDepsHash = "sha256-6YipTPMfJqM9L+dajLrkvtWXQqYqvofwS0U51ttCF5k=";
   npmFlags = [ "--ignore-scripts" ];
 
   nativeBuildInputs = [ jq blood clang lld ];

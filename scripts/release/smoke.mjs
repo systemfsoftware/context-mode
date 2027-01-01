@@ -11,13 +11,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
-import { LATEST_PROTOCOL_VERSION } from "@modelcontextprotocol/sdk/types.js";
 import {
   AGENT_ARG, AGENT_HOME_DIR, CONFIG_TOML_FILE, GIT_BIN, GIT_CLONE_ARGS, HOST_NODE_COMMAND,
   OWN_MCP_ENTRY, PLUGIN_KEY_SEPARATOR, PLUGIN_MARKETPLACE_NAME, PLUGIN_NAME, RELEASE_BRANCH, RELEASE_REPO_URL,
   SERVER_ENTRY_FILE, SERVER_KEY, UPGRADE_GIT_TIMEOUT_MS,
 } from "../../src/core/contracts/constants.ts";
 import { pathEntries, spawnShim, whichBin } from "../../src/setup/spawn-bin.ts";
+
+// The newest MCP protocol version the server answers (blood/hook/src/server.blood, handle_initialize).
+const PROTOCOL_VERSION = "2025-11-25";
 
 class StepFailed extends Error {}
 const WIN_ENV_KEYS = Object.freeze(["ComSpec", "PATHEXT", "SystemRoot", "TEMP", "TMP"]);
@@ -135,7 +137,7 @@ function claudeCode(env, home, a) {
 // The MCP initialize request; returns the server's result or throws.
 function handshake(env, cwd, command, args) {
   const req = { jsonrpc: "2.0", id: 1, method: "initialize",
-    params: { protocolVersion: LATEST_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: "smoke", version: "1" } } };
+    params: { protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: "smoke", version: "1" } } };
   const r = run(env, cwd, command, args, JSON.stringify(req) + "\n");
   const reply = r.out.split("\n").filter(Boolean).map((l) => JSON.parse(l)).find((m) => m.id === req.id);
   if (reply?.result?.serverInfo?.name !== SERVER_KEY) {
