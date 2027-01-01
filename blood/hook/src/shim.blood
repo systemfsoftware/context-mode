@@ -11,6 +11,7 @@ pub shareable extern service ShimSafe {
     fn uuid(mut out: [u8]) -> i32 = "cm_uuid";
     fn link(old_path: [u8], new_path: [u8]) -> i32 = "cm_fs_link";
     fn rename(old_path: [u8], new_path: [u8]) -> i32 = "cm_fs_rename";
+    fn create_like(new_path: [u8], like_path: [u8]) -> i32 = "cm_fs_create_like";
     fn rmdir(path: [u8]) -> i32 = "cm_fs_rmdir";
     fn unlink(path: [u8]) -> i32 = "cm_fs_unlink";
     fn pid_alive(pid: i64) -> i32 = "cm_pid_alive";

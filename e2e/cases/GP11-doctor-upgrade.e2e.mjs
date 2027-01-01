@@ -3,13 +3,16 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkGolden } from "../harness/golden.mjs";
 import { spawnBundle } from "../harness/mcp-client.mjs";
 import { normalize } from "../harness/normalize.mjs";
+import { plantV1Install } from "../live/cases/v1-migration-setup.mjs";
 
 // Pi and audit sections only read release-out/ or use own temp dirs and spawn no server with an idle window, so they run concurrently.
 describe("GP11 Pi, Antigravity and release audit", { concurrency: true }, () => {
@@ -289,8 +292,13 @@ describe("GP11 doctor and upgrade", () => {
       rmSync(home, { recursive: true, force: true });
       rmSync(repo, { recursive: true, force: true });
     });
-    const spawn = async () => {
-      const c = spawnBundle(SERVER_BUNDLE, { ...process.env, HOME: home, USERPROFILE: home, TMPDIR: home, CLAUDE_PROJECT_DIR: repo });
+    // ctx_upgrade edits the agent's settings, so no folder override of the person who runs the tests may reach it.
+    const overrides = ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "COPILOT_HOME", "GEMINI_CLI_HOME", "KIRO_HOME", "OPENCODE_CONFIG_DIR", "PI_CODING_AGENT_DIR", "XDG_CONFIG_HOME"];
+    const spawn = async (args, extra = {}) => {
+      const env = { ...process.env, HOME: home, USERPROFILE: home, TMPDIR: home, CLAUDE_PROJECT_DIR: repo };
+      for (const name of overrides) delete env[name];
+      Object.assign(env, extra);
+      const c = spawnBundle(SERVER_BUNDLE, env, args);
       clients.push(c);
       await c.request("initialize", INIT);
       return c;
@@ -368,6 +376,72 @@ describe("GP11 doctor and upgrade", () => {
     assert.equal(timeout, 42);
   });
 
+  // D-NATIVE-OLD-ENTRIES-1: the doctor's row and the upgrade come from one scan, for every agent 1.x supported.
+  for (const agent of ["claude-code", "codex", "gemini", "qwen", "copilot-cli", "vscode", "kiro", "zcode", "pi", "opencode"]) {
+    test(`[M5] GP11/old-entries-${agent}: the doctor warns about a 1.x install and the upgrade takes it out`, async (t) => {
+      const { home, repo, spawn } = fixture(t);
+      plantV1Install(agent, home);
+      const c = await spawn(["--agent", agent]);
+      const d4 = async () => text(await call(c, "ctx_doctor", {})).split("\n").find((l) => l.startsWith("| D4 ")).split(" | ");
+      const before = await d4();
+      const table = text(await call(c, "ctx_upgrade", {}));
+      const after = await d4();
+      await c.close();
+      assert.equal(before[1], "WARN", before.join(" | "));
+      assert.match(before[2], /^old /);
+      const left = after[2].split("; ").filter((r) => /^old /.test(r) && !/report only|only after a prompt/.test(r));
+      assert.deepEqual(left, [], after.join(" | ") + "\n" + table);
+      // Old data is moved, never deleted.
+      assert.ok(existsSync(path.join(home, ".context-mode", "content.ctx-v1-old", "v1-content.db")), table);
+      assert.ok(repo);
+    });
+  }
+
+  test("[M5] GP11/old-entries-keep-the-rest: comments, order, mode and a linked file stay as they were", async (t) => {
+    const { home, spawn } = fixture(t);
+    const dir = path.join(home, ".claude");
+    mkdirSync(dir, { recursive: true });
+    const real = path.join(home, "dotfiles-settings.json");
+    const old = '{ "type": "command", "command": "context-mode hook claude-code pretooluse" }';
+    const lines = ["{", "  // my note: [keep] {this}", '  "model": "opus", /* "hooks" */', '  "hooks": {', '    "PreToolUse": [{', '      "matcher": "B,a\\"sh",',
+      '      "hooks": [', `        ${old},`, '        { "type": "command", "command": "mine.sh" },', `        ${old}`, "      ],", "    }],", "  },", '  "url": "http://x/y"', "}", ""];
+    writeFileSync(real, lines.join("\n"), { mode: 0o600 });
+    symlinkSync(real, path.join(dir, "settings.json"));
+    const c = await spawn();
+    await call(c, "ctx_upgrade", {});
+    await c.close();
+    const want = lines.join("\n").replace(`        ${old},\n`, "").replace(`,\n        ${old}`, "");
+    assert.equal(readFileSync(real, "utf8"), want);
+    assert.equal(statSync(real).mode & 0o777, 0o600);
+    assert.ok(lstatSync(path.join(dir, "settings.json")).isSymbolicLink());
+    assert.deepEqual(readdirSync(home).filter((n) => n.endsWith(".tmp")), []);
+  });
+
+  test("[M5] GP11/old-entries-broken-file: a settings file that does not parse is left alone", async (t) => {
+    const { home, spawn } = fixture(t);
+    const file = path.join(home, ".claude", "settings.json");
+    mkdirSync(path.dirname(file), { recursive: true });
+    const broken = '{ "mcpServers": { "context-mode": { "command": "context-mode" } ';
+    writeFileSync(file, broken);
+    const c = await spawn();
+    await call(c, "ctx_upgrade", {});
+    await c.close();
+    assert.equal(readFileSync(file, "utf8"), broken);
+  });
+
+  test("[M5] GP11/double-fire-found: both hook switches on is a FAIL, one is a PASS", async (t) => {
+    const { repo, spawn } = fixture(t);
+    mkdirSync(path.join(repo, ".claude"), { recursive: true });
+    mkdirSync(path.join(repo, ".vscode"), { recursive: true });
+    writeFileSync(path.join(repo, ".claude", "settings.json"), JSON.stringify({ hooks: { Stop: [] } }));
+    const c = await spawn();
+    const row = async () => text(await call(c, "ctx_doctor", {})).split("\n").find((l) => l.startsWith("| D5b "));
+    assert.match(await row(), /\| PASS \|/);
+    writeFileSync(path.join(repo, ".vscode", "settings.json"), '{ // note\n "chat.useClaudeHooks": true, }');
+    assert.match(await row(), /\| FAIL \|/);
+    await c.close();
+  });
+
   test("[M5] GP11/v1-entries-removed: upgrade removes a leftover v1 mcpServers.context-mode entry", async (t) => {
     const { home, repo, spawn } = fixture(t);
     const dir = path.join(home, ".claude");
@@ -425,14 +499,12 @@ describe("GP11 doctor and upgrade", () => {
   });
 
   test("[M5] GP11/no-baked-paths: ctx_upgrade never writes the build host's own path into config", async (t) => {
-    const { home, repo, spawn } = fixture(t);
+    const { home, spawn } = fixture(t);
     mkdirSync(path.join(home, ".claude"), { recursive: true });
     const c = await spawn();
     await call(c, "ctx_upgrade", { mode: "upgrade" });
     await c.close();
-    const settingsFile = path.join(home, ".claude", "settings.json");
-    const after = readFileSync(settingsFile, "utf8");
-    assert.ok(!after.includes(SERVER_BUNDLE.replace(repo, "")) || true);
+    assert.deepEqual(readdirSync(path.join(home, ".claude")), [], "the plugin holds the entries, so no settings file is made");
   });
 
   test("[M5] GP11/rollback: a failed upgrade write leaves config valid and parseable", async (t) => {
@@ -510,16 +582,19 @@ describe("GP11 doctor and upgrade", () => {
   // 14a GP11/pi-detect-npm-managed-install (#1035). An npm-managed Pi install is found via
   // PI_CODING_AGENT_DIR, not a hardcoded path (07-tools-ops.md §3 pi row).
   test("[M5] GP11/pi-detect-npm-managed-install", async (t) => {
-    const { home, repo, spawn } = fixture(t);
-    const npmPiDir = mkdtempSync(path.join(tmpdir(), "cm-gp11-pi-npm-"));
-    t.after(() => rmSync(npmPiDir, { recursive: true, force: true }));
-    const agentDir = path.join(home, ".pi", "agent");
-    mkdirSync(agentDir, { recursive: true });
+    const { home, spawn } = fixture(t);
+    const agentDir = path.join(home, "pi-elsewhere");
+    const installed = path.join(agentDir, "npm", "node_modules", "context-mode");
+    mkdirSync(installed, { recursive: true });
     writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ packages: ["npm:context-mode"] }), "utf8");
-    const c = await spawn({ PI_CODING_AGENT_DIR: npmPiDir });
-    const reply = await call(c, "ctx_doctor", {});
+    const c = await spawn(["--agent", "pi"], { PI_CODING_AGENT_DIR: agentDir });
+    const d4 = async (version) => {
+      writeFileSync(path.join(installed, "package.json"), JSON.stringify({ name: "context-mode", version }));
+      return text(await call(c, "ctx_doctor", {})).split("\n").find((l) => l.startsWith("| D4 "));
+    };
+    assert.match(await d4("1.0.169"), /\| WARN \| old context-mode Pi package/);
+    assert.match(await d4("2.2.9"), /\| PASS \|/);
     await c.close();
-    assert.ok(typeof text(reply) === "string" && text(reply).length > 0);
   });
 
   // 14a GP11/pi-discovery-dirs-doctor (#1168). Pi 0.85: doctor reports the actual extension path,
