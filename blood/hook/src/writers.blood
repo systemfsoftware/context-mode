@@ -1,6 +1,6 @@
 namespace context_mode_hook
 
-// A prompt's text does not say who wrote it. A host that runs Claude Code sends its own notices the same way as a person's
+// D-WRITERS-1. A prompt's text does not say who wrote it. A host that runs Claude Code sends its own notices the same way as a person's
 // words, and puts its own text around them. Such a host names a file in CONTEXT_MODE_TURNS and adds one JSON line to it
 // before each message it sends, so nothing is guessed and the model reads nothing extra:
 //   {"v":1,"id":"m1","chat":"<chat name>","sha256":"<hex of the whole prompt>","writer":"person","ranges":[{"start":120,"end":163}]}
@@ -18,9 +18,16 @@ pub const WR_STOPPED: i64 = 130i64
 const WR_VERSION: i64 = 1i64
 const WR_ID_MAX: u64 = 200u64
 
-const WR_HAS_SQL: str = "SELECT 1 FROM events WHERE session_id = ?1 AND kind = 'prompt' AND call_id = ?2 LIMIT 1"
-const WR_WITHDRAW_SQL: str = "UPDATE events SET ok = 0 WHERE session_id = ?1 AND call_id = ?2 AND kind = 'prompt' AND ok = 1"
-const WR_STOP_SQL: str = "UPDATE events SET exit_code = 130 WHERE session_id = ?1 AND call_id = ?2 AND kind = 'prompt' AND exit_code IS NULL"
+const WR_ROWS_SQL: str = "SELECT call_id, seq, ok, exit_code FROM events WHERE session_id = ?1 AND kind = 'prompt' AND call_id IS NOT NULL ORDER BY seq"
+const WR_WITHDRAW_SQL: str = "UPDATE events SET ok = 0 WHERE seq = ?1"
+const WR_STOP_SQL: str = "UPDATE events SET exit_code = 130 WHERE seq = ?1"
+
+/// A saved prompt that came with a line.
+pub struct WrRow {
+    pub seq: i64
+    pub withdrawn: bool
+    pub stopped: bool
+}
 
 pub struct WrSent {
     pub id: str
@@ -44,20 +51,11 @@ pub struct WrMark {
     pub writer: str
     pub id: str
     pub words: str
+    pub withdrawn: bool
 }
 
 pub fn wr_sha256(text: str) -> str {
-    let hex = "0123456789abcdef"
-    let digest = std.crypto.sha256(std.bytes.of_str(text).view_of())
-    let out = std.bytes.Bytes.new()
-    let i: u64 = 0u64
-    while i < 32u64 {
-        let b = digest[i]
-        out.push_byte(hex.byte((b >> 4u8).to_u64()))
-        out.push_byte(hex.byte((b & 0x0Fu8).to_u64()))
-        i += 1u64
-    }
-    out.to_str() ?? ""
+    idx_hex(std.crypto.sha256(std.bytes.of_str(text).view_of()), 32u64)
 }
 
 fn wr_ranges(root: std.json.Cursor) -> Option<Vec<[u64; 2]>> {
@@ -151,39 +149,73 @@ pub fn wr_turns(agent: str, chat: str) -> Option<WrTurns> needs { std.sys.Env, s
     }
 }
 
-/// The oldest line for this exact text that no saved row has used, so the same words sent twice are two messages.
-pub fn wr_mark(db: u64, chat: str, prompt: str, t: WrTurns) -> Result<Option<WrMark>, StoreError> needs { Sqlite } {
-    let sha = wr_sha256(prompt)
-    let i: u64 = 0u64
-    while i < t.sent.len() {
-        let s = t.sent[i]
-        if s.sha == sha && !jr_exists(db, WR_HAS_SQL, chat, .Some(s.id.clone()))? {
-            return match wr_words(prompt, s.ranges.view_of()) {
-                .Some(words) => .Ok(.Some(WrMark { writer: s.writer.clone(), id: s.id.clone(), words })),
-                .None => .Ok(.None),
-            }
+/// The chat's saved prompts by the id of their line.
+pub fn wr_rows(db: u64, chat: str) -> Result<Map<str, WrRow>, StoreError> needs { Sqlite } {
+    let stmt = db_prepare(db, WR_ROWS_SQL)?
+    fr_bind_ok(stmt, bind_text_checked(db, stmt, 1i32, chat))?;
+    let out = Map.new<str, WrRow>()
+    loop {
+        let rc = Sqlite.step(stmt)
+        if rc == SQLITE_ROW {
+            let stopped = (jr_col_opt_i64(stmt, 3i32) ?? 0i64) == WR_STOPPED
+            out.insert(fr_col_text(stmt, 0i32), WrRow { seq: Sqlite.column_int64(stmt, 1i32), withdrawn: Sqlite.column_int64(stmt, 2i32) == 0i64, stopped })
+            continue
         }
-        i += 1u64
+        if rc == SQLITE_DONE { break }
+        let e = sqlite_error(db, rc)
+        stmt_finalize(stmt)
+        return .Err(e)
     }
-    .Ok(.None)
+    let frc = Sqlite.finalize(stmt)
+    if frc != 0i32 { return .Err(sqlite_error(db, frc)) }
+    .Ok(out)
 }
 
-/// Writes what became of each message onto its saved row. A row already marked does not change, so this may run again.
-pub fn wr_settle(db: u64, chat: str, t: WrTurns) -> Result<(), StoreError> needs { Sqlite } {
+/// The line for this exact text. Words sent twice are two messages, so a line that a saved row used is not used again. Of
+/// the lines left, one taken back comes last: its message may never have reached Claude Code, and the words sent again
+/// after it are a live request. A line sent before the newest used one is as old, and comes second.
+pub fn wr_mark(prompt: str, t: WrTurns, used: Map<str, WrRow>) -> Option<WrMark> {
+    let sha = wr_sha256(prompt)
+    let withdrawn = std.Set.new<str>()
+    let k: u64 = 0u64
+    while k < t.states.len() {
+        if t.states[k].withdrawn { withdrawn.insert(t.states[k].of.clone()) }
+        k += 1u64
+    }
+    let newest_used: u64 = 0u64
+    let best: Option<u64> = .None
+    let best_rank: u64 = 0u64
+    let i: u64 = t.sent.len()
+    while i > 0u64 {
+        i -= 1u64
+        if newest_used == 0u64 && used.lookup(t.sent[i].id) is .Some(_) { newest_used = i + 1u64 }
+        if t.sent[i].sha != sha || used.lookup(t.sent[i].id) is .Some(_) { continue }
+        if wr_words(prompt, t.sent[i].ranges.view_of()) is .None { continue }
+        let rank: u64 = if withdrawn.contains(t.sent[i].id) { 1u64 } else if i < newest_used { 2u64 } else { 3u64 }
+        if rank >= best_rank {
+            best = .Some(i)
+            best_rank = rank
+        }
+    }
+    let at = best?
+    let words = wr_words(prompt, t.sent[at].ranges.view_of())?
+    .Some(WrMark { writer: t.sent[at].writer.clone(), id: t.sent[at].id.clone(), words, withdrawn: best_rank == 1u64 })
+}
+
+/// Writes what became of each message onto its saved row. Only a row that must change is written.
+pub fn wr_settle(db: u64, t: WrTurns, rows: Map<str, WrRow>) -> Result<(), StoreError> needs { Sqlite } {
     let i: u64 = 0u64
     while i < t.states.len() {
-        let s = t.states[i]
-        let stmt = db_prepare(db, if s.withdrawn { WR_WITHDRAW_SQL } else { WR_STOP_SQL })?
-        fr_bind_ok(stmt, bind_text_checked(db, stmt, 1i32, chat.clone()))?;
-        fr_bind_ok(stmt, bind_text_checked(db, stmt, 2i32, s.of.clone()))?;
-        let rc = Sqlite.step(stmt)
-        if rc != SQLITE_DONE {
-            let e = sqlite_error(db, rc)
-            stmt_finalize(stmt)
-            return .Err(e)
+        match rows.lookup(t.states[i].of) {
+            .Some(row) => {
+                if t.states[i].withdrawn && !row.withdrawn {
+                    let _ = db_exec_int(db, WR_WITHDRAW_SQL, row.seq)?
+                } else if !t.states[i].withdrawn && !row.stopped {
+                    let _ = db_exec_int(db, WR_STOP_SQL, row.seq)?
+                }
+            },
+            .None => {},
         }
-        let frc = Sqlite.finalize(stmt)
-        if frc != 0i32 { return .Err(sqlite_error(db, frc)) }
         i += 1u64
     }
     .Ok(())

@@ -712,6 +712,9 @@ test("[M5] GP6/writer-person-and-host: only the person's own words are a request
   ]);
   assert.deepEqual(await requests(f, turns), ["now: keep the release folder", "asked: fix the lögin test 🙂"]);
   assert.deepEqual(faults(f), []);
+  const c = await f.server(turns.env);
+  const timeline = textOf(await call(c, "ctx_search", { queries: [""], sort: "timeline", scope: "session" }));
+  assert.match(timeline, /prompt by host/);
 });
 
 test("[M5] GP6/writer-host-starts-no-search: a notice brings no old lines back, and is not one", async (t) => {
@@ -760,20 +763,64 @@ test("[M5] GP6/writer-withdrawn-and-stopped: a request taken back is gone, one s
   assert.deepEqual(await requests(f, turns), ["now: show me the plan", "asked: (stopped) delete the old branches"]);
   assert.equal(eventsOf(f, "chat-a").length, 3, "the words taken back are still saved");
   const c = await f.server(turns.env);
-  assert.doesNotMatch(textOf(await call(c, "ctx_resume", {})), /carry out the plan/);
+  const resumed = textOf(await call(c, "ctx_resume", {}));
+  assert.match(resumed, /now: show me the plan/);
+  assert.doesNotMatch(resumed, /carry out the plan/);
 });
 
-test("[M5] GP6/writer-same-words-twice: each message keeps its own line", async (t) => {
+test("[M5] GP6/writer-same-words-twice: each message keeps its own line, also when both wait", async (t) => {
   const f = fixture(t);
   const turns = turnsOf(f, "chat-a");
-  // Both lines are there before the first hook runs, as when two messages wait in line.
-  const one = turns.record("host", "go on");
-  const two = turns.record("person", "go on");
-  assert.equal(one.prompt, two.prompt);
-  turns.became(one.id, "withdrawn");
-  for (const m of [one, two]) await f.hook("claude-code", "s1", ASK(m.prompt), turns.env);
+  const lines = ["host", "person"].map((writer) => turns.record(writer, "go on"));
+  for (const m of lines) await f.hook("claude-code", "s1", ASK(m.prompt), turns.env);
   assert.deepEqual(eventsOf(f, "chat-a").map((e) => [e.tool, e.call_id]), [["host", "m1"], ["person", "m2"]]);
   assert.deepEqual(await requests(f, turns), ["now: go on"]);
+});
+
+test("[M5] GP6/writer-sent-again: words taken back before they arrived do not take the next ones with them", async (t) => {
+  const f = fixture(t);
+  const turns = turnsOf(f, "chat-a");
+  // Neither of the first two reached Claude Code: one was taken back, one was never delivered.
+  turns.became(turns.record("person", "deploy it").id, "withdrawn");
+  turns.record("host", "deploy it now");
+  await send(f, turns, "person", "deploy it");
+  await send(f, turns, "person", "wait for the tests");
+  await send(f, turns, "person", "deploy it now");
+  assert.deepEqual(eventsOf(f, "chat-a").map((e) => [e.tool, e.ok, e.call_id]), [["person", 1, "m3"], ["person", 1, "m4"], ["person", 1, "m5"]]);
+  assert.deepEqual(await requests(f, turns), ["now: deploy it now", "asked: deploy it", "asked: wait for the tests"]);
+  // Taken back while it was on its way, and it arrives all the same.
+  const late = turns.record("person", "drop the table");
+  turns.became(late.id, "withdrawn");
+  await f.hook("claude-code", "s1", ASK(late.prompt), turns.env);
+  assert.equal((await requests(f, turns))[0], "now: deploy it now");
+});
+
+test("[M5] GP6/writer-busy-store: a message is kept while another program holds the store", async (t) => {
+  const f = fixture(t);
+  const turns = turnsOf(f, "chat-a");
+  const first = await send(f, turns, "person", "go on");
+  turns.became(first.id, "stopped");
+  const db = new DatabaseSync(f.dbPath());
+  db.exec("BEGIN IMMEDIATE");
+  await send(f, turns, "person", "delete nothing please");
+  await send(f, turns, "person", "go on");
+  db.exec("ROLLBACK");
+  db.close();
+  await send(f, turns, "person", "go on");
+  assert.deepEqual(eventsOf(f, "chat-a").map((e) => [e.body, e.call_id, e.exit_code]), [
+    ["go on", "m1", 130], ["delete nothing please", "m2", null], ["go on", "m3", null], ["go on", "m4", null],
+  ]);
+});
+
+test("[M5] GP6/writer-many-unknown: messages of unknown writers do not empty the person's task", async (t) => {
+  const f = fixture(t);
+  const c = await f.server();
+  const turns = turnsOf(f, "chat-a");
+  await send(f, turns, "person", "fix the parser");
+  await seedRows(f, c, Array.from({ length: 90 }, (_, i) => ({ seq: 100 + i, session: "chat-a", kind: "prompt", tool: "unknown", body: `unmarked ${i}` })));
+  const text = await f.hook("claude-code", "s1", START("compact"), turns.env);
+  assert.ok(linesOf(text).includes("now: fix the parser"), text);
+  assert.match(text, /writer not known #189: unmarked 89/);
 });
 
 test("[M5] GP6/writer-lines-of-others: another chat's line, a broken line or no chat name count for nothing", async (t) => {

@@ -64,8 +64,8 @@ fn jr_read_row_at(stmt: u64, state_cols: bool) -> JournalEventRow needs { Sqlite
 
 const JR_SESSION_EVENTS_SQL: str = "SELECT seq, session_id, worktree, agent, kind, tool, key, path, ok, exit_code, bytes, body, turn, sandbox_bytes, returned_bytes, created_at, accessed_at, subagent, call_id FROM events WHERE session_id = ?1 ORDER BY seq ASC"
 const JR_SESSION_EVENTS_KIND_SQL: str = "SELECT seq, session_id, worktree, agent, kind, tool, key, path, ok, exit_code, bytes, body, turn, sandbox_bytes, returned_bytes, created_at, accessed_at, subagent, call_id FROM events WHERE session_id = ?1 AND kind = ?2 ORDER BY seq ASC"
-const JR_STATE_OLDEST_SQL: str = "SELECT seq FROM events WHERE session_id = ?1 AND kind = 'prompt' AND tool IS NOT 'host' ORDER BY seq DESC LIMIT 1 OFFSET ?2"
-const JR_STATE_ROWS_SQL: str = "SELECT seq, session_id, worktree, agent, kind, tool, key, path, ok, exit_code, bytes, CASE WHEN kind = 'decision' OR (kind = 'prompt' AND seq >= ?1) THEN body ELSE '' END AS body, turn, sandbox_bytes, returned_bytes, created_at, accessed_at FROM events WHERE session_id = ?2 ORDER BY seq ASC"
+const JR_STATE_OLDEST_SQL: str = "SELECT seq FROM events WHERE session_id = ?1 AND kind = 'prompt' AND ok = 1 AND (tool IS NULL OR tool = 'person') ORDER BY seq DESC LIMIT 1 OFFSET ?2"
+const JR_STATE_ROWS_SQL: str = "SELECT seq, session_id, worktree, agent, kind, tool, key, path, ok, exit_code, bytes, CASE WHEN kind = 'decision' OR (kind = 'prompt' AND seq >= ?1 AND tool IS NOT 'unknown') THEN body WHEN tool = 'unknown' THEN substr(body, 1, 2000) ELSE '' END AS body, turn, sandbox_bytes, returned_bytes, created_at, accessed_at FROM events WHERE session_id = ?2 ORDER BY seq ASC"
 const JR_EVENT_BY_SEQ_SQL: str = "SELECT seq, session_id, worktree, agent, kind, tool, key, path, ok, exit_code, bytes, body, turn, sandbox_bytes, returned_bytes, created_at, accessed_at, subagent, call_id FROM events WHERE seq = ?1"
 const JR_LAST_PROMPT_SQL: str = "SELECT body FROM events WHERE session_id = ?1 AND kind = 'prompt' AND ok = 1 AND (tool IS NULL OR tool = 'person') ORDER BY seq DESC LIMIT 1"
 const JR_FIRST_PROMPT_SQL: str = "SELECT body FROM events WHERE session_id = ?1 AND kind = 'prompt' AND ok = 1 AND (tool IS NULL OR tool = 'person') ORDER BY seq ASC LIMIT 1"
@@ -108,7 +108,8 @@ pub fn read_session_events(store: u64, session_id: str, kind: Option<str>) -> Re
 }
 
 /// This session's rows for the state block, seq order. The body is read only where it makes a block
-/// line: decision rows and the MAX_CANDIDATES + 1 newest prompt rows; every other row gives "".
+/// line: decision rows, the MAX_CANDIDATES + 1 newest requests and the start of a prompt of an unknown writer; every other
+/// row gives "".
 pub fn read_state_rows(store: u64, session_id: str) -> Result<Vec<JournalEventRow>, StoreError> needs { Sqlite } {
     if session_id == "" { return .Ok([]) }
     let oldest_stmt = db_prepare(store, JR_STATE_OLDEST_SQL)?
