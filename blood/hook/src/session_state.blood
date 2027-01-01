@@ -234,6 +234,10 @@ fn ss_cap_start(len: u64) -> u64 {
     if len > SS_MAX_CANDIDATES.to_u64() { len - SS_MAX_CANDIDATES.to_u64() } else { 0u64 }
 }
 
+fn ss_stopped(r: JournalEventRow) -> str {
+    if (r.exit_code ?? 0i64) == WR_STOPPED { "(stopped) " } else { "" }
+}
+
 pub fn build_candidates(rows: [JournalEventRow], session_id: str) -> CandidateSet {
     if session_id == "" { return ss_empty_set() }
 
@@ -251,15 +255,21 @@ pub fn build_candidates(rows: [JournalEventRow], session_id: str) -> CandidateSe
     } }
 
     let prompts: Vec<u64> = []
+    let unsure: Vec<u64> = []
     let pi: u64 = 0u64
     while pi < own.len() {
-        if rows[own[pi]].kind == "prompt" { prompts.push(own[pi]) }
+        let r = rows[own[pi]]
+        if wr_is_request(r) {
+            prompts.push(own[pi])
+        } else if r.kind == "prompt" && (r.tool ?? "") == WRITER_UNKNOWN && r.ok != 0i64 {
+            unsure.push(own[pi])
+        }
         pi += 1u64
     }
     let mut_last_request: Option<Candidate> = .None
     if prompts.len() > 0u64 {
         let lidx = prompts[prompts.len() - 1u64]
-        let text = "now: ${ss_first_line(rows[lidx].body)}"
+        let text = "now: ${ss_stopped(rows[lidx])}${ss_first_line(rows[lidx].body)}"
         mut_last_request = .Some(ss_make(.LastRequest, rows[lidx].seq, rows[lidx].turn, move text, 1i64, .None))
     }
 
@@ -270,10 +280,18 @@ pub fn build_candidates(rows: [JournalEventRow], session_id: str) -> CandidateSe
         let ei = start
         while ei < earlier_len {
             let ridx = prompts[ei]
-            let text = "asked #${rows[ridx].seq}: ${ss_first_line(rows[ridx].body)}"
+            let text = "asked #${rows[ridx].seq}: ${ss_stopped(rows[ridx])}${ss_first_line(rows[ridx].body)}"
             earlier_requests.push(ss_make(.EarlierRequests, rows[ridx].seq, rows[ridx].turn, move text, 1i64, .None))
             ei += 1u64
         }
+    }
+    // Nobody can say who wrote these, so they set no task, and they are not hidden either.
+    let ui = ss_cap_start(unsure.len())
+    while ui < unsure.len() {
+        let r = rows[unsure[ui]]
+        let text = "writer not known #${r.seq}: ${ss_first_line(r.body)}"
+        earlier_requests.push(ss_make(.EarlierRequests, r.seq, r.turn, move text, 1i64, .None))
+        ui += 1u64
     }
 
     // Latest failing cmd/toolerr row per key, open unless a later row of that key succeeded.
@@ -942,7 +960,7 @@ pub fn pick_recall(
     let i: u64 = 0u64
     while i < rows.len() {
         let r = rows[i]
-        if !seen.contains(r.seq) && r.kind != "cost" && !(r.kind == "prompt" && r.body == prompt) {
+        if !seen.contains(r.seq) && r.kind != "cost" && !(r.kind == "prompt" && (r.body == prompt || !wr_is_request(r))) {
             let txt = ss_text_of(r)
             if txt.len() > 0u64 {
                 pool.push(i)

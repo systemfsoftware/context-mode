@@ -55,7 +55,7 @@ fn split_env(line: str) -> Option<(str, str)> {
 
 fn is_stripped(key: str) -> bool {
     let name = ascii_upper(key)
-    if name == "NODE_OPTIONS" || name == "NODE_REPL_EXTERNAL_MODULE" || name == "NODE_V8_COVERAGE" || name == "BUN_OPTIONS" || name == "DENO_OPTIONS" || name == CHAT_ID_ENV {
+    if name == "NODE_OPTIONS" || name == "NODE_REPL_EXTERNAL_MODULE" || name == "NODE_V8_COVERAGE" || name == "BUN_OPTIONS" || name == "DENO_OPTIONS" || name == CHAT_ID_ENV || name == TURNS_ENV {
         return true
     }
     name.starts_with("NODE_") && name.ends_with("_OPTIONS")

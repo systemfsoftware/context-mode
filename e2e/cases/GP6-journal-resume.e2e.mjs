@@ -8,7 +8,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -665,4 +666,127 @@ test("[M5] GP6/task-notice-not-a-request: a notice is no request, and a person's
   assert.deepEqual(eventsOf(f, "s1").map((e) => e.body), ["fix the login test"]);
   await f.hook("claude-code", "s1", ASK(`why did I get ${notice}`));
   assert.deepEqual(eventsOf(f, "s1").map((e) => e.body), ["fix the login test", `why did I get ${notice}`]);
+});
+
+// A host that wraps and sends messages tells who wrote each one in the file it names in CONTEXT_MODE_TURNS.
+function turnsOf(f, name) {
+  const file = path.join(f.home, `${name}.turns.jsonl`);
+  writeFileSync(file, "");
+  const add = (line) => appendFileSync(file, JSON.stringify({ v: 1, chat: name, ...line }) + "\n");
+  let n = 0;
+  return {
+    file,
+    env: { ...chat(name), CONTEXT_MODE_TURNS: file },
+    became: (of, state) => add({ of, state }),
+    // The words of `writer` stand between the host's own text.
+    record(writer, words, { before = "[RULES] be brief ☃\n", after = "\n(a note)", ...more } = {}) {
+      const prompt = before + words + after;
+      const id = `m${++n}`;
+      add({ id, sha256: createHash("sha256").update(prompt).digest("hex"), writer, ranges: [{ start: B(before), end: B(before + words) }], ...more });
+      return { id, prompt };
+    },
+  };
+}
+const faults = (f) => {
+  const file = path.join(f.home, ".context-mode", "hook-errors.log");
+  return existsSync(file) ? readFileSync(file, "utf8").trim().split("\n").map((l) => JSON.parse(l).label) : [];
+};
+const requests = async (f, t, sid = "s1") => linesOf(await f.hook("claude-code", sid, START("compact"), t.env)).filter((l) => /^(now|asked|writer)/.test(l)).map((l) => l.replace(/ #\d+/, ""));
+const send = async (f, t, writer, words, more) => {
+  const m = t.record(writer, words, more);
+  const reply = await f.hook("claude-code", "s1", ASK(m.prompt), t.env);
+  return { ...m, reply };
+};
+
+test("[M5] GP6/writer-person-and-host: only the person's own words are a request", async (t) => {
+  const f = fixture(t);
+  const turns = turnsOf(f, "chat-a");
+  await send(f, turns, "person", "fix the lögin test 🙂");
+  await send(f, turns, "host", "a helper finished its work");
+  // Sent during work: no text of the host around it.
+  await send(f, turns, "person", "keep the release folder", { before: "", after: "" });
+  await send(f, turns, "host", "go on, the last turn was cut off");
+  assert.deepEqual(eventsOf(f, "chat-a").map((e) => [e.tool, e.body]), [
+    ["person", "fix the lögin test 🙂"], ["host", "a helper finished its work"],
+    ["person", "keep the release folder"], ["host", "go on, the last turn was cut off"],
+  ]);
+  assert.deepEqual(await requests(f, turns), ["now: keep the release folder", "asked: fix the lögin test 🙂"]);
+  assert.deepEqual(faults(f), []);
+});
+
+test("[M5] GP6/writer-host-starts-no-search: a notice brings no old lines back, and is not one", async (t) => {
+  const f = fixture(t);
+  const c = await f.server();
+  const words = "the marmalade certificate broke the turnstile deploy on the zanzibar host";
+  await seedRows(f, c, [
+    { seq: 100, session: "older", kind: "cmd", body: words },
+    ...Array.from({ length: 40 }, (_, i) => ({ seq: 101 + i, session: "older", kind: "cmd", body: `tidy module number ${i} and rename its helper` })),
+  ]);
+  const turns = turnsOf(f, "chat-a");
+  // Recall answers only after a summary, because until then the host still has the text itself.
+  await send(f, turns, "person", "begin");
+  await requests(f, turns);
+  assert.equal((await send(f, turns, "host", words)).reply, null);
+  const { reply } = await send(f, turns, "person", "why did the marmalade certificate break the turnstile deploy on zanzibar");
+  assert.match(reply ?? "", /#100 cmd/);
+  assert.doesNotMatch(reply, /prompt/);
+});
+
+test("[M5] GP6/writer-unknown: a message without a line sets no task, is still listed, and the fault is logged", async (t) => {
+  const f = fixture(t);
+  const turns = turnsOf(f, "chat-a");
+  await send(f, turns, "person", "fix the login test");
+  await f.hook("claude-code", "s1", ASK("words the host did not mark"), turns.env);
+  await send(f, turns, "robot", "words of a new kind of writer");
+  await send(f, turns, "person", "cut in a letter ☃", { ranges: [{ start: 0, end: 18 }] });
+  assert.deepEqual(await requests(f, turns), [
+    "now: fix the login test", "writer not known: words the host did not mark", "writer not known: words of a new kind of writer",
+    "writer not known: [RULES] be brief ☃",
+  ]);
+  assert.deepEqual(faults(f), ["NO_TURN_RECORD", "UNKNOWN_WRITER", "NO_TURN_RECORD"]);
+});
+
+test("[M5] GP6/writer-withdrawn-and-stopped: a request taken back is gone, one stopped later is not", async (t) => {
+  const f = fixture(t);
+  const turns = turnsOf(f, "chat-a");
+  const first = await send(f, turns, "person", "delete the old branches");
+  turns.became(first.id, "stopped");
+  const second = await send(f, turns, "person", "carry out the plan");
+  turns.became(second.id, "withdrawn");
+  assert.deepEqual(await requests(f, turns), ["now: (stopped) delete the old branches"]);
+  await send(f, turns, "person", "show me the plan");
+  turns.became(second.id, "withdrawn");
+  turns.became("m999", "withdrawn");
+  assert.deepEqual(await requests(f, turns), ["now: show me the plan", "asked: (stopped) delete the old branches"]);
+  assert.equal(eventsOf(f, "chat-a").length, 3, "the words taken back are still saved");
+  const c = await f.server(turns.env);
+  assert.doesNotMatch(textOf(await call(c, "ctx_resume", {})), /carry out the plan/);
+});
+
+test("[M5] GP6/writer-same-words-twice: each message keeps its own line", async (t) => {
+  const f = fixture(t);
+  const turns = turnsOf(f, "chat-a");
+  // Both lines are there before the first hook runs, as when two messages wait in line.
+  const one = turns.record("host", "go on");
+  const two = turns.record("person", "go on");
+  assert.equal(one.prompt, two.prompt);
+  turns.became(one.id, "withdrawn");
+  for (const m of [one, two]) await f.hook("claude-code", "s1", ASK(m.prompt), turns.env);
+  assert.deepEqual(eventsOf(f, "chat-a").map((e) => [e.tool, e.call_id]), [["host", "m1"], ["person", "m2"]]);
+  assert.deepEqual(await requests(f, turns), ["now: go on"]);
+});
+
+test("[M5] GP6/writer-lines-of-others: another chat's line, a broken line or no chat name count for nothing", async (t) => {
+  const f = fixture(t);
+  const turns = turnsOf(f, "chat-a");
+  const { prompt } = turns.record("host", "fix the login test", { chat: "chat-b" });
+  await f.hook("claude-code", "s1", ASK(prompt), turns.env);
+  const good = turns.record("person", "show the plan");
+  appendFileSync(turns.file, '{"v":1,"chat":"chat-a","id":"cut off');
+  await f.hook("claude-code", "s1", ASK(good.prompt), turns.env);
+  assert.deepEqual(eventsOf(f, "chat-a").map((e) => e.tool), ["unknown", "person"]);
+  await f.hook("claude-code", "s9", ASK("plain words"), { CONTEXT_MODE_TURNS: turns.file });
+  assert.deepEqual(eventsOf(f, "s9").map((e) => [e.tool, e.body]), [[null, "plain words"]]);
+  await f.hook("claude-code", "s1", ASK("words in a lost file"), { ...turns.env, CONTEXT_MODE_TURNS: path.join(f.home, "missing") });
+  assert.deepEqual(faults(f), ["NO_TURN_RECORD", "NO_TURN_RECORD"]);
 });

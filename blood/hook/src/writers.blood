@@ -1,0 +1,195 @@
+namespace context_mode_hook
+
+// A prompt's text does not say who wrote it. A host that runs Claude Code sends its own notices the same way as a person's
+// words, and puts its own text around them. Such a host names a file in CONTEXT_MODE_TURNS and adds one JSON line to it
+// before each message it sends, so nothing is guessed and the model reads nothing extra:
+//   {"v":1,"id":"m1","chat":"<chat name>","sha256":"<hex of the whole prompt>","writer":"person","ranges":[{"start":120,"end":163}]}
+// `writer` is "person" for whoever gives the chat its work, and "host" for a notice. `ranges` are the UTF-8 byte offsets,
+// end not included, of that writer's own words. A later line tells what became of a message:
+//   {"v":1,"chat":"<chat name>","of":"m1","state":"withdrawn"}   taken back before any work was done
+//   {"v":1,"chat":"<chat name>","of":"m1","state":"stopped"}     stopped after work had begun
+
+pub const TURNS_ENV: str = "CONTEXT_MODE_TURNS"
+pub const WRITER_PERSON: str = "person"
+pub const WRITER_HOST: str = "host"
+pub const WRITER_UNKNOWN: str = "unknown"
+// The exit code a shell reports for an interrupted command; on a prompt row it marks a request stopped after work began.
+pub const WR_STOPPED: i64 = 130i64
+const WR_VERSION: i64 = 1i64
+const WR_ID_MAX: u64 = 200u64
+
+const WR_HAS_SQL: str = "SELECT 1 FROM events WHERE session_id = ?1 AND kind = 'prompt' AND call_id = ?2 LIMIT 1"
+const WR_WITHDRAW_SQL: str = "UPDATE events SET ok = 0 WHERE session_id = ?1 AND call_id = ?2 AND kind = 'prompt' AND ok = 1"
+const WR_STOP_SQL: str = "UPDATE events SET exit_code = 130 WHERE session_id = ?1 AND call_id = ?2 AND kind = 'prompt' AND exit_code IS NULL"
+
+pub struct WrSent {
+    pub id: str
+    pub sha: str
+    pub writer: str
+    pub ranges: Vec<[u64; 2]>
+}
+
+pub struct WrState {
+    pub of: str
+    pub withdrawn: bool
+}
+
+pub struct WrTurns {
+    pub sent: Vec<WrSent>
+    pub states: Vec<WrState>
+}
+
+/// What a saved prompt row says about its writer and its words.
+pub struct WrMark {
+    pub writer: str
+    pub id: str
+    pub words: str
+}
+
+pub fn wr_sha256(text: str) -> str {
+    let hex = "0123456789abcdef"
+    let digest = std.crypto.sha256(std.bytes.of_str(text).view_of())
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let b = digest[i]
+        out.push_byte(hex.byte((b >> 4u8).to_u64()))
+        out.push_byte(hex.byte((b & 0x0Fu8).to_u64()))
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+fn wr_ranges(root: std.json.Cursor) -> Option<Vec<[u64; 2]>> {
+    let out: Vec<[u64; 2]> = []
+    let pairs = pt_jc_field(root, "ranges")?
+    let ok = try {
+        while (pairs.next_elem()?) is .Some(pair) {
+            let from = i64_field(pair, "start") ?? -1i64
+            let to = i64_field(pair, "end") ?? -1i64
+            if from < 0i64 || to < from { return .None }
+            out.push([from.to_u64(), to.to_u64()])
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if ok { .Some(out) } else { .None }
+}
+
+fn wr_line(mut t: WrTurns, line: [u8], chat: str) {
+    let c = std.json.Cursor.new(line)
+    let whole = try {
+        let scan = c
+        scan.skip_value()?
+        scan.at_end()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !whole || !pt_jc_is_obj(c) { return }
+    if (i64_field(c, "v") ?? 0i64) != WR_VERSION || (str_field(c, "chat") ?? "") != chat { return }
+    let of = str_field(c, "of") ?? ""
+    if of != "" {
+        let state = str_field(c, "state") ?? ""
+        if state == "withdrawn" || state == "stopped" { t.states.push(WrState { of, withdrawn: state == "withdrawn" }) }
+        return
+    }
+    let id = str_field(c, "id") ?? ""
+    let writer = str_field(c, "writer") ?? ""
+    if id == "" || id.len() > WR_ID_MAX { return }
+    let known = writer == WRITER_PERSON || writer == WRITER_HOST
+    match wr_ranges(c) {
+        .Some(ranges) => t.sent.push(WrSent { id, sha: str_field(c, "sha256") ?? "", writer: if known { writer } else { WRITER_UNKNOWN.clone() }, ranges }),
+        .None => {},
+    }
+}
+
+/// The host's lines for one chat. A line that is cut short or not understood is left out; the others still count.
+pub fn wr_read(data: [u8], chat: str) -> WrTurns {
+    let t = WrTurns { sent: [], states: [] }
+    let from: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= data.len() {
+        if i == data.len() || data[i] == '\n' {
+            if i > from { wr_line(mut t, data[from..i], chat) }
+            from = i + 1u64
+        }
+        i += 1u64
+    }
+    t
+}
+
+fn wr_edge(text: str, at: u64) -> bool {
+    at == text.len() || (at < text.len() && (text.byte(at) & 0xC0u8) != 0x80u8)
+}
+
+/// The writer's own words. None when a range leaves the text, goes back, or cuts a character.
+pub fn wr_words(prompt: str, ranges: [[u64; 2]]) -> Option<str> {
+    let out = std.text.Builder.new()
+    let last: u64 = 0u64
+    let i: u64 = 0u64
+    while i < ranges.len() {
+        let from = ranges[i][0u64]
+        let to = ranges[i][1u64]
+        if from < last || !wr_edge(prompt, from) || !wr_edge(prompt, to) { return .None }
+        if i > 0u64 { out.push_str("\n") }
+        out.push_str(prompt[from..to])
+        last = to
+        i += 1u64
+    }
+    .Some(out.to_str())
+}
+
+/// The host's file for this chat. None when the host marks nothing, and then a prompt is taken as it always was.
+pub fn wr_turns(agent: str, chat: str) -> Option<WrTurns> needs { std.sys.Env, std.sys.Fs } {
+    let name = chat_id_from_host(agent)?
+    if name != chat { return .None }
+    let file = env_nonempty(TURNS_ENV)?
+    match pt_read_bytes(file) {
+        .Some(data) => .Some(wr_read(data.view_of(), chat)),
+        .None => .Some(WrTurns { sent: [], states: [] }),
+    }
+}
+
+/// The oldest line for this exact text that no saved row has used, so the same words sent twice are two messages.
+pub fn wr_mark(db: u64, chat: str, prompt: str, t: WrTurns) -> Result<Option<WrMark>, StoreError> needs { Sqlite } {
+    let sha = wr_sha256(prompt)
+    let i: u64 = 0u64
+    while i < t.sent.len() {
+        let s = t.sent[i]
+        if s.sha == sha && !jr_exists(db, WR_HAS_SQL, chat, .Some(s.id.clone()))? {
+            return match wr_words(prompt, s.ranges.view_of()) {
+                .Some(words) => .Ok(.Some(WrMark { writer: s.writer.clone(), id: s.id.clone(), words })),
+                .None => .Ok(.None),
+            }
+        }
+        i += 1u64
+    }
+    .Ok(.None)
+}
+
+/// Writes what became of each message onto its saved row. A row already marked does not change, so this may run again.
+pub fn wr_settle(db: u64, chat: str, t: WrTurns) -> Result<(), StoreError> needs { Sqlite } {
+    let i: u64 = 0u64
+    while i < t.states.len() {
+        let s = t.states[i]
+        let stmt = db_prepare(db, if s.withdrawn { WR_WITHDRAW_SQL } else { WR_STOP_SQL })?
+        fr_bind_ok(stmt, bind_text_checked(db, stmt, 1i32, chat.clone()))?;
+        fr_bind_ok(stmt, bind_text_checked(db, stmt, 2i32, s.of.clone()))?;
+        let rc = Sqlite.step(stmt)
+        if rc != SQLITE_DONE {
+            let e = sqlite_error(db, rc)
+            stmt_finalize(stmt)
+            return .Err(e)
+        }
+        let frc = Sqlite.finalize(stmt)
+        if frc != 0i32 { return .Err(sqlite_error(db, frc)) }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+/// A saved prompt that sets the task: the person's, or one saved before writers were known. Not one taken back.
+pub fn wr_is_request(r: JournalEventRow) -> bool {
+    r.kind == "prompt" && r.ok != 0i64 && (r.tool ?? WRITER_PERSON) == WRITER_PERSON
+}
