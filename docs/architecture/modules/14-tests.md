@@ -91,7 +91,7 @@ import assert from "node:assert/strict";
 | `LV-COMPACT-<agent>.e2e.mjs` | LV-COMPACT | live case, one per agent (M3): confirms the host writes its own compact summary the model sees; when true, flips `adapters/table.ts` `compactSummary` row for that agent from `"none"` to `"host"` (DECISIONS-r6 D6) | `adapters/table.ts` |
 | `LV-READ-EDIT.e2e.mjs` | LV-READ-EDIT | live case (M3): deny an unranged `Read` on an over-cap file, then `Read` the same file with `offset`/`limit`, then `Edit` the same file; asserts the edit still succeeds after the deny (DECISIONS-r8 T3) | `src/core/policy/` |
 | `GP7-scope.e2e.mjs` | GP7 | scope, 2 worktrees × 2 sessions × 2 agents | `src/core/project/` |
-| `GP8-concurrency.e2e.mjs` | GP8 | 4 servers + hooks, one DB; V22 adds the project-cleanup case (live owner PID + last access > 14 days: not deleted; dead PID + old: deleted) | `src/core/store/` |
+| `GP8-concurrency.e2e.mjs` | GP8 | 4 servers + hooks, one DB; V22 adds the project-cleanup case (live owner PID + last access > 30 days: not deleted; dead PID + old: deleted) | `src/core/store/` |
 | `GP9-lifecycle.e2e.mjs` | GP9 | stdin EOF, parent kill, 3 OS; V20 adds a 10 s idle-stdin case asserting process CPU time grows ≤ 1% of wall time (`process.cpuUsage` via `ctx_stats` debug field or `ps`) | `src/core/lifecycle/exit.ts` |
 | `GP10-stats.e2e.mjs` | GP10 | known call sequence; V18 adds a zero-call session returning zero rows with `isError:false`; V19 adds the per-tool-rows-sum-to-total assertion for the same known sequence | `src/core/tools/stats.ts` |
 | `GP11-doctor-upgrade.e2e.mjs` | GP11 | v1 install, broken config, empty index | `src/core/tools/{doctor,upgrade}.ts`, `src/core/ops/` |

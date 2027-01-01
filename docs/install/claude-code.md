@@ -76,6 +76,8 @@ Run `context-mode doctor --agents claude-code`. A failed check prints a `gh issu
 
 To keep the data of each Claude Code profile apart, set `CONTEXT_MODE_DATA_DIR` to its own folder, for example in the `env` block of that profile's `settings.json`. Unset, the data stays in `~/.context-mode`.
 
+Saved text is kept for 30 days after its last use, up to 2 GiB a project. Set `CONTEXT_MODE_RETENTION_DAYS` or `CONTEXT_MODE_RETENTION_MAX_MIB` to a whole number to change either limit.
+
 ## Verified
 
 Tested on macOS (arm64), Node 26, a clean temporary HOME, the npm-packed build of commit 5c41eb61.
