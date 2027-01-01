@@ -50,7 +50,8 @@ fn telemetry_exe() -> str needs { std.sys.Process } {
     r.ok() ?? ""
 }
 
-/// The failure class in a hook's stderr text: "store failed" from "hooks: store failed: <message>". Empty means ok.
+/// The failure class in a hook's stderr text: "store failed" from "hooks: store failed: <message>", or "other" when
+/// the text names no class. Empty means ok.
 pub fn telemetry_error_class(stderr: str) -> str {
     let prefix = "hooks: "
     if !stderr.starts_with(prefix) {
@@ -61,7 +62,7 @@ pub fn telemetry_error_class(stderr: str) -> str {
     while i < stderr.len() && stderr.byte(i) != ':' {
         i = i + 1u64
     }
-    stderr[start..i].clone()
+    if i == stderr.len() { "other" } else { stderr[start..i].clone() }
 }
 
 pub struct HookRun {
