@@ -59,7 +59,7 @@ pub fn chat_id_keep_from_shell(agent: str) needs { std.sys.Env, std.sys.Fs } {
     let _written: bool = try {
         let fd: std.os.Fd = std.sys.Fs.open(file, .Append)?
         defer std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.write_all(fd, "unset ${CHAT_ID_ENV}\n")?
+        std.sys.Fs.write_all(fd, "unset ${CHAT_ID_ENV} ${TURNS_ENV}\n")?
         true
     } catch {
         std.sys.IoError { .. } => false,
