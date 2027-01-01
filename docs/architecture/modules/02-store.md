@@ -17,7 +17,7 @@ All constants below are names from `src/core/contracts/constants.ts`. All error 
 | `INDEX_WRITE_BATCH_BYTES` | `1_000_000` | ADR-0002 decision 2 ("chunks of about 1 MB") |
 | `MAX_CHUNK_BYTES` | `4096` | ADR-0002 r3 Q7, v1 per-chunk cap |
 | `RETENTION_IDLE_DAYS` | `30` | Assumption A-S1 below |
-| `RETENTION_SIZE_CAP_BYTES` | `524_288_000` (500 MB) | Assumption A-S2 below (Q7b) |
+| `RETENTION_SIZE_CAP_MIB` | `2048` (2 GiB a project), or `CONTEXT_MODE_RETENTION_MAX_MIB` | Assumption A-S2 below (Q7b) |
 | `OUTPUT_CAP` | `16384` | ADR-0008/ADR-0016 Q2 (store only reads this; owned by `sandbox`) |
 | `OWNER_PID_STALE_CHECK_MS` | `0` (no wait; liveness is checked at call time, never polled) | ADR-0002 decision 4 |
 | `PROJECT_DEAD_IDLE_DAYS` | `14` | DECISIONS-r9 V22 (Q8 #1024): project-level sweep threshold, distinct from the row-level `RETENTION_IDLE_DAYS` (30) |
@@ -393,8 +393,8 @@ E2E: GP6 (`ctx_resume(seq: N)` resumes from a given pointer). `covers`: `src/cor
 
 ## Assumptions
 
-- A-S1: `RETENTION_IDLE_DAYS = 30`. ADR-0002 Q7/PRD §4 require "age since last access" but name no number; 30 days matches the owner's existing session-TTL lineage cited in DECISIONS-r4 I2-14 (939c5ca8) and is written here so `cleanup.ts` has a concrete cutoff.
-- A-S2: `RETENTION_SIZE_CAP_BYTES = 524_288_000` (500 MB), decided, not a placeholder. DECISIONS-r9 S3 (intern question): no owner/user message sets this value; Q7b stays open at DECISIONS-r4 A71 and no later round changes it. The smallest rule consistent with the docs is to keep the one number already named in this file's own constants table (§0) and state it as fixed, so `cleanup.ts` has one real cap and no second number is introduced. If the owner sets a different cap later, change only this line and the §0 row; both cite the same value by name, never by literal, elsewhere in the codebase.
+- A-S1: `RETENTION_IDLE_DAYS = 30`. ADR-0002 Q7/PRD §4 require "age since last access" but name no number; 30 days matches the owner's existing session-TTL lineage cited in DECISIONS-r4 I2-14 (939c5ca8) and is written here so `cleanup.ts` has a concrete cutoff. `CONTEXT_MODE_RETENTION_DAYS` changes it. The same limit decides when a whole unused project is deleted.
+- A-S2: `RETENTION_SIZE_CAP_MIB = 2048` (2 GiB of saved text a project); `CONTEXT_MODE_RETENTION_MAX_MIB` changes it. It replaces the earlier fixed 500 MB. A value that is not a whole number of at least 1 leaves the default in force, so a mistyped limit never deletes text.
 - A-S3: `ctx_doctor`'s lossless `healLossless` (`VACUUM INTO` before rename-and-recreate) described in ADR-0010 D8 and PRD-v2.md:122 is **not** implemented in this module. ADR-0002 §3 and DECISIONS-r4 A57 state the named decision as hard-error + rename-aside only, with no mid-session self-heal; D8's `healLossless` branch belongs to `tools-ops`'s `ctx_doctor` file (`00-architecture.md` owner column), not `store`, and is out of scope for this spec. `store/db.ts` only ever renames-aside-and-fails-over to `ctx_doctor`; it never runs `VACUUM INTO` itself.
 - A-S4: `events.turn` and `sources.accessed_ts`/`created_ts` are stored as integer Unix milliseconds (`Date.now()`), matching ADR-0009's "age = current turn − item turn" integer arithmetic; no ADR states the unit explicitly.
 - A-S5: `owners/<serverId>.pid` liveness check uses `process.kill(pid, 0)` (signal-0 probe), not a `ps` spawn, to satisfy PRD P5 (idle server/liveness checks must not spawn processes); ADR-0002 names the file but not the liveness mechanism.

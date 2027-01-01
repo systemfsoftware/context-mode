@@ -21,7 +21,7 @@ test "sweep keeps an empty store created now with no owner file" {
     }
 }
 
-test "sweep deletes an empty store whose context.db file time is 15 days old" {
+test "sweep deletes an empty store whose context.db file time is 31 days old" {
     provide { std.sys.Host, ShimSafe, Sqlite } {
         let tmp = std.r#test.TempDir.with_prefix("cm-sweep-old-")?
         defer tmp.close_quiet()
@@ -35,7 +35,7 @@ test "sweep deletes an empty store whose context.db file time is 15 days old" {
         let store = open_store(db_path.clone())?
         close_store(store)
 
-        let old_ns = std.time.wall_ns() - 15i64 * 86_400_000i64 * 1_000_000i64
+        let old_ns = std.time.wall_ns() - 31i64 * 86_400_000i64 * 1_000_000i64
         let old_time = std.sys.FileTime.At { value: std.time.Timestamp { ns: old_ns } }
         std.sys.Fs.set_times(db_path.clone(), std.sys.FileTime.Omit, old_time)?
 
@@ -46,4 +46,17 @@ test "sweep deletes an empty store whose context.db file time is 15 days old" {
         assert !db_exists
         assert !dir_exists
     }
+}
+
+test "a retention limit is a whole number of at least 1, and anything else gives the default" {
+    assert retention_limit(.Some("7"), 30i64) == 7i64
+    assert retention_limit(.Some("999999999"), 30i64) == 999999999i64
+    assert retention_limit(.None, 30i64) == 30i64
+    assert retention_limit(.Some(""), 30i64) == 30i64
+    assert retention_limit(.Some("0"), 30i64) == 30i64
+    assert retention_limit(.Some("-1"), 30i64) == 30i64
+    assert retention_limit(.Some("7d"), 30i64) == 30i64
+    assert retention_limit(.Some("1.5"), 30i64) == 30i64
+    assert retention_limit(.Some(" 7"), 30i64) == 30i64
+    assert retention_limit(.Some("1000000000"), 30i64) == 30i64
 }

@@ -56,8 +56,7 @@ const SQLITE_ROW: i32 = 100i32
 const SQLITE_DONE: i32 = 101i32
 const MS_PER_DAY: i64 = 86_400_000i64
 const RETENTION_IDLE_DAYS: i64 = 30i64
-const RETENTION_SIZE_CAP_BYTES: i64 = 524288000i64
-const PROJECT_DEAD_IDLE_DAYS: i64 = 14i64
+const RETENTION_SIZE_CAP_MIB: i64 = 2048i64
 
 const PRAGMAS: str = r#"PRAGMA busy_timeout = 5000;
 PRAGMA journal_mode = WAL;
@@ -1327,11 +1326,43 @@ fn cleanup_size_rows(db: u64) -> Result<Vec<CleanupSizeRow>, StoreError> needs {
     .Ok(out)
 }
 
-fn cleanup_project_tx(db: u64, config_dir: str, project_key: str, now_ms: i64) -> Result<i64, StoreError> needs { Sqlite, std.sys.Fs, ShimSafe } {
+/// A whole number of at least 1, at most 9 digits. Anything else gives the default, so a mistyped limit never deletes.
+pub fn retention_limit(text: Option<str>, fallback: i64) -> i64 {
+    let t = match text {
+        .Some(v) => v,
+        .None => return fallback,
+    }
+    if t.len() == 0u64 || t.len() > 9u64 {
+        return fallback
+    }
+    let n: i64 = 0i64
+    let i: u64 = 0u64
+    while i < t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' {
+            return fallback
+        }
+        n = n * 10i64 + (b - '0').to_i64()
+        i = i + 1u64
+    }
+    if n < 1i64 { fallback } else { n }
+}
+
+/// Days without access after which saved text, or a whole project, may be deleted.
+fn retention_idle_ms() -> i64 needs { std.sys.Env } {
+    retention_limit(std.sys.Env.var("CONTEXT_MODE_RETENTION_DAYS"), RETENTION_IDLE_DAYS) * MS_PER_DAY
+}
+
+/// Saved bytes one project may hold before its least recently used sources are deleted.
+fn retention_size_cap() -> i64 needs { std.sys.Env } {
+    retention_limit(std.sys.Env.var("CONTEXT_MODE_RETENTION_MAX_MIB"), RETENTION_SIZE_CAP_MIB) * 1_048_576i64
+}
+
+fn cleanup_project_tx(db: u64, config_dir: str, project_key: str, now_ms: i64, idle_ms: i64, size_cap: i64) -> Result<i64, StoreError> needs { Sqlite, std.sys.Fs, ShimSafe } {
     if store_list_live_owners(config_dir, project_key).len() > 0u64 {
         return .Ok(0i64)
     }
-    let cutoff = now_ms - RETENTION_IDLE_DAYS * MS_PER_DAY
+    let cutoff = now_ms - idle_ms
     let old = cleanup_old_source_ids(db, cutoff)?
     let deleted: i64 = 0i64
     let oi: u64 = 0u64
@@ -1347,10 +1378,10 @@ fn cleanup_project_tx(db: u64, config_dir: str, project_key: str, now_ms: i64) -
         total = total + units[ui].bytes
         ui = ui + 1u64
     }
-    if total > RETENTION_SIZE_CAP_BYTES {
+    if total > size_cap {
         let rows = cleanup_size_rows(db)?
         let ri: u64 = 0u64
-        while ri < rows.len() && total > RETENTION_SIZE_CAP_BYTES {
+        while ri < rows.len() && total > size_cap {
             let row_id = rows[ri].id.clone()
             let row_bytes = rows[ri].bytes.clone()
             cleanup_delete_source(db, row_id)?
@@ -1428,16 +1459,16 @@ pub fn store_adopt_line_tables(db: u64) -> Result<(), StoreError> needs { Sqlite
     .Ok(())
 }
 
-/// Row-level retention and the 500 MB size cap inside one write transaction, skipped when another
+/// Row-level retention and the size cap inside one write transaction, skipped when another
 /// live server owns the project. Returns the number of deleted sources.
-pub fn store_cleanup_project(store: u64, config_dir: str, project_key: str) -> Result<i64, StoreError> needs { Sqlite, std.sys.Fs, std.sys.Clock, ShimSafe } {
+pub fn store_cleanup_project(store: u64, config_dir: str, project_key: str) -> Result<i64, StoreError> needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Clock, ShimSafe } {
     let now_ms = std.time.wall_ns() / 1_000_000i64
     let db = store
     match db_exec(db, "BEGIN IMMEDIATE") {
         .Ok(_) => {}
         .Err(e) => return .Err(e),
     }
-    let result = cleanup_project_tx(db, config_dir.clone(), project_key.clone(), now_ms)
+    let result = cleanup_project_tx(db, config_dir.clone(), project_key.clone(), now_ms, retention_idle_ms(), retention_size_cap())
     match result {
         .Ok(v) => match db_exec(db, "COMMIT") {
             .Ok(_) => .Ok(v),
@@ -1523,9 +1554,9 @@ fn sweep_one_project(db_path: str, config_dir: str, project_key: str, cutoff: i6
     result
 }
 
-/// Delete whole projects with no live owner and no access for 14 days. Any open, prepare, step or
+/// Delete whole projects with no live owner and no access for the retention days. Any open, prepare, step or
 /// busy error skips that project; the live-owner and age checks run inside BEGIN IMMEDIATE.
-pub fn store_sweep_dead_projects(config_dir: str) needs { Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Stdio, ShimSafe } {
+pub fn store_sweep_dead_projects(config_dir: str) needs { Sqlite, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, ShimSafe } {
     let projects = std.path.join(config_dir.clone(), "projects")
     let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { std.sys.Fs.list(projects.clone())? }
     let entries = match listed {
@@ -1533,7 +1564,7 @@ pub fn store_sweep_dead_projects(config_dir: str) needs { Sqlite, std.sys.Fs, st
         .Err(_) => return,
     }
     let now = std.time.wall_ns() / 1_000_000i64
-    let cutoff = now - PROJECT_DEAD_IDLE_DAYS * MS_PER_DAY
+    let cutoff = now - retention_idle_ms()
     let i: u64 = 0u64
     while i < entries.len() {
         if entries[i].kind is .Dir {

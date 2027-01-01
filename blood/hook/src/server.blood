@@ -1760,7 +1760,7 @@ fn worker_store_settle(
     project_res: IdxProjectResult,
     config_dir: str,
     server_id: str
-) -> Result<(), StoreError> needs { Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ShimSafe } {
+) -> Result<(), StoreError> needs { std.sys.Env, Sqlite, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ShimSafe } {
     if !project_res.ok {
         return .Ok(())
     }
