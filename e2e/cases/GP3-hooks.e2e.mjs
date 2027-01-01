@@ -488,7 +488,7 @@ process.stdout.write(JSON.stringify({ loaded, out }));
     execFileSync("git", ["init", "-q", repo]);
     const target = path.join(root, "dotfiles", "skills", "python3");
     mkdirSync(path.join(target, "references"), { recursive: true });
-    const content = "## Reference line for the python3 skill\n".repeat(150);
+    const content = "## Reference line for the python3 skill\n".repeat(300);
     for (const f of ["api.md", "log.jsonl"]) writeFileSync(path.join(target, "references", f), content);
     mkdirSync(path.join(root, ".claude", "skills"), { recursive: true });
     symlinkSync(target, path.join(root, ".claude", "skills", "python3"));
