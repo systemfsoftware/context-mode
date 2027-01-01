@@ -39,6 +39,47 @@ test "report shows each summary with the size before it and the call after it" {
     assert r.summaries[1u64].next == 0u64
 }
 
+test "chats counted together count copied history once" {
+    let asked = r#"{"timestamp":"T1","type":"user","message":{"content":"fix the login"}}"#
+    let again = r#"{"timestamp":"T2","type":"user","message":{"content":"fix the login"}}"#
+    let result = r#"{"timestamp":"T1","type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}"#
+    let summary = std.text.replace(RPT_SUMMARY, "{\"type\"", "{\"timestamp\":\"T1\",\"type\"")
+    let old = std.bytes.of_str(std.text.join([asked.clone(), RPT_CALL_A, RPT_HELPER, result.clone(), summary], "\n"))
+    let resumed = std.bytes.of_str(std.text.join([asked, RPT_CALL_A, RPT_HELPER, result, RPT_CALL_B, again], "\n"))
+    let all = rp_together()
+    rp_add(mut all, old.view_of())
+    rp_add(mut all, resumed.view_of())
+    assert all.calls == 2u64
+    assert all.input == 250055u64
+    assert all.helper_calls == 1u64
+    assert all.results == 1u64
+    assert all.messages == 2u64
+    assert all.summaries.len() == 1u64
+    // The next file's first call is not the call after this file's summary.
+    assert all.summaries[0u64].next == 0u64
+}
+
+test "a copied summary takes the call after it from the file that has it" {
+    let summary = std.text.replace(RPT_SUMMARY, "{\"type\"", "{\"timestamp\":\"T1\",\"type\"")
+    let old = std.bytes.of_str(std.text.join([RPT_CALL_A, summary.clone()], "\n"))
+    let resumed = std.bytes.of_str(std.text.join([RPT_CALL_A, summary, RPT_CALL_B], "\n"))
+    let all = rp_together()
+    rp_add(mut all, old.view_of())
+    rp_add(mut all, resumed.view_of())
+    assert all.summaries.len() == 1u64
+    assert all.summaries[0u64].next == 50005u64
+}
+
+test "parts without an id or a time all count" {
+    let two = r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"ok"},{"type":"tool_result","content":"ok"},{"type":"text","text":"ab"},{"type":"text","text":"cd"}]}}"#
+    let timed = std.text.replace(two, "{\"type\":\"user\"", "{\"timestamp\":\"T1\",\"type\":\"user\"")
+    let all = rp_together()
+    let file = std.bytes.of_str(std.text.join([two, timed.clone(), timed], "\n"))
+    rp_add(mut all, file.view_of())
+    assert all.results == 4u64
+    assert all.messages == 4u64
+}
+
 test "report counts a broken line and reads the rest" {
     let r = rpt_read([RPT_CALL_A, "{\"type\":\"assist", RPT_CALL_B])
     assert r.bad_lines == 1u64
