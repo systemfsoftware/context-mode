@@ -4,6 +4,8 @@
 // Spec: docs/architecture/modules/14-tests.md §1, 00-architecture.md e2e table.
 import { spawn } from "node:child_process";
 
+import { childEnv } from "./mcp-client.mjs";
+
 // D-E2E-HOST-ENV-1: the env names a replayed hook may inherit from the runner when the caller passes no env.
 // Run inside a Claude Code session the runner holds CLAUDE_PROJECT_DIR / CLAUDE_PLUGIN_ROOT / CLAUDE_PLUGIN_DATA;
 // the hook reads CLAUDE_PROJECT_DIR before the payload cwd (ADR-0001, D-FU-PS-1), so a full process.env copy made
@@ -36,7 +38,7 @@ export function runHook(bundlePath, opts) {
     const child = spawn(
       jsBundle ? process.execPath : bundlePath,
       jsBundle ? [bundlePath, ...args] : args,
-      { stdio: ["pipe", "pipe", "pipe"], env: env ?? hookChildEnv() }
+      { stdio: ["pipe", "pipe", "pipe"], env: env ? childEnv(env) : hookChildEnv() }
     );
 
     let stdout = "";

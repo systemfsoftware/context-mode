@@ -78,6 +78,10 @@ To keep the data of each Claude Code profile apart, set `CONTEXT_MODE_DATA_DIR` 
 
 Saved text is kept for 30 days after its last use, up to 2 GiB a project. Set `CONTEXT_MODE_RETENTION_DAYS` or `CONTEXT_MODE_RETENTION_MAX_MIB` to a whole number to change either limit.
 
+A program that runs Claude Code for you may restart it, and the same chat then gets a new session id. Set `CONTEXT_MODE_CHAT_ID` to one name for that chat, 1 to 200 printable characters without a space, and its saved text stays together. Unset, each session id is its own chat.
+
+To see what a chat cost, run the plugin's `hook` program with `report` and the chat's history file. It counts model calls, input tokens, summaries, shortened results, and the text in messages by header. It prints names and sizes, never the text. Give it several files to also see the middle, lowest and highest run. With `--json` it prints the same for a program.
+
 ## Verified
 
 Tested on macOS (arm64), Node 26, a clean temporary HOME, the npm-packed build of commit 5c41eb61.

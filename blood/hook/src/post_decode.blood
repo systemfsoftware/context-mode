@@ -41,6 +41,8 @@ pub struct PcEvent {
     pub agent_tools: Option<Vec<str>>
     pub turn: f64
     pub result: PcResult
+    /// The host's own session id, which names its folder of saved results.
+    pub host_session: str = ""
 }
 
 pub fn pc_empty_result() -> PcResult {

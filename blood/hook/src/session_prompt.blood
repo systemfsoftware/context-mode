@@ -5,6 +5,8 @@ namespace context_mode_hook
 
 const SP_RESUME_HINT: str = "This session may have run before. Call {prefix}ctx_resume for a summary of what happened."
 const SP_TOOL_PREFIX_SLOT: str = "{prefix}"
+const SP_NOTICE_OPEN: str = "<task-notification>"
+const SP_NOTICE_CLOSE: str = "</task-notification>"
 const SP_MAX_SAFE: i64 = 9007199254740991i64
 const SP_HOOK_BUSY_MS: i64 = 250i64
 
@@ -41,6 +43,8 @@ struct SpState {
     log_root: str
     fault_env: str
     kiro_env: Option<str>
+    host_session: str
+    fresh: bool
 }
 
 fn sp_empty_err() -> HookStoreError {
@@ -345,7 +349,27 @@ fn sp_dispatch_session(mut sp: SpState) -> Result<Option<str>, HookStoreError> n
             .None => {},
         }
     }
+    if sp.host_session != sp.session_id {
+        return sp_named_chat_start(mut sp, db)
+    }
     let fire = sp_should_hint(db, sp.session_id.clone(), "resume-hint".clone())?
+    if !fire {
+        return .Ok(.None)
+    }
+    .Ok(.Some(sp_resume_text(sp.agent.clone())))
+}
+
+// A named chat keeps its rows through a restart, so the hint is given once for each of the host's sessions. When the host
+// starts it with an empty conversation, its earlier rows are out of sight and may be recalled, as after a summary.
+fn sp_named_chat_start(mut sp: SpState, db: u64) -> Result<Option<str>, HookStoreError> needs { std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite } {
+    let known = match has_session_rows(db, sp.session_id.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(hook_store_error(e)),
+    }
+    if known && sp.fresh && sp_has_recall(sp.agent.clone()) {
+        sp_mark_compacted(db, sp.session_id.clone())?
+    }
+    let fire = sp_should_hint(db, sp.session_id.clone(), "resume-hint:${sp.host_session}")?
     if !fire {
         return .Ok(.None)
     }
@@ -672,6 +696,9 @@ fn sp_recall(mut sp: SpState) -> Result<Option<str>, HookStoreError> needs { std
 }
 
 fn sp_dispatch_prompt(mut sp: SpState) -> Result<Option<str>, HookStoreError> needs { std.sys.Fs, std.sys.Clock, ShimSafe, Sqlite, std.sys.Stdio } {
+    if sp.agent == "claude-code" && sp_only_task_notices(sp.prompt_body.clone()) {
+        return .Ok(.None)
+    }
     let resume = sp_first_turn_resume(mut sp)?
     sp_append_prompt(mut sp)
     sp_echo(mut sp)
@@ -711,6 +738,20 @@ fn sp_person_words(prompt: str) -> str {
         i = i + 1u64
     }
     prompt.clone()
+}
+
+/// True when the text is only the notices Claude Code writes when a background task ends. Nobody typed them, so they are
+/// not saved as a request and start no recall.
+pub fn sp_only_task_notices(text: str) -> bool {
+    let rest = js_trim(text)
+    if !rest.starts_with(SP_NOTICE_OPEN) { return false }
+    while rest.starts_with(SP_NOTICE_OPEN) {
+        match pt_find_opt(rest.clone(), SP_NOTICE_CLOSE.clone()) {
+            .Some(at) => { rest = js_trim(rest[at + SP_NOTICE_CLOSE.len()..rest.len()].clone()) },
+            .None => return false,
+        }
+    }
+    rest == ""
 }
 
 fn sp_drop_sender_line(text: str) -> str {
@@ -779,6 +820,8 @@ pub fn sp_run(
         log_root: log_root.clone(),
         fault_env: fault_env.clone(),
         kiro_env: kiro_env.clone(),
+        host_session: if ev.host_session == "" { ev.session_id.clone() } else { ev.host_session.clone() },
+        fresh: ev.fresh,
     }
     let result = if is_prompt {
         sp_dispatch_prompt(mut sp)

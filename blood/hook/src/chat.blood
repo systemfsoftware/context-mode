@@ -1,0 +1,67 @@
+namespace context_mode_hook
+
+// A host that restarts Claude Code gives the same chat a new session id. It names the chat in CONTEXT_MODE_CHAT_ID, and
+// everything saved and found for the chat then goes under that name.
+
+pub const CHAT_ID_ENV: str = "CONTEXT_MODE_CHAT_ID"
+const CHAT_ID_MAX: u64 = 200u64
+// Claude Code runs this file before each later shell command of the session.
+const CHAT_SHELL_ENV_FILE: str = "CLAUDE_ENV_FILE"
+
+/// A usable name: 1 to 200 bytes of printable ASCII, without a space.
+pub fn chat_id_ok(name: str) -> bool {
+    if name.len() == 0u64 || name.len() > CHAT_ID_MAX { return false }
+    let i: u64 = 0u64
+    while i < name.len() {
+        let b = name.byte(i)
+        if b <= ' ' || b > '~' { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn chat_id_given(agent: str) -> Option<str> needs { std.sys.Env } {
+    if agent == "claude-code" { env_nonempty(CHAT_ID_ENV) } else { .None }
+}
+
+/// The chat's name from the host. None when the host gives none, or one that cannot be used.
+pub fn chat_id_from_host(agent: str) -> Option<str> needs { std.sys.Env } {
+    match chat_id_given(agent) {
+        .Some(name) => if chat_id_ok(name) { .Some(name) } else { .None },
+        .None => .None,
+    }
+}
+
+/// The name a hook saves and searches under. A name that cannot be used is logged, and the session id is used.
+pub fn chat_id_of(agent: str, session_id: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let name = match chat_id_given(agent) {
+        .Some(given) => given,
+        .None => return session_id.clone(),
+    }
+    if chat_id_ok(name) { return name }
+    let _ = log_hook_error(HookLog {
+        agent: agent.clone(),
+        stage: "chat-id",
+        label: "BAD_CHAT_ID",
+        message: "${CHAT_ID_ENV} must be 1 to 200 printable characters without a space; the session id is used",
+    })
+    session_id.clone()
+}
+
+/// The name belongs to this chat alone. A program started from the chat's shell, such as a second Claude Code, would inherit
+/// it and save its own text here, so the shell drops it.
+pub fn chat_id_keep_from_shell(agent: str) needs { std.sys.Env, std.sys.Fs } {
+    if chat_id_given(agent) is .None { return }
+    let file = match env_nonempty(CHAT_SHELL_ENV_FILE) {
+        .Some(f) => f,
+        .None => return,
+    }
+    let _written: bool = try {
+        let fd: std.os.Fd = std.sys.Fs.open(file, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, "unset ${CHAT_ID_ENV}\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

@@ -49,6 +49,7 @@ fn meta_str(meta_raw: str, key: str) -> Option<str> {
 }
 
 pub fn session_id_of(meta_raw: str, agent: str, server_id: str) -> str needs { std.sys.Env } {
+    if chat_id_from_host(agent.clone()) is .Some(chat) { return chat }
     if meta_str(meta_raw, "sessionId") is .Some(v) {
         if v != "" {
             return v

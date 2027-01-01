@@ -5,7 +5,7 @@
 // usage-events-idempotent-per-turn (#1036) needs `cost` rows, which M5 writes; it is not an M4 row.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -154,4 +154,69 @@ test("[M5] GP10/usage-events-idempotent-per-turn: 3 step-finish events in one tu
   }
   await c.close();
   assert.ok(true, "full dedup assertion lives in tests/store/cost-dedup.test.mjs; this case proves the bundle does not crash on repeated Usage events");
+});
+
+// --- hook report: what one chat cost, read from Claude Code's own history file ---
+const HOOK_BINARY = path.join(path.dirname(SERVER_BUNDLE), "hook");
+const historyLine = (id, input, more = {}) =>
+  JSON.stringify({ type: "assistant", isSidechain: false, message: { id, model: "claude-x", usage: { input_tokens: 1, cache_read_input_tokens: input - 1, cache_creation_input_tokens: 0 } }, ...more });
+const report = (...args) => spawnSync(HOOK_BINARY, ["report", ...args], { encoding: "utf8" });
+
+test("[M7] GP10/report-one-chat: calls, summaries, results and message blocks, with no message text", (t) => {
+  const { home } = fixture(t);
+  const file = path.join(home, "chat.jsonl");
+  const secret = "zanzibar-quokka";
+  const cut = 'Cut, 9000 B: mcp__plugin_context-mode_context-mode__ctx_search({queries:["a"], source:"s1"})';
+  const user = (content) => JSON.stringify({ type: "user", isSidechain: false, message: { role: "user", content } });
+  writeFileSync(file, [
+    user(`[RULES] ${secret}\n[REQUEST]\nfix ${secret}`),
+    historyLine("m1", 200_010), historyLine("m1", 200_010),
+    user([{ type: "tool_result", tool_use_id: "t1", content: cut }, { type: "tool_result", tool_use_id: "t2", content: [{ type: "text", text: secret }] }]),
+    historyLine("h1", 7, { isSidechain: true }),
+    JSON.stringify({ type: "system", subtype: "compact_boundary", compactMetadata: { trigger: "manual", preTokens: 200_010 } }),
+    user(`[RULES] ${secret}\n`),
+    historyLine("m2", 30_000),
+    '{"type":"assistant","mess',
+  ].join("\n"));
+  // Claude Code keeps a helper's own history in a folder beside the chat's file.
+  const helpers = path.join(home, "chat", "subagents");
+  mkdirSync(helpers, { recursive: true });
+  writeFileSync(path.join(helpers, "agent-a.jsonl"), [historyLine("h2", 50, { isSidechain: true }), historyLine("h2", 50, { isSidechain: true })].join("\n"));
+  writeFileSync(path.join(helpers, "agent-a.meta.json"), "{}");
+  const json = report("--json", file);
+  assert.equal(json.status, 0, json.stderr);
+  const { chats: [chat], runs } = JSON.parse(json.stdout);
+  assert.deepEqual(
+    [chat.calls, chat.inputTokens, chat.averageInput, chat.largestInput, chat.firstInput, chat.inputAbove150k, chat.inputAbove200k, chat.helperCalls, chat.helperInputTokens],
+    [2, 230_010, 115_005, 200_010, 200_010, 50_010, 10, 2, 57],
+  );
+  assert.deepEqual(chat.summaries, [{ manual: true, before: 200_010, nextInput: 30_000 }]);
+  assert.deepEqual([chat.results, chat.resultBytes, chat.cutResults, chat.messages, chat.badLines, chat.broken], [2, cut.length + secret.length, 1, 2, 1, false]);
+  assert.deepEqual(chat.blocks, [
+    { name: "RULES", count: 2, repeats: 1, chars: 48 },
+    { name: "REQUEST", count: 1, repeats: 0, chars: 29 },
+  ]);
+  assert.equal(runs.scored, 1);
+  const text = report(file);
+  assert.equal(text.status, 0, text.stderr);
+  assert.match(text.stdout, /input tokens, all calls\s+230,010\n/);
+  assert.ok(!(json.stdout + text.stdout).includes(secret), "the report never holds message text");
+});
+
+test("[M7] GP10/report-runs: the middle run is scored, a run without a call is named as broken, a missing file fails", (t) => {
+  const { home } = fixture(t);
+  const write = (name, lines) => {
+    writeFileSync(path.join(home, name), lines.join("\n"));
+    return path.join(home, name);
+  };
+  const files = [write("a.jsonl", [historyLine("a", 900)]), write("b.jsonl", [historyLine("b", 100)]), write("c.jsonl", [historyLine("c", 300)]), write("d.jsonl", [])];
+  const r = report("--json", ...files);
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.deepEqual(out.runs, { scored: 3, broken: 1, medianInputTokens: 300, lowestInputTokens: 100, highestInputTokens: 900 });
+  assert.deepEqual(out.chats.map((c) => c.broken), [false, false, false, true]);
+  const missing = report(path.join(home, "none.jsonl"));
+  assert.deepEqual([missing.status, missing.stdout], [1, ""]);
+  assert.match(missing.stderr, /cannot read .*none\.jsonl/);
+  assert.equal(report().status, 1);
 });
