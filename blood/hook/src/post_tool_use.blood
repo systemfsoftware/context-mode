@@ -543,7 +543,7 @@ fn pc_whole_output(ev: PcEvent) -> (str, Option<str>, i64) needs { std.sys.Env, 
         .None => (head.clone(), .None, idx_utf8_len(head)),
         .Some(p0) => {
             let p = p0.clone()
-            if !pc_host_tool_result(p.clone(), ev.session_id.clone()) {
+            if !pc_host_tool_result(p.clone(), ev.host_session.clone()) {
                 let _ = log_hook_error(HookLog {
                     agent: ev.agent.clone(),
                     stage: "persisted-output".clone(),
@@ -1291,6 +1291,8 @@ pub fn post_tool_use_answer(agent: str, root: std.json.Cursor) -> Option<Answer>
         .Some(e) => e,
         .None => return Option.None,
     }
+    ev.host_session = ev.session_id.clone()
+    ev.session_id = chat_id_of(agent.clone(), ev.host_session.clone())
     let project = match hook_project_of(agent.clone(), ev.session_id.clone(), ev.cwd.clone()) {
         .Ok(p) => p,
         .Err(ans) => return Option.Some(ans),

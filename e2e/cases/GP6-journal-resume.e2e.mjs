@@ -8,7 +8,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -55,17 +55,17 @@ function fixture(t) {
     rmSync(repo, { recursive: true, force: true });
     rmSync(home, { recursive: true, force: true });
   });
-  const server = async () => {
-    const c = spawnBundle(SERVER_BUNDLE, env);
+  const server = async (more = {}) => {
+    const c = spawnBundle(SERVER_BUNDLE, { ...env, ...more });
     clients.push(c);
     await c.request("initialize", INIT);
     return c;
   };
   // A host hook call: one hook.mjs process per event, payload shaped like the recorded fixtures
   // (e2e/fixtures/claude-code/2.1.283/*.json). Returns additionalContext, or null for allow.
-  const hook = async (agent, sessionId, fields) => {
+  const hook = async (agent, sessionId, fields, more = {}) => {
     const payload = { session_id: sessionId, cwd: repo, ...fields };
-    const r = await runHook(HOOK_BUNDLE, { agent, event: fields.hook_event_name, payload, env });
+    const r = await runHook(HOOK_BUNDLE, { agent, event: fields.hook_event_name, payload, env: { ...env, ...more } });
     assert.equal(r.exitCode, 0, r.stderr);
     return r.stdout === "" ? null : JSON.parse(r.stdout).hookSpecificOutput.additionalContext;
   };
@@ -559,4 +559,98 @@ test("[M5] GP6/old-line-tables: lines an older build kept in per-session tables 
     assert.deepEqual(moved(), { rows: expected, ranges: old.map(([, id, , bodies]) => [id, bodies.length]), left: ["lu_notes"] }, label);
   }
   assert.ok((await f.hook("claude-code", sid, prompt) ?? "").includes(marker), "the prompt hook recalls the old line");
+});
+
+// A host that restarts Claude Code gives the same chat a new session id, and names the chat in CONTEXT_MODE_CHAT_ID.
+const chat = (name) => ({ CONTEXT_MODE_CHAT_ID: name });
+const START = (source) => ({ hook_event_name: "SessionStart", source });
+const ASK = (prompt) => ({ hook_event_name: "UserPromptSubmit", prompt });
+const earlier = (text) => linesOf(text).filter((l) => l.startsWith("asked #")).map((l) => l.replace(/^asked #\d+: /, ""));
+
+test("[M7] GP6/chat-name-through-restart: words from before a restart come back under the new session id", async (t) => {
+  const f = fixture(t);
+  await f.hook("claude-code", "first-id", ASK("keep the release folder untouched"), chat("chat-a"));
+  await f.hook("claude-code", "second-id", START("resume"), chat("chat-a"));
+  await f.hook("claude-code", "second-id", ASK("fix the login test"), chat("chat-a"));
+  const text = await f.hook("claude-code", "second-id", START("compact"), chat("chat-a"));
+  assertStateBlock(text, "chat-a");
+  assert.ok(linesOf(text).includes("now: fix the login test"), text);
+  assert.deepEqual(earlier(text), ["keep the release folder untouched"], text);
+
+  // The server belongs to the same chat, whatever session id Claude Code gives it.
+  const c = await f.server({ ...chat("chat-a"), CLAUDE_CODE_SESSION_ID: "second-id" });
+  const resumed = textOf(await call(c, "ctx_resume", {}));
+  assertStateBlock(resumed, "chat-a");
+  assert.deepEqual(earlier(resumed), ["keep the release folder untouched"], resumed);
+});
+
+test("[M7] GP6/chat-name-keeps-chats-apart: no name, or another name, shares nothing", async (t) => {
+  const f = fixture(t);
+  await f.hook("claude-code", "id-1", ASK("words of no name"));
+  await f.hook("claude-code", "id-1", ASK("words of chat a"), chat("chat-a"));
+  await f.hook("claude-code", "id-2", ASK("words of chat b"), chat("chat-b"));
+  await f.hook("claude-code", "id-3", ASK("words of another session"));
+  const block = async (id, more) => linesOf(await f.hook("claude-code", id, START("compact"), more)).filter((l) => /^(now|asked)/.test(l));
+  assert.deepEqual(await block("id-1", {}), ["now: words of no name"]);
+  assert.deepEqual(await block("id-1", chat("chat-a")), ["now: words of chat a"]);
+  assert.deepEqual(await block("id-1", chat("chat-b")), ["now: words of chat b"]);
+  assert.deepEqual(await block("id-3", {}), ["now: words of another session"]);
+});
+
+test("[M7] GP6/chat-name-not-usable: the session id is used and the fault is logged", async (t) => {
+  for (const name of ["two words", "line\nbreak", "a".repeat(201)]) {
+    const f = fixture(t);
+    await f.hook("claude-code", "real-id", ASK("fix the login test"), chat(name));
+    assert.deepEqual(eventsOf(f, "real-id").map((e) => e.body), ["fix the login test"], name);
+    const log = readFileSync(path.join(f.home, ".context-mode", "hook-errors.log"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.deepEqual(log.map((l) => l.label), ["BAD_CHAT_ID"], name);
+  }
+});
+
+test("[M7] GP6/chat-name-fresh-start: an empty conversation of a known chat gets its hint and its earlier rows", async (t) => {
+  const f = fixture(t);
+  const ask = ASK("the marmalade certificate broke the turnstile deploy on the zanzibar host");
+  const hint = await f.hook("claude-code", "first-id", START("startup"), chat("chat-a"));
+  assert.match(hint, /ctx_resume/);
+  await f.hook("claude-code", "first-id", ask, chat("chat-a"));
+  const c = await f.server();
+  const other = (i) => ({ seq: 100 + i, session: "chat-a", kind: "prompt", body: `tidy module number ${i} and rename its helper` });
+  await seedRows(f, c, Array.from({ length: 40 }, (_, i) => other(i)));
+  // The same conversation goes on: what was said is still in front of the model, so nothing is recalled.
+  await f.hook("claude-code", "second-id", START("resume"), chat("chat-a"));
+  assert.equal(await f.hook("claude-code", "second-id", ask, chat("chat-a")), null);
+  assert.match(await f.hook("claude-code", "third-id", START("startup"), chat("chat-a")), /ctx_resume/);
+  const recalled = await f.hook("claude-code", "third-id", ASK("why did the turnstile deploy with the marmalade certificate fail on zanzibar"), chat("chat-a"));
+  assert.match(recalled ?? "", /marmalade certificate broke/);
+});
+
+test("[M7] GP6/chat-name-host-result-file: a result Claude Code saved under its own session id is still read", async (t) => {
+  const f = fixture(t);
+  const dir = path.join(f.home, ".claude", "projects", "p", "real-id", "tool-results");
+  mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, "out.txt");
+  const whole = Array.from({ length: 900 }, (_, i) => `line ${i} of the saved output`).join("\n") + "\nthe-last-line-marker";
+  writeFileSync(file, whole);
+  await f.hook("claude-code", "real-id", {
+    hook_event_name: "PostToolUse", tool_name: "Bash", tool_use_id: "t1", tool_input: { command: "make report" },
+    tool_response: { stdout: whole.slice(0, 2000), stderr: "", interrupted: false, persistedOutputPath: file, persistedOutputSize: whole.length },
+  }, { ...chat("chat-a"), CLAUDE_CONFIG_DIR: path.join(f.home, ".claude") });
+  const db = new DatabaseSync(f.dbPath(), { readOnly: true });
+  try {
+    const found = db.prepare("SELECT COUNT(*) AS n FROM chunks WHERE chunks MATCH '\"last line marker\"'").get().n;
+    assert.ok(found > 0, "the end of the saved file is searchable");
+  } finally {
+    db.close();
+  }
+});
+
+// Claude Code sends a background task's notice as a prompt. Nobody typed it.
+test("[M7] GP6/task-notice-not-a-request: a notice is no request, and a person's quote of one is", async (t) => {
+  const f = fixture(t);
+  const notice = "<task-notification>\n<task-id>b1</task-id>\n<summary>Background command \"wait\" completed (exit code 0)</summary>\n</task-notification>";
+  await f.hook("claude-code", "s1", ASK("fix the login test"));
+  assert.equal(await f.hook("claude-code", "s1", ASK(notice)), null);
+  assert.deepEqual(eventsOf(f, "s1").map((e) => e.body), ["fix the login test"]);
+  await f.hook("claude-code", "s1", ASK(`why did I get ${notice}`));
+  assert.deepEqual(eventsOf(f, "s1").map((e) => e.body), ["fix the login test", `why did I get ${notice}`]);
 });

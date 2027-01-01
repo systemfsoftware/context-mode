@@ -1,0 +1,119 @@
+namespace context_mode_hook
+
+const RPT_CALL_A: str = r#"{"type":"assistant","isSidechain":false,"message":{"id":"m1","model":"claude-x","usage":{"input_tokens":10,"cache_read_input_tokens":200000,"cache_creation_input_tokens":40}}}"#
+const RPT_CALL_B: str = r#"{"type":"assistant","isSidechain":false,"message":{"id":"m2","model":"claude-x","usage":{"input_tokens":5,"cache_read_input_tokens":0,"cache_creation_input_tokens":50000}}}"#
+const RPT_HELPER: str = r#"{"type":"assistant","isSidechain":true,"message":{"id":"h1","model":"claude-x","usage":{"input_tokens":700}}}"#
+const RPT_NOT_A_CALL: str = r#"{"type":"assistant","isSidechain":false,"message":{"id":"s1","model":"<synthetic>","usage":{"input_tokens":9}}}"#
+const RPT_SUMMARY: str = r#"{"type":"system","subtype":"compact_boundary","compactMetadata":{"trigger":"auto","preTokens":200050}}"#
+
+fn rpt_read(lines: Vec<str>) -> RpReport {
+    let text = std.text.join(lines, "\n")
+    rp_read("chat.jsonl", std.bytes.of_str(text).view_of())
+}
+
+test "report counts one model call once however many lines it has" {
+    let r = rpt_read([RPT_CALL_A, RPT_CALL_A, RPT_CALL_A, RPT_CALL_B, RPT_NOT_A_CALL])
+    assert r.calls == 2u64
+    assert r.input == 250055u64
+    assert r.largest == 200050u64
+    assert r.first == 200050u64
+    assert r.over_a == 50050u64
+    assert r.over_b == 50u64
+}
+
+test "report keeps a helper's calls out of the chat's total" {
+    let r = rpt_read([RPT_HELPER, RPT_CALL_B])
+    assert r.calls == 1u64
+    assert r.input == 50005u64
+    assert r.first == 50005u64
+    assert r.helper_calls == 1u64
+    assert r.helper_input == 700u64
+}
+
+test "report shows each summary with the size before it and the call after it" {
+    let r = rpt_read([RPT_CALL_A, RPT_SUMMARY, RPT_HELPER, RPT_CALL_A, RPT_CALL_B, RPT_SUMMARY])
+    assert r.summaries.len() == 2u64
+    assert r.summaries[0u64].before == 200050u64
+    assert r.summaries[0u64].next == 50005u64
+    assert !r.summaries[0u64].manual
+    assert r.summaries[1u64].next == 0u64
+}
+
+test "report counts a broken line and reads the rest" {
+    let r = rpt_read([RPT_CALL_A, "{\"type\":\"assist", RPT_CALL_B])
+    assert r.bad_lines == 1u64
+    assert r.calls == 2u64
+}
+
+test "report splits a message at its headers and sees a block sent again unchanged" {
+    let r = rpt_read([])
+    rp_message(mut r, "(first)", "[RULES] be kind\nalways\n[DATE] monday\n")
+    rp_message(mut r, "(first)", "[RULES] be kind\nalways\n[DATE] tuesday\n[END DATE]\nfix the login")
+    assert r.messages == 2u64
+    assert r.blocks.len() == 2u64
+    assert r.blocks[0u64].name == "RULES"
+    assert r.blocks[0u64].count == 2u64
+    assert r.blocks[0u64].repeats == 1u64
+    assert r.blocks[0u64].chars == 46u64
+    assert r.blocks[1u64].name == "DATE"
+    assert r.blocks[1u64].repeats == 0u64
+}
+
+test "report takes a header's name only from a line of capitals" {
+    assert (rp_header_name("[RUNTIME]") ?? "") == "RUNTIME"
+    assert (rp_header_name("[CRITICAL RULES -- always follow these]") ?? "") == "CRITICAL RULES"
+    assert (rp_header_name("[CRITICAL RULES \u{2014} always follow these]") ?? "") == "CRITICAL RULES"
+    assert (rp_header_name("[OPTIONS: yes]") ?? "") == "OPTIONS"
+    assert rp_header_name("[fix the login]") is .None
+    assert rp_header_name("[Fix THE login]") is .None
+    assert rp_header_name("[CI] is red") is .None
+    assert rp_header_name("RUNTIME]") is .None
+    assert rp_header_name("[RUNTIME") is .None
+}
+
+test "report counts characters, not bytes" {
+    let r = rpt_read([])
+    rp_message(mut r, "(first)", "東京 café")
+    assert r.message_chars == 7u64
+}
+
+test "report counts a shortened result by its own line, not by a quote of it" {
+    assert rp_shortened("one\nCut, 900 B: mcp__plugin_context-mode_context-mode__ctx_search({queries:[\"a\"]})")
+    assert rp_shortened("mcp__plugin_context-mode_context-mode__ctx_search({queries:[\"a\"]})")
+    assert !rp_shortened("const MARK = \"context-mode__ctx_search({queries:[\"")
+    assert !rp_shortened("plain text")
+}
+
+test "the middle run is the mean of two for an even count" {
+    assert rp_median([3u64, 9u64, 20u64]) == 9u64
+    assert rp_median([3u64, 9u64, 20u64, 40u64]) == 14u64
+    assert rp_median([]) == 0u64
+}
+
+test "a run without a model call is named as broken and never scored" {
+    let good = rpt_read([RPT_CALL_B])
+    let empty = rpt_read([])
+    let reports: Vec<RpReport> = [good, empty]
+    assert rp_runs_json(reports.view_of()) == "{\"scored\":1,\"broken\":1,\"medianInputTokens\":50005,\"lowestInputTokens\":50005,\"highestInputTokens\":50005}"
+}
+
+test "a chat name is printable, has no space and is at most 200 long" {
+    assert chat_id_ok("dash:abc-1_2/3")
+    assert !chat_id_ok("")
+    assert !chat_id_ok("two words")
+    assert !chat_id_ok("line\nbreak")
+    assert !chat_id_ok("caf\u{00e9}")
+    let long = std.text.repeat("a", 200u64)
+    assert chat_id_ok(long)
+    assert !chat_id_ok("${long}a")
+}
+
+test "only whole task notices count as not typed by a person" {
+    assert sp_only_task_notices("<task-notification>\n<task-id>b1</task-id>\n</task-notification>")
+    assert sp_only_task_notices(" <task-notification>a</task-notification>\n<task-notification>b</task-notification>\n")
+    assert !sp_only_task_notices("fix the login")
+    assert !sp_only_task_notices("why does <task-notification>a</task-notification> show up?")
+    assert !sp_only_task_notices("<task-notification>a</task-notification> and fix the login")
+    assert !sp_only_task_notices("<task-notification> never closed")
+    assert !sp_only_task_notices("")
+}

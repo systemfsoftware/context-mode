@@ -6,7 +6,10 @@ pub fn hook_answer(agent: str, root: std.json.Cursor) -> Option<Answer> needs { 
         return Option.Some(allow_answer())
     }
     match hook_decode_event(agent.clone(), root) {
-        .Some(ev) => {
+        .Some(decoded) => {
+            let ev = decoded
+            ev.host_session = ev.session_id.clone()
+            ev.session_id = chat_id_of(agent.clone(), ev.host_session.clone())
             match ev.kind {
                 .Usage => return Option.Some(hook_usage_answer(agent, ev.session_id, ev.cwd, ev.turn)),
                 .PreCompact => return Option.Some(hook_precompact_answer(agent, ev.session_id, ev.cwd)),
