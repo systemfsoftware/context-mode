@@ -50,7 +50,8 @@ describe("ADR-0020 fire, OMP host", { concurrency: CONC }, () => {
           } else if (last && last.role !== "tool") {
             const said = text(last.content);
             const call = said.includes("R67BIGREAD") ? ["read", { path: "big.txt" }]
-              : said.includes("R67BIG") ? ["bash", { command: "seq 1 40000" }]
+              // OMP keeps 1,000 lines of a long output, so the lines are long enough to stay over the hook's limit.
+              : said.includes("R67BIG") ? ["bash", { command: "seq -f 'line %06.0f of a large output' 1 40000" }]
               : said.includes("R67STATS") ? ["ctx_stats", {}]
               : ["read", { path: "small.txt" }];
             ch({ role: "assistant", content: null, tool_calls: [{ index: 0, id: "call_" + n, type: "function", function: { name: call[0], arguments: JSON.stringify(call[1]) } }] });
