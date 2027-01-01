@@ -460,3 +460,55 @@ test("[M7] GP6/decision-in-decisions-section", async (t) => {
   assert.ok(linesOf(state).includes("decided #" + decision.seq + ": Q: Deploy now? → A: Yes"), state);
   assert.ok(linesOf(state).includes("now: deploy?"), state);
 });
+
+// D-SF-LINE-TABLES-1: fork builds 2.2.2-sf kept each session's lines in a table of its own, which recall does not read.
+test("[M5] GP6/old-line-tables: lines an older build kept in per-session tables are moved once and recalled", async (t) => {
+  const f = fixture(t);
+  const sid = "gp6-old-lines";
+  const first = await f.server();
+  const big = (word) => Array.from({ length: 300 }, (_, i) => `${word} line ${i}`).join("\n");
+  await call(first, "ctx_index", { content: big("plain"), source: "gp6-one" }, { sessionId: sid });
+  await call(first, "ctx_index", { content: big("other"), source: "gp6-two" }, { sessionId: "gp6-old-lines-2" });
+  first.kill();
+
+  const marker = "The zanzibar quokka deploy failed because the marmalade certificate expired on the turnstile host.";
+  const tables = ["lu_0123456789abcdef01234567", "lu_fedcba9876543210fedcba98"];
+  let db = new DatabaseSync(f.dbPath());
+  db.exec("PRAGMA busy_timeout = 5000");
+  db.exec("DELETE FROM line_units; UPDATE sources SET unit_lo = NULL, unit_hi = NULL");
+  const source = (label) => db.prepare("SELECT id FROM sources WHERE label = ?").get(label).id;
+  const old = [[tables[0], source("gp6-one"), sid, [...Array.from({ length: 400 }, (_, i) => `filler row ${i} about nothing`), marker, "omega last line"]], [tables[1], source("gp6-two"), "gp6-old-lines-2", ["beta one", "beta two"]]];
+  for (const [table, id, , bodies] of old) {
+    db.exec(`CREATE VIRTUAL TABLE "${table}" USING fts5(body, source_id UNINDEXED, ord UNINDEXED, tokenize = 'porter unicode61 remove_diacritics 2')`);
+    bodies.forEach((body, ord) => db.prepare(`INSERT INTO "${table}"(body, source_id, ord) VALUES (?, ?, ?)`).run(body, id, ord));
+  }
+  db.exec("CREATE TABLE lu_notes(x)"); // not ours: the name is not 24 hex digits
+  db.close();
+
+  const prompt = { hook_event_name: "UserPromptSubmit", prompt: "why did the zanzibar quokka deploy fail with the marmalade certificate on the turnstile host" };
+  // Recall answers only after a compaction, because until then the host still has the text itself.
+  await f.hook("claude-code", sid, { hook_event_name: "SessionStart", source: "compact" });
+  assert.equal((await f.hook("claude-code", sid, prompt) ?? "").includes(marker), false, "the line is not reachable before the move");
+
+  const expected = old.flatMap(([, id, session, bodies]) => bodies.map((body, ord) => [id, session, ord, body]));
+  const moved = () => {
+    const h = new DatabaseSync(f.dbPath(), { readOnly: true });
+    try {
+      const ids = old.map(([, id]) => id).join(", ");
+      return {
+        rows: h.prepare(`SELECT source_id, session_id, ord, body FROM line_units WHERE source_id IN (${ids}) ORDER BY source_id, ord`).all().map((r) => [r.source_id, r.session_id, r.ord, r.body]),
+        ranges: h.prepare(`SELECT id, unit_hi - unit_lo + 1 AS n FROM sources WHERE id IN (${ids}) ORDER BY id`).all().map((r) => [r.id, r.n]),
+        left: h.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name GLOB 'lu_*' ORDER BY name").all().map((r) => r.name),
+      };
+    } finally {
+      h.close();
+    }
+  };
+  for (const label of ["gp6-three", "gp6-four"]) { // the second server must find nothing left to move
+    const c = await f.server();
+    await call(c, "ctx_index", { content: "after", source: label }, { sessionId: "gp6-later" });
+    c.kill();
+    assert.deepEqual(moved(), { rows: expected, ranges: old.map(([, id, , bodies]) => [id, bodies.length]), left: ["lu_notes"] }, label);
+  }
+  assert.ok((await f.hook("claude-code", sid, prompt) ?? "").includes(marker), "the prompt hook recalls the old line");
+});
