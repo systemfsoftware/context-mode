@@ -33,7 +33,7 @@
         blood = blood pkgs;
         sqlite-amalgamation = sqliteAmalgamation pkgs;
         context-mode = contextMode pkgs;
-        default = contextMode pkgs;
+        default = blood pkgs;
       });
 
       devShells = forEachSystem (pkgs:
