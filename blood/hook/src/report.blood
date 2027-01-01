@@ -453,6 +453,9 @@ pub fn rp_text(r: RpReport) -> str {
         out.push_str("  ${st_pad_end("  ${b.name}", 38u64)}${st_pad_start(rp_num(b.chars), 16u64)}${st_pad_start(rp_num(b.count), 8u64)}${st_pad_start(rp_num(b.repeats), 8u64)}\n")
         k += 1u64
     }
+    if order.len() > RP_TABLE_BLOCKS {
+        out.push_str("    and ${order.len() - RP_TABLE_BLOCKS} smaller ones; ${RP_JSON_FLAG} lists them all\n")
+    }
     out.to_str() ?? ""
 }
 
